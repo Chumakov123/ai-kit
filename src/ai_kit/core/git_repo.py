@@ -64,3 +64,24 @@ def git_ls_files(repo_root: Path, patterns: list[str] | None = None) -> list[str
     args = ["ls-files", *(patterns or [])]
     out = run_git(repo_root, args, timeout=10)
     return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def format_sha_block(
+    repo_root: Path,
+    rel_paths: list[str],
+    *,
+    limit: int = 30,
+    skip_if_over_limit: bool = False,
+) -> str:
+    if not rel_paths:
+        return ""
+    if skip_if_over_limit and len(rel_paths) > limit:
+        return ""
+    lines: list[str] = []
+    for rel in rel_paths[:limit]:
+        h = file_sha8(repo_root / rel)
+        if h:
+            lines.append(f"- `{rel}` `[sha:{h}]`")
+    if not lines:
+        return ""
+    return "### Контрольные SHA (для ai-apply)\n" + "\n".join(lines)

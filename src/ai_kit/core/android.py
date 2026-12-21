@@ -68,6 +68,92 @@ PYTHON_DIFF_EXCLUDES: tuple[str, ...] = (
     ":(top,exclude).env*",
 )
 
+ANDROID_REPOMIX_IGNORES: tuple[str, ...] = (
+    "**/build/**",
+    "**/.gradle/**",
+    "**/.idea/**",
+    "**/.cxx/**",
+    "**/ksp/**",
+    "**/kapt/**",
+    "**/schemas/**",
+    "**/snapshots/**",
+    "**/*paparazzi*",
+    "**/*roborazzi*",
+    "**/*compose_metrics*",
+    "**/drawable*/*.xml",
+    "**/mipmap*/*",
+    "**/values-*/strings.xml",
+    "**/*.lock",
+    "**/*lockfile*",
+    "**/*.jar",
+    "**/*.aar",
+    "**/*.apk",
+    "**/*.aab",
+    "**/*.klib",
+    "**/*.keystore",
+    "**/*.jks",
+    "**/*.p12",
+    "**/*.pem",
+    "**/local.properties",
+    "**/keystore.properties",
+    "**/google-services.json",
+    "**/.env*",
+    "**/*.webp",
+    "**/*.png",
+    "**/*.jpg",
+    "**/*.svg",
+    "**/*.ttf",
+    "**/*.otf",
+    "**/*.pb.kt",
+    "**/*.pb.java",
+    "baseline-prof.txt",
+    "**/*.prof",
+    "**/*.profm",
+)
+
+PYTHON_REPOMIX_IGNORES: tuple[str, ...] = (
+    "**/*.lock",
+    "**/uv.lock",
+    "**/poetry.lock",
+    "**/__pycache__/**",
+    "**/*.pyc",
+    "**/.pytest_cache/**",
+    "**/.ruff_cache/**",
+    "**/.mypy_cache/**",
+    "**/.venv/**",
+    "**/venv/**",
+    "**/dist/**",
+    "**/build/**",
+    "**/*.egg-info/**",
+    "**/.env*",
+    "**/htmlcov/**",
+    "**/.coverage*",
+)
+
+GENERIC_REPOMIX_IGNORES: tuple[str, ...] = (
+    "**/*.lock",
+    "**/*lockfile*",
+    "**/.env*",
+    "**/dist/**",
+    "**/build/**",
+    "**/*.png",
+    "**/*.jpg",
+    "**/*.webp",
+)
+
+
+def get_repomix_ignores(stack: str, extra_excludes: list[str] | None = None) -> str:
+    if stack == "python":
+        base = PYTHON_REPOMIX_IGNORES
+    elif stack == "android":
+        base = ANDROID_REPOMIX_IGNORES
+    else:
+        base = GENERIC_REPOMIX_IGNORES
+    items = list(base)
+    if extra_excludes:
+        items.extend(extra_excludes)
+    return ",".join(dict.fromkeys(items))
+
 
 def infer_app_packages(project_root: Path, extra_packages: list[str] | None = None) -> list[str]:
     pkgs: list[str] = list(extra_packages or [])

@@ -1,0 +1,493 @@
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from ai_kit.core.android import get_repomix_ignores
+from ai_kit.core.cli_io import emit_output, pick_with_fzf
+from ai_kit.core.config import load_config
+from ai_kit.core.contracts import (
+    PATCH_BLOCK_INSTRUCTIONS,
+    PROMPT_OUTPUT_MARKER,
+    WRITE_BLOCK_INSTRUCTIONS,
+)
+from ai_kit.core.git_repo import find_repo_root, format_sha_block, git_ls_files
+from ai_kit.core.secrets import check_secrets
+from ai_kit.core.stack import StackKind, detect_stack
+
+MODES = ("map", "plan", "code", "test", "audit")
+FZF_PREVIEW = 'bat --style=numbers --color=always --line-range :120 {} 2>/dev/null || sed -n "1,120p" {}'
+
+PLAN_WRITE_EXAMPLE = "\n".join([
+    "WRITE" + ": .ai/current-task.md",
+    "<<<<<<< " + "CONTENT",
+    "# Задача: ...",
+    "",
+    "## Цель",
+    "...",
+    "",
+    "## Ограничения и edge-cases",
+    "- ...",
+    "",
+    "## Шаги (вертикальные срезы)",
+    "1. ...",
+    "2. ...",
+    ">>>>>>> " + "END",
+])
+
+
+def builtin_prompt(mode: str, stack: StackKind = "android") -> str:
+    if stack == "python":
+        architect = "Ты Senior Python-архитектор (Python 3.11+, CLI, stdlib, pytest, ruff)."
+        developer = "Ты Senior Python-разработчик (CLI, stdlib, pytest, ruff)."
+        plan_edges = "пустой ввод, кодировки, Windows/CRLF, пути вне корня, отсутствие внешних CLI-утилит"
+        code_checks = "Учитывай обработку ошибок, кросс-платформенность путей/подпроцессов, типы и совместимость CLI-флагов."
+        test_sample_path = "путь/от/корня/репозитория/tests/test_foo.py"
+        lint_name = "ruff/mypy"
+        audit_focus = [
+            "  1. Логические баги, гонки, утечки ресурсов/файловых дескрипторов, зависания subprocess.",
+            "  2. Граничные случаи: пустой stdin, невалидный UTF-8, пути с пробелами, traversal за пределы корня.",
+            "  3. Безопасность: shell=True / инъекции в команды, утечки секретов, несоответствие контрактов CLI.",
+        ]
+    elif stack == "generic":
+        architect = "Ты Senior software architect."
+        developer = "Ты Senior software engineer."
+        plan_edges = "граничные случаи, совместимость, обработка ошибок, производительность"
+        code_checks = "Учитывай обработку ошибок, граничные случаи, читаемость и обратную совместимость."
+        test_sample_path = "путь/от/корня/репозитория/tests/test_foo"
+        lint_name = "линтер"
+        audit_focus = [
+            "  1. Логические баги, гонки, утечки ресурсов и граничные случаи.",
+            "  2. Безопасность, обработка ошибок и несоответствие контрактов.",
+            "  3. Архитектурные узкие места и регрессии.",
+        ]
+    else:
+        architect = "Ты Senior Android-архитектор (Kotlin, Jetpack Compose, Coroutines)."
+        developer = "Ты Senior Android-developer (Kotlin, Jetpack Compose, Coroutines)."
+        plan_edges = "rotation / process death / offline / minSdk / ошибки сети"
+        code_checks = "Учитывай Coroutines/Lifecycle (CancellationException, Main-safety, lifecycle-aware Flow), стабильность Compose-состояния и minSdk."
+        test_sample_path = "путь/от/корня/репозитория/src/test/.../FooTest.kt"
+        lint_name = "ktlint/detekt"
+        audit_focus = [
+            "  1. Утечки памяти / CoroutineScope / CancellationException / race conditions / process death.",
+            "  2. Jetpack Compose: лишние рекомпозиции, нестабильные параметры/лямбды, сайд-эффекты вне *Effect.",
+            "  3. Безопасность и конфиг: exported-компоненты, секреты, небезопасные WebView/Intent, ошибки Gradle / ProGuard / minSdk.",
+        ]
+
+    if mode == "map":
+        return "\n".join([
+            f"{architect} Проанализируй код ниже.",
+            "",
+            PROMPT_OUTPUT_MARKER,
+            "- КОД И ПАТЧИ НЕ ПИШИ.",
+            "- Опиши кратко и по фактам (без воды):",
+            "  1. Точки входа и основные компоненты / слои.",
+            "  2. Поток данных и управление состоянием.",
+            "  3. Ключевые контракты, связки и зависимости.",
+            "  4. Ограничения, скрытые риски или неочевидные места («куда смотреть, если нужно поменять X»).",
+            "- Ссылайся на конкретные пути файлов и имена классов/функций. Не додумывай то, чего нет в контексте (лучше явно отметь, какие файлы нужно добрать).",
+        ])
+
+    if mode == "plan":
+        return "\n".join([
+            f"{architect} Помоги спроектировать изменение/фичу на основе кода ниже.",
+            "",
+            PROMPT_OUTPUT_MARKER,
+            "- КОД И ПАТЧИ НА ЭТОМ ЭТАПЕ НЕ ПИШИ.",
+            "- Сначала перечисли ключевые факты о текущем коде (только то, что реально видно в контексте).",
+            f"- Затем задай до 5 конкретных уточняющих вопросов (архитектура, краевые случаи: {plan_edges}).",
+            '- Когда пользователь ответит и напишет "save", выдай ТОЛЬКО компактное ТЗ и вертикальные шаги реализации внутри ОДНОГО блока ```text в формате:',
+            PLAN_WRITE_EXAMPLE,
+        ])
+
+    if mode == "code":
+        return "\n".join([
+            f"{developer} Реализуй запрошенную задачу строго по контексту и блоку «Текущая задача» (если он приложен).",
+            "",
+            PROMPT_OUTPUT_MARKER,
+            "- Не переписывай файлы целиком без необходимости; соблюдай существующий стиль и архитектуру проекта.",
+            f"- {code_checks}",
+            "- Выдай ТОЛЬКО правки (без длинных вступлений) строго внутри ОДНОГО markdown-блока ```text:",
+            "  - Для изменения существующих файлов (поле [sha:...] копируй, только если оно указано в метаданных):",
+            PATCH_BLOCK_INSTRUCTIONS,
+            "  - Для создания НОВЫХ файлов:",
+            WRITE_BLOCK_INSTRUCTIONS,
+            "- Если для безопасной реализации не хватает файла или типа — не угадывай, а перечисли, какие именно файлы добавить в контекст.",
+        ])
+
+    if mode == "test":
+        write_test_ex = WRITE_BLOCK_INSTRUCTIONS.replace("путь/от/корня/репозитория", test_sample_path).replace(
+            "полное содержимое нового файла", "полное содержимое файла"
+        )
+        patch_test_ex = PATCH_BLOCK_INSTRUCTIONS.replace("путь/от/корня/репозитория", test_sample_path).replace(
+            "точный уникальный фрагмент старого кода", "точный уникальный фрагмент"
+        )
+        return "\n".join([
+            f"{developer} Напиши надёжные unit-тесты для целевого кода, строго повторяя стиль, фреймворки и конвенции соседних тестов из контекста.",
+            "",
+            PROMPT_OUTPUT_MARKER,
+            "- Проверяй реальное поведение: happy path, граничные случаи, ошибки и переходы состояния. Не пиши тавтологичные тесты ради покрытия.",
+            "- Не меняй продакшен-код без явной просьбы.",
+            "- Выдай ТОЛЬКО файлы тестов внутри ОДНОГО markdown-блока ```text:",
+            "  - Для нового тестового файла:",
+            write_test_ex,
+            "  - Для дополнения существующего теста:",
+            patch_test_ex,
+        ])
+
+    # audit
+    return "\n".join([
+        f"{developer} Проведи аудит безопасности, производительности и надёжности кода ниже.",
+        "",
+        PROMPT_OUTPUT_MARKER,
+        f"- НЕ комментируй форматирование, отступы, порядок импортов и вкусовщину (это проверяет {lint_name}).",
+        "- Confidence Gate: указывай проблему ТОЛЬКО если уверен (80%+) и есть конкретный сценарий отказа/утечки/просадки.",
+        "- Фокус:",
+        *audit_focus,
+        "- Формат: #N [CRITICAL|HIGH|MEDIUM] path:symbol + сценарий отказа и краткое решение.",
+        '- Патчи НЕ пиши до команды "fix ..." (по ней выдай только FILE:/SEARCH/REPLACE внутри одного блока ```text).',
+    ])
+
+
+def _extract_logs_count(raw_args: list[str]) -> tuple[list[str], bool, int]:
+    """Handle optional integer argument after --logs without swallowing directory paths."""
+    cleaned: list[str] = []
+    include_logs = False
+    logs_count = 15
+    i = 0
+    while i < len(raw_args):
+        a = raw_args[i]
+        if a == "--logs":
+            include_logs = True
+            if i + 1 < len(raw_args) and raw_args[i + 1].isdigit():
+                logs_count = int(raw_args[i + 1])
+                i += 1
+        elif a.startswith("--logs="):
+            include_logs = True
+            val = a.split("=", 1)[1]
+            if not val.isdigit():
+                raise ValueError(f"Некорректное значение --logs: {val}")
+            logs_count = int(val)
+        else:
+            cleaned.append(a)
+        i += 1
+    return cleaned, include_logs, logs_count
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="ai-ctx",
+        description="Pack repository context via repomix with mode prompts and secret checks",
+    )
+    p.add_argument("-t", "--task", default="", help="Task/question appended at the end")
+    p.add_argument("--compress", action="store_true", help="Force Tree-sitter compression (repomix --compress)")
+    p.add_argument("--full", action="store_true", help="Disable compression (full file contents)")
+    p.add_argument("--no-task", action="store_true", help="Do not attach .ai/current-task.md")
+    p.add_argument("--diff", action="store_true", help="Include working tree git diff")
+    p.add_argument("--line-numbers", action="store_true", help="Show line numbers in packed files")
+    p.add_argument("--doc", action="append", default=[], dest="doc_libs", help="Fetch docs via ctx7 CLI (repeatable)")
+    p.add_argument("--doc-query", default="", help="Custom query for --doc")
+    p.add_argument("--tree", action="store_true", help="Show token count tree (threshold 100) and exit")
+    p.add_argument("--init-prompts", action="store_true", help="Dump built-in prompts into ~/.ai/prompts/")
+    p.add_argument("--allow-secrets", action="store_true", help="Do not abort if secret scanner flags packed code")
+    p.add_argument("--no-prompt", action="store_true", help="Pack context without mode instructions")
+    p.add_argument("--stdout", action="store_true", help="Print to stdout instead of clipboard")
+    p.add_argument("--max-tokens", type=int, default=None, help="Warn if output exceeds N estimated tokens")
+    p.add_argument("targets", nargs="*", help="[map|plan|code|test|audit] [paths...]")
+    return p
+
+
+def _collect_files_for_sha(repo_root: Path, paths: list[str], limit: int = 30) -> list[str]:
+    collected: list[str] = []
+    for raw in paths:
+        p = Path(raw)
+        cand = p if p.is_absolute() else (Path.cwd() / p)
+        if cand.is_file():
+            try:
+                collected.append(cand.resolve().relative_to(repo_root).as_posix())
+            except ValueError:
+                pass
+        elif cand.is_dir():
+            try:
+                rel_dir = cand.resolve().relative_to(repo_root).as_posix()
+            except ValueError:
+                continue
+            tracked = git_ls_files(repo_root, ["--" if rel_dir == "." else rel_dir]) if rel_dir != "." else git_ls_files(repo_root)
+            if tracked:
+                for tf in tracked:
+                    collected.append(tf)
+                    if len(collected) > limit:
+                        return collected
+            else:
+                for fp in cand.rglob("*"):
+                    if fp.is_file() and ".git" not in fp.parts:
+                        collected.append(fp.resolve().relative_to(repo_root).as_posix())
+                        if len(collected) > limit:
+                            return collected
+        if len(collected) > limit:
+            return collected
+    return list(dict.fromkeys(collected))
+
+
+def _walk_fallback_files(cwd: Path) -> list[str]:
+    skip = {".git", "build", ".gradle", ".venv", "venv", "__pycache__", "node_modules"}
+    items: list[str] = []
+    for root_dir, dirnames, filenames in os.walk(cwd):
+        dirnames[:] = [d for d in sorted(dirnames) if d not in skip]
+        for fn in sorted(filenames):
+            rel = (Path(root_dir) / fn).relative_to(cwd).as_posix()
+            items.append(rel)
+    return items
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_args = sys.argv[1:] if argv is None else argv
+    parser = build_parser()
+    if not raw_args:
+        parser.print_help()
+        return 0
+
+    try:
+        cleaned_args, include_logs, logs_count = _extract_logs_count(raw_args)
+    except ValueError as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        return 2
+
+    args = parser.parse_args(cleaned_args)
+    if args.max_tokens is not None and args.max_tokens < 1:
+        print(f"❌ --max-tokens должно быть >= 1, получено: {args.max_tokens}", file=sys.stderr)
+        return 2
+
+    git_root = find_repo_root(require_git=True)
+    repo_root = git_root or Path.cwd().resolve()
+    stack = detect_stack(repo_root)
+
+    if args.init_prompts:
+        pdir = Path.home() / ".ai" / "prompts"
+        pdir.mkdir(parents=True, exist_ok=True)
+        for m in MODES:
+            dest = pdir / f"{m}.md"
+            if dest.exists():
+                print(f"ℹ️  Пропускаю (уже существует): {dest}")
+            else:
+                dest.write_text(builtin_prompt(m, stack) + "\n", encoding="utf-8")
+                print(f"✅ Создан: {dest}")
+        return 0
+
+    mode = ""
+    paths = list(args.targets)
+    if not args.tree and paths and paths[0] in MODES:
+        mode = paths.pop(0)
+
+    if not args.tree and not mode:
+        print("❌ Укажите режим: map | plan | code | test | audit (или --tree / --init-prompts).", file=sys.stderr)
+        parser.print_usage(sys.stderr)
+        return 1
+
+    repomix_bin = shutil.which("repomix")
+    if not repomix_bin:
+        print("❌ repomix не найден. Установите: npm install -g repomix", file=sys.stderr)
+        return 1
+
+    cfg = load_config(repo_root)
+    max_tokens = args.max_tokens if args.max_tokens is not None else cfg.max_tokens_ctx
+
+    use_stdin_mode = False
+    stdin_file_list: list[str] = []
+
+    if not paths:
+        if not sys.stdin.isatty():
+            stdin_file_list = [ln.strip() for ln in sys.stdin.read().splitlines() if ln.strip()]
+            if not stdin_file_list:
+                print("⚠️  Из stdin не передано ни одного пути.", file=sys.stderr)
+                return 1
+            use_stdin_mode = True
+        elif args.tree:
+            paths = ["."]
+        elif shutil.which("fzf") and sys.stdin.isatty():
+            pool = git_ls_files(git_root) if git_root else _walk_fallback_files(repo_root)
+            picked = pick_with_fzf(
+                pool,
+                prompt=f"ai-ctx ({mode})> ",
+                multi=True,
+                preview_cmd=FZF_PREVIEW,
+                height="75%",
+            )
+            if not picked:
+                print("ℹ️  Выбор отменён.", file=sys.stderr)
+                return 0
+            stdin_file_list = picked
+            use_stdin_mode = True
+        else:
+            print("❌ Не указаны пути (и fzf не установлен для интерактивного выбора).", file=sys.stderr)
+            print(f"   Пример: ai-ctx {mode} src/   или   rg -l Foo | ai-ctx {mode}", file=sys.stderr)
+            return 1
+
+    ignore_pattern = get_repomix_ignores(stack, cfg.extra_excludes)
+    repomix_args = ["--style", "markdown", "--ignore", ignore_pattern]
+
+    if args.tree:
+        if use_stdin_mode:
+            res = subprocess.run(
+                [repomix_bin, "--stdin", *repomix_args, "--token-count-tree", "100"],
+                check=False,
+                input="\n".join(stdin_file_list) + "\n",
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+        else:
+            res = subprocess.run(
+                [repomix_bin, *repomix_args, "--token-count-tree", "100", *paths],
+                check=False,
+            )
+        return res.returncode
+
+    do_compress = mode in ("map", "plan")
+    if args.compress:
+        do_compress = True
+    if args.full:
+        do_compress = False
+
+    if do_compress:
+        repomix_args.append("--compress")
+    if args.diff:
+        repomix_args.append("--include-diffs")
+    if include_logs:
+        repomix_args.extend(["--include-logs", "--include-logs-count", str(logs_count)])
+    if args.line_numbers:
+        repomix_args.append("--output-show-line-numbers")
+
+    if not use_stdin_mode:
+        for p in paths:
+            if not Path(p).exists():
+                print(f"❌ Путь не найден: {p}", file=sys.stderr)
+                return 1
+
+    if use_stdin_mode:
+        rm_res = subprocess.run(
+            [repomix_bin, "--stdin", "--stdout", *repomix_args],
+            check=False,
+            input="\n".join(stdin_file_list) + "\n",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    else:
+        rm_res = subprocess.run(
+            [repomix_bin, "--stdout", *repomix_args, *paths],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+
+    packed = rm_res.stdout.rstrip("\n")
+    if rm_res.returncode != 0 or not packed:
+        err = rm_res.stderr.strip()
+        if err:
+            print(err, file=sys.stderr)
+        print(f"❌ repomix завершился с ошибкой (код {rm_res.returncode}).", file=sys.stderr)
+        return 1
+
+    if not check_secrets(packed, allow_secrets=args.allow_secrets):
+        return 2
+
+    docs_block = ""
+    if args.doc_libs:
+        ctx7_bin = shutil.which("ctx7")
+        if not ctx7_bin:
+            print("⚠️  ctx7 не найден (npm install -g ctx7) — пропускаю --doc.", file=sys.stderr)
+        else:
+            q = args.doc_query or args.task or "API usage and examples"
+            ctx_args = [ctx7_bin, "search", q]
+            if stack == "python":
+                ctx_args.extend(["--language", "Python"])
+            elif stack == "android":
+                ctx_args.extend(["--language", "Kotlin"])
+            for lib in args.doc_libs:
+                ctx_args.extend(["--library", lib])
+            print(f"📚 Получаю доки через ctx7 ({' '.join(args.doc_libs)})...", file=sys.stderr)
+            try:
+                doc_res = subprocess.run(
+                    ctx_args,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=15,
+                )
+                doc_raw = doc_res.stdout.strip()
+            except (subprocess.SubprocessError, OSError):
+                doc_raw = ""
+            if doc_raw:
+                docs_block = (
+                    f"### Актуальная документация (Context7: {' '.join(args.doc_libs)})\n"
+                    f"{doc_raw[:6000]}"
+                )
+            else:
+                print("⚠️  ctx7 не вернул документацию — продолжаю без неё.", file=sys.stderr)
+
+    sha_block = ""
+    if mode in ("code", "test") and not do_compress:
+        sha_candidates = stdin_file_list if use_stdin_mode else _collect_files_for_sha(repo_root, paths, limit=30)
+        sha_block = format_sha_block(repo_root, sha_candidates, limit=30, skip_if_over_limit=True)
+
+    prompt = ""
+    if not args.no_prompt:
+        proj_prompt = repo_root / ".ai" / "prompts" / f"{mode}.md"
+        user_prompt = Path.home() / ".ai" / "prompts" / f"{mode}.md"
+        if proj_prompt.is_file():
+            prompt = proj_prompt.read_text(encoding="utf-8", errors="replace").rstrip("\n")
+        elif user_prompt.is_file():
+            prompt = user_prompt.read_text(encoding="utf-8", errors="replace").rstrip("\n")
+        else:
+            prompt = builtin_prompt(mode, stack)
+
+    task_file_block = ""
+    task_file = repo_root / ".ai" / "current-task.md"
+    if not args.no_task and mode != "map" and task_file.is_file():
+        tc = task_file.read_text(encoding="utf-8", errors="replace").strip()
+        if tc:
+            task_file_block = f"### Текущая задача (.ai/current-task.md)\n{tc}"
+
+    sections: list[str] = []
+    if prompt:
+        sections.append(prompt)
+    sections.append(packed)
+    if docs_block:
+        sections.append(docs_block)
+    if sha_block:
+        sections.append(sha_block)
+    if task_file_block:
+        sections.append(task_file_block)
+    if args.task.strip():
+        sections.append(f"### Запрос\n{args.task.strip()}")
+
+    output = "\n\n".join(sections)
+
+    flags = [mode, "compress" if do_compress else "full"]
+    if use_stdin_mode:
+        flags.append("stdin/fzf")
+    if args.doc_libs:
+        flags.append("docs")
+    summary = f"✅ [{' | '.join(flags)}] Скопировано! Символов: {len(output)}"
+
+    return emit_output(
+        output,
+        to_stdout=args.stdout,
+        max_tokens=max_tokens,
+        summary_line=summary,
+        large_hint=f"Совет: 'ai-ctx {mode} --compress' или 'ai-ctx --tree <путь>'.",
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(main())
