@@ -71,9 +71,9 @@ ANR_THREAD_RE = re.compile(r'^"([^"]+)"\s+(?:daemon\s+)?prio=\d+.*')
 OBF_RE = re.compile(r"^[a-z](?:\.[a-z0-9]{1,2})+\.[A-Za-z0-9$]+$")
 
 KOTLINC_URI_RE = re.compile(r"^e:\s*file:/{1,3}(.+?):(\d+)(?::(\d+))?\s+(.+)$")
-KOTLINC_REL_RE = re.compile(r"^e:\s*([^\s:]+\.(?:kt|java|kts)):(\d+)(?::(\d+))?\s+(.+)$")
-JAVAC_ERR_RE = re.compile(r"^([^\s:]+\.(?:kt|java|kts)):(\d+):\s*error:\s*(.+)$")
-LINT_ERR_RE = re.compile(r"^\[(?:detekt|ktlint|ERROR)\]\s*([^\s:]+\.(?:kt|java|kts)):(\d+)(?::\d+)?\s*(.+)$")
+KOTLINC_REL_RE = re.compile(r"^e:\s*((?:[A-Za-z]:)?[^\s:]+\.(?:kt|java|kts)):(\d+)(?::(\d+))?\s+(.+)$")
+JAVAC_ERR_RE = re.compile(r"^((?:[A-Za-z]:)?[^\s:]+\.(?:kt|java|kts)):(\d+):\s*error:\s*(.+)$")
+LINT_ERR_RE = re.compile(r"^\[(?:detekt|ktlint|ERROR)\]\s*((?:[A-Za-z]:)?[^\s:]+\.(?:kt|java|kts)):(\d+)(?::\d+)?\s*(.+)$")
 
 PY_TB_HEAD_RE = re.compile(r"^Traceback \(most recent call last\):$")
 PY_CHAIN_RE = re.compile(
@@ -85,8 +85,8 @@ PY_EXC_RE = re.compile(
     r"^(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning|Exit|Interrupt)"
     r"|SystemExit|KeyboardInterrupt|StopIteration)(?::.*)?$"
 )
-PYTEST_FAILED_RE = re.compile(r"^FAILED\s+([^\s:]+)(?:::([^\s]+))?(?:\s+-\s+(.*))?$")
-PY_DIAG_RE = re.compile(r"^([^\s:]+\.py):(\d+)(?::(\d+))?:\s*(.+)$")
+PYTEST_FAILED_RE = re.compile(r"^FAILED\s+((?:[A-Za-z]:)?[^\s:]+)(?:::([^\s]+))?(?:\s+-\s+(.*))?$")
+PY_DIAG_RE = re.compile(r"^((?:[A-Za-z]:)?[^\s:]+\.py):(\d+)(?::(\d+))?:\s*(.+)$")
 PY_IGNORE_SEGMENTS = ("/.venv/", "/venv/", "/site-packages/", "/dist-packages/")
 
 
@@ -427,7 +427,7 @@ def parse_crash_log(
                 py_wait_chain = True
                 idx += 1
                 continue
-            if s == "" or s.startswith("    "):
+            if s == "" or raw_msg.startswith("    "):
                 if s:
                     cur_py.append(raw_msg)
                 idx += 1
@@ -446,20 +446,25 @@ def parse_crash_log(
                 cur_jvm.append(s)
                 idx += 1
                 continue
-            tm = ANR_THREAD_RE.match(s)
-            if tm:
-                in_anr_main = tm.group(1) == "main"
+            if s.startswith("FATAL EXCEPTION:") or (
+                JVM_EXC_HEAD_RE.match(s) and not s.startswith(("FAILURE:", "> Task"))
+            ):
+                flush_jvm()
+            else:
+                tm = ANR_THREAD_RE.match(s)
+                if tm:
+                    in_anr_main = tm.group(1) == "main"
+                    if in_anr_main:
+                        cur_jvm.append(s)
+                    idx += 1
+                    continue
                 if in_anr_main:
-                    cur_jvm.append(s)
+                    if JVM_FRAME_RE.match(s) or "waiting to lock" in s or "held by thread" in s:
+                        cur_jvm.append(s)
+                    elif s == "":
+                        in_anr_main = False
                 idx += 1
                 continue
-            if in_anr_main:
-                if JVM_FRAME_RE.match(s) or "waiting to lock" in s or "held by thread" in s:
-                    cur_jvm.append(s)
-                elif s == "":
-                    in_anr_main = False
-            idx += 1
-            continue
 
         # JVM Crash / Exception / Assertion
         if s.startswith("FATAL EXCEPTION:"):
@@ -485,19 +490,20 @@ def parse_crash_log(
             continue
 
         if in_crash:
-            if JVM_FRAME_RE.match(s) or JVM_MORE_RE.match(s):
-                cur_jvm.append(s)
-            elif s.startswith(("expected:<", "but was:<", "Actually,", "at line ")):
-                cur_jvm.append(s)
-            elif (
-                cur_jvm
-                and cur_jvm[-1]
-                and not JVM_FRAME_RE.match(cur_jvm[-1].strip())
-                and not cur_jvm[-1].startswith(("FATAL EXCEPTION:", "Process:", "... "))
-                and s
-                and len(s) < 220
-                and len(cur_jvm) < 40
-                and not s.startswith(("---", "===", "SELECT ", "I/", "D/"))
+            if (
+                JVM_FRAME_RE.match(s)
+                or JVM_MORE_RE.match(s)
+                or s.startswith(("expected:<", "but was:<", "Actually,", "at line "))
+                or (
+                    cur_jvm
+                    and cur_jvm[-1]
+                    and not JVM_FRAME_RE.match(cur_jvm[-1].strip())
+                    and not cur_jvm[-1].startswith(("FATAL EXCEPTION:", "Process:", "... "))
+                    and s
+                    and len(s) < 220
+                    and len(cur_jvm) < 40
+                    and not s.startswith(("---", "===", "SELECT ", "I/", "D/"))
+                )
             ):
                 cur_jvm.append(s)
             else:
@@ -549,14 +555,17 @@ def parse_crash_log(
             j = i + 1
             while j < len(normalized) and j <= i + 4:
                 ns = normalized[j][2].strip()
-                if ns and not ns.startswith(("e: ", "> Task ", "FAILURE:", "w: ", "at ")):
-                    if any(
+                if (
+                    ns
+                    and not ns.startswith(("e: ", "> Task ", "FAILURE:", "w: ", "at "))
+                    and any(
                         k in ns
                         for k in ("Actual", "Expected", "Candidate", "found", "required", "Argument", "^")
-                    ):
-                        entry_lines.append("   " + ns)
-                        j += 1
-                        continue
+                    )
+                ):
+                    entry_lines.append("   " + ns)
+                    j += 1
+                    continue
                 break
             compiler_items.append((rel, lno, "\n".join(entry_lines)))
             i = j
@@ -594,18 +603,17 @@ def parse_crash_log(
     total_project_frames = 0
     total_system_frames = 0
 
+    def _flush_skipped(lines: list[str], count: int) -> int:
+        if count > 0:
+            lines.append(f"  ... [скрыто {count} системных фреймов]")
+        return 0
+
     # 1. Process JVM blocks (Caused by: reversed -> deepest cause first)
     jvm_cause_hits: list[list[tuple[str, int | None]]] = []
     for btype, blines in selected_jvm:
         sec_lines: list[str] = []
         skipped = 0
         cur_cause: list[tuple[str, int | None]] = []
-
-        def emit_skipped_jvm() -> None:
-            nonlocal skipped
-            if skipped > 0:
-                sec_lines.append(f"  ... [скрыто {skipped} системных фреймов]")
-                skipped = 0
 
         for ln in blines:
             s = ln.strip()
@@ -616,7 +624,7 @@ def parse_crash_log(
                 lno = int(fm.group(3)) if fm.group(3) else None
                 res = resolve_jvm_frame(fqn, src, lno)
                 if res is not None:
-                    emit_skipped_jvm()
+                    skipped = _flush_skipped(sec_lines, skipped)
                     rel, eff_lno, is_inlined = res
                     total_project_frames += 1
                     cur_cause.append((rel, eff_lno))
@@ -637,17 +645,17 @@ def parse_crash_log(
                 continue
 
             if s.startswith(("Caused by:", "Suppressed:")):
-                emit_skipped_jvm()
+                skipped = _flush_skipped(sec_lines, skipped)
                 if cur_cause:
                     jvm_cause_hits.append(cur_cause)
                     cur_cause = []
                 sec_lines.append(s)
                 continue
 
-            emit_skipped_jvm()
+            skipped = _flush_skipped(sec_lines, skipped)
             sec_lines.append(s)
 
-        emit_skipped_jvm()
+        skipped = _flush_skipped(sec_lines, skipped)
         if cur_cause:
             jvm_cause_hits.append(cur_cause)
 
@@ -663,12 +671,6 @@ def parse_crash_log(
         skipped = 0
         py_segments: list[list[tuple[str, int | None]]] = []
         cur_seg: list[tuple[str, int | None]] = []
-
-        def emit_skipped_py() -> None:
-            nonlocal skipped
-            if skipped > 0:
-                sec_lines.append(f"  ... [скрыто {skipped} системных фреймов]")
-                skipped = 0
 
         j = 0
         while j < len(blines):
@@ -691,7 +693,7 @@ def parse_crash_log(
                         j += 1
 
                 if rel is not None:
-                    emit_skipped_py()
+                    skipped = _flush_skipped(sec_lines, skipped)
                     total_project_frames += 1
                     cur_seg.append((rel, lno))
                     in_part = f", in {func}" if func else ""
@@ -704,7 +706,7 @@ def parse_crash_log(
                 continue
 
             if PY_CHAIN_RE.match(s):
-                emit_skipped_py()
+                skipped = _flush_skipped(sec_lines, skipped)
                 if cur_seg:
                     py_segments.append(cur_seg)
                     cur_seg = []
@@ -712,11 +714,11 @@ def parse_crash_log(
                 j += 1
                 continue
 
-            emit_skipped_py()
+            skipped = _flush_skipped(sec_lines, skipped)
             sec_lines.append(ln)
             j += 1
 
-        emit_skipped_py()
+        skipped = _flush_skipped(sec_lines, skipped)
         if cur_seg:
             py_segments.append(cur_seg)
 
@@ -798,19 +800,18 @@ def _build_prompt(stack: StackKind, trace_kind: str) -> str:
             "его контракт (lifecycle, nullability, Main-thread, CancellationException, Compose stability, race condition)."
         )
 
-    return "\n".join([
-        intro,
-        "",
-        PROMPT_OUTPUT_MARKER,
-        env_rule,
-        "- Сначала кратко (1–3 строки) укажи корневую причину и точный сценарий сбоя.",
-        "- Затем выдай ТОЛЬКО минимальное исправление строго внутри ОДНОГО markdown-блока ```text в формате:",
-        PATCH_BLOCK_INSTRUCTIONS,
-        "Для создания нового файла используй формат:",
-        WRITE_BLOCK_INSTRUCTIONS,
-        "(Поле [sha:...] копируй из метаданных.)",
-        "- Если ключевого файла не хватает в контексте — не угадывай, явно укажи, какие файлы добрать.",
-    ])
+    return (
+        f"{intro}\n\n"
+        f"{PROMPT_OUTPUT_MARKER}\n"
+        f"{env_rule}\n"
+        "- Сначала кратко (1–3 строки) укажи корневую причину и точный сценарий сбоя.\n"
+        "- Затем выдай ТОЛЬКО минимальное исправление строго внутри ОДНОГО markdown-блока ```text в формате:\n"
+        f"{PATCH_BLOCK_INSTRUCTIONS}\n"
+        "Для создания нового файла используй формат:\n"
+        f"{WRITE_BLOCK_INSTRUCTIONS}\n"
+        "(Поле [sha:...] копируй из метаданных.)\n"
+        "- Если ключевого файла не хватает в контексте — не угадывай, явно укажи, какие файлы добрать."
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -851,10 +852,7 @@ def main(argv: list[str] | None = None) -> int:
 
     raw_input = ""
     input_src = ""
-    if not sys.stdin.isatty():
-        raw_input = sys.stdin.read()
-        input_src = "stdin"
-    elif args.source_file:
+    if args.source_file:
         src_path = Path(args.source_file)
         if not src_path.is_file():
             print(f"❌ Файл не найден: {args.source_file}", file=sys.stderr)
@@ -871,6 +869,9 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         raw_input = adb_buf
         input_src = "adb-logcat"
+    elif not sys.stdin.isatty():
+        raw_input = sys.stdin.read()
+        input_src = "stdin"
     else:
         raw_input = read_clipboard()
         input_src = "clipboard"

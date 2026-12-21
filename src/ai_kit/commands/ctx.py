@@ -225,7 +225,10 @@ def _collect_files_for_sha(repo_root: Path, paths: list[str], limit: int = 30) -
             else:
                 for fp in cand.rglob("*"):
                     if fp.is_file() and ".git" not in fp.parts:
-                        collected.append(fp.resolve().relative_to(repo_root).as_posix())
+                        try:
+                            collected.append(fp.resolve().relative_to(repo_root).as_posix())
+                        except (ValueError, OSError):
+                            continue
                         if len(collected) > limit:
                             return collected
         if len(collected) > limit:
@@ -257,7 +260,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"❌ {exc}", file=sys.stderr)
         return 2
 
-    args = parser.parse_args(cleaned_args)
+    args = parser.parse_intermixed_args(cleaned_args)
     if args.max_tokens is not None and args.max_tokens < 1:
         print(f"❌ --max-tokens должно быть >= 1, получено: {args.max_tokens}", file=sys.stderr)
         return 2
@@ -280,7 +283,7 @@ def main(argv: list[str] | None = None) -> int:
 
     mode = ""
     paths = list(args.targets)
-    if not args.tree and paths and paths[0] in MODES:
+    if paths and paths[0] in MODES:
         mode = paths.pop(0)
 
     if not args.tree and not mode:
@@ -301,22 +304,59 @@ def main(argv: list[str] | None = None) -> int:
 
     if not paths:
         if not sys.stdin.isatty():
-            stdin_file_list = [ln.strip() for ln in sys.stdin.read().splitlines() if ln.strip()]
-            if not stdin_file_list:
+            cwd = Path.cwd()
+            resolved_root = repo_root.resolve()
+            raw_stdin = [ln.strip() for ln in sys.stdin.read().splitlines() if ln.strip()]
+            if not raw_stdin:
                 print("⚠️  Из stdin не передано ни одного пути.", file=sys.stderr)
                 return 1
+            for raw_p in raw_stdin:
+                p = Path(raw_p)
+                if p.is_absolute():
+                    try:
+                        rp = p.resolve()
+                        stdin_file_list.append(
+                            rp.relative_to(resolved_root).as_posix()
+                            if rp.is_relative_to(resolved_root)
+                            else str(rp)
+                        )
+                    except OSError:
+                        stdin_file_list.append(raw_p)
+                else:
+                    chosen: str | None = None
+                    for cand in (cwd / p, repo_root / p):
+                        try:
+                            rc = cand.resolve()
+                            if rc.exists():
+                                chosen = (
+                                    rc.relative_to(resolved_root).as_posix()
+                                    if rc.is_relative_to(resolved_root)
+                                    else str(rc)
+                                )
+                                break
+                        except OSError:
+                            continue
+                    stdin_file_list.append(chosen if chosen is not None else raw_p)
+            stdin_file_list = list(dict.fromkeys(stdin_file_list))
             use_stdin_mode = True
         elif args.tree:
             paths = ["."]
         elif shutil.which("fzf") and sys.stdin.isatty():
             pool = git_ls_files(git_root) if git_root else _walk_fallback_files(repo_root)
-            picked = pick_with_fzf(
-                pool,
-                prompt=f"ai-ctx ({mode})> ",
-                multi=True,
-                preview_cmd=FZF_PREVIEW,
-                height="75%",
-            )
+            prev_cwd = Path.cwd()
+            try:
+                if prev_cwd != repo_root:
+                    os.chdir(repo_root)
+                picked = pick_with_fzf(
+                    pool,
+                    prompt=f"ai-ctx ({mode})> ",
+                    multi=True,
+                    preview_cmd=FZF_PREVIEW,
+                    height="75%",
+                )
+            finally:
+                if Path.cwd() != prev_cwd:
+                    os.chdir(prev_cwd)
             if not picked:
                 print("ℹ️  Выбор отменён.", file=sys.stderr)
                 return 0
@@ -335,6 +375,7 @@ def main(argv: list[str] | None = None) -> int:
             res = subprocess.run(
                 [repomix_bin, "--stdin", *repomix_args, "--token-count-tree", "100"],
                 check=False,
+                cwd=str(repo_root),
                 input="\n".join(stdin_file_list) + "\n",
                 text=True,
                 encoding="utf-8",
@@ -372,6 +413,7 @@ def main(argv: list[str] | None = None) -> int:
         rm_res = subprocess.run(
             [repomix_bin, "--stdin", "--stdout", *repomix_args],
             check=False,
+            cwd=str(repo_root),
             input="\n".join(stdin_file_list) + "\n",
             capture_output=True,
             text=True,

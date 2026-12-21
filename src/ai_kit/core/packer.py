@@ -63,10 +63,14 @@ def pack_files_markdown(
                 file=sys.stderr,
             )
 
+    resolved_root = repo_root.resolve()
     sections: list[str] = ["# Files"]
     for rel in clean_paths:
-        fp = (repo_root / rel).resolve()
-        if not fp.is_file():
+        try:
+            fp = (resolved_root / rel).resolve()
+        except OSError:
+            continue
+        if not fp.is_relative_to(resolved_root) or not fp.is_file():
             continue
         raw = fp.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
         if line_numbers:

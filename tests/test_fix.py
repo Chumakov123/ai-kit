@@ -28,16 +28,16 @@ def test_parse_android_crash_strips_system_frames_and_orders_root_cause(tmp_path
     subprocess.run(["git", "add", "."], check=True, cwd=tmp_path, capture_output=True)
     subprocess.run(["git", "commit", "-m", "init"], check=True, cwd=tmp_path, capture_output=True)
 
-    log = "\n".join([
-        "04-12 10:15:22.100 1234 1234 E Choreographer: Skipped 45 frames!",
-        "04-12 10:15:22.200 1234 1234 E AndroidRuntime: FATAL EXCEPTION: main",
-        "04-12 10:15:22.200 1234 1234 E AndroidRuntime: java.lang.IllegalStateException: login failed",
-        "04-12 10:15:22.200 1234 1234 E AndroidRuntime: \tat androidx.lifecycle.ViewModel.foo(ViewModel.kt:12)",
-        "04-12 10:15:22.200 1234 1234 E AndroidRuntime: \tat com.example.app.ui.LoginViewModel.submit(LoginViewModel.kt:44)",
-        "04-12 10:15:22.200 1234 1234 E AndroidRuntime: Caused by: java.io.IOException: timeout",
-        "04-12 10:15:22.200 1234 1234 E AndroidRuntime: \tat okhttp3.RealCall.execute(RealCall.kt:99)",
-        "04-12 10:15:22.200 1234 1234 E AndroidRuntime: \tat com.example.app.data.AuthRepo$login$$inlined$map$1.collect(Emitters.kt:219)",
-    ])
+    log = (
+        "04-12 10:15:22.100 1234 1234 E Choreographer: Skipped 45 frames!\n"
+        "04-12 10:15:22.200 1234 1234 E AndroidRuntime: FATAL EXCEPTION: main\n"
+        "04-12 10:15:22.200 1234 1234 E AndroidRuntime: java.lang.IllegalStateException: login failed\n"
+        "04-12 10:15:22.200 1234 1234 E AndroidRuntime: \tat androidx.lifecycle.ViewModel.foo(ViewModel.kt:12)\n"
+        "04-12 10:15:22.200 1234 1234 E AndroidRuntime: \tat com.example.app.ui.LoginViewModel.submit(LoginViewModel.kt:44)\n"
+        "04-12 10:15:22.200 1234 1234 E AndroidRuntime: Caused by: java.io.IOException: timeout\n"
+        "04-12 10:15:22.200 1234 1234 E AndroidRuntime: \tat okhttp3.RealCall.execute(RealCall.kt:99)\n"
+        "04-12 10:15:22.200 1234 1234 E AndroidRuntime: \tat com.example.app.data.AuthRepo$login$$inlined$map$1.collect(Emitters.kt:219)"
+    )
 
     parsed = parse_crash_log(log, tmp_path)
     assert parsed.found is True

@@ -57,18 +57,20 @@ def test_ctx_main_mode_after_flags_sha_task_and_secrets(tmp_path: Path, monkeypa
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("ai_kit.commands.ctx.shutil.which", lambda name: "/usr/bin/repomix" if name == "repomix" else None)
-    monkeypatch.setattr("ai_kit.core.secrets.shutil.which", lambda _name: None)
 
+    real_run = subprocess.run
     captured_cmds: list[list[str]] = []
 
-    def fake_run(cmd, **_kwargs):
-        captured_cmds.append(cmd)
-        return subprocess.CompletedProcess(
-            args=cmd,
-            returncode=0,
-            stdout="# Files\n## File: app.py\n" + src.read_text(encoding="utf-8"),
-            stderr="",
-        )
+    def fake_run(cmd, **kwargs):
+        if cmd and cmd[0] == "/usr/bin/repomix":
+            captured_cmds.append(cmd)
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=0,
+                stdout="# Files\n## File: app.py\n" + src.read_text(encoding="utf-8"),
+                stderr="",
+            )
+        return real_run(cmd, **kwargs)
 
     monkeypatch.setattr("ai_kit.commands.ctx.subprocess.run", fake_run)
 

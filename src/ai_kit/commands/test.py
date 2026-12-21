@@ -249,7 +249,7 @@ def extract_kotlin_signatures(file_path: Path, max_lines: int = 38) -> str:
             if "*/" not in st:
                 in_multiline_comment = True
             continue
-        if not st or st.startswith("//") or st.startswith("import "):
+        if not st or st.startswith(("//", "import ")):
             continue
         if st.startswith("package "):
             out.append(st)
@@ -290,8 +290,7 @@ def extract_kotlin_signatures(file_path: Path, max_lines: int = 38) -> str:
             brace_depth += st.count("{") - st.count("}")
         else:
             brace_depth += st.count("{") - st.count("}")
-            if brace_depth < 0:
-                brace_depth = 0
+            brace_depth = max(brace_depth, 0)
 
         if len(out) >= max_lines:
             out.append("// ... [сигнатуры обрезаны]")
@@ -370,15 +369,19 @@ def extract_python_signatures(file_path: Path, max_lines: int = 45) -> str:
                     val = f" = {ast.unparse(item.value)}" if item.value is not None else ""
                     out.append(f"    {item.target.id}: {ann}{val}")
                     body_added = True
-                elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    if not item.name.startswith("_") or item.name in ("__init__", "__call__"):
-                        out.append(_format_py_func_sig(item, indent="    "))
-                        body_added = True
+                elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+                    not item.name.startswith("_") or item.name in ("__init__", "__call__")
+                ):
+                    out.append(_format_py_func_sig(item, indent="    "))
+                    body_added = True
             if not body_added:
                 out.append("    ...")
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            if not node.target.id.startswith("_"):
-                out.append(f"{node.target.id}: {ast.unparse(node.annotation)} = ...")
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and not node.target.id.startswith("_")
+        ):
+            out.append(f"{node.target.id}: {ast.unparse(node.annotation)} = ...")
 
         if len(out) >= max_lines:
             out = out[:max_lines]
@@ -439,7 +442,7 @@ def _analyze_python(
         if cp.is_file():
             cfg_texts.append(cp.read_text(encoding="utf-8", errors="ignore"))
     combined_cfg = "\n".join(cfg_texts)
-    detected_stack = [name for name, rx in PY_STACK_MARKERS if re.search(rx, combined_cfg, re.I)]
+    detected_stack = [name for name, rx in PY_STACK_MARKERS if re.search(rx, combined_cfg, re.IGNORECASE)]
     if not detected_stack:
         detected_stack = ["pytest"]
 
@@ -480,9 +483,25 @@ def _analyze_python(
                         for _ in range(node.level - 1):
                             base_dir = base_dir.parent
                         if node.module:
-                            rel_cand = (base_dir / node.module.replace(".", "/")).with_suffix(".py").as_posix()
-                            if rel_cand in all_py:
-                                add_py_dep(rel_cand)
+                            mod_base = base_dir / node.module.replace(".", "/")
+                            for rel_cand in (
+                                mod_base.with_suffix(".py").as_posix(),
+                                (mod_base / "__init__.py").as_posix(),
+                            ):
+                                if rel_cand in all_py:
+                                    add_py_dep(rel_cand)
+                            for alias in node.names:
+                                sub_cand = (mod_base / f"{alias.name}.py").as_posix()
+                                if sub_cand in all_py:
+                                    add_py_dep(sub_cand)
+                        else:
+                            for alias in node.names:
+                                for rel_cand in (
+                                    (base_dir / f"{alias.name}.py").as_posix(),
+                                    (base_dir / alias.name / "__init__.py").as_posix(),
+                                ):
+                                    if rel_cand in all_py:
+                                        add_py_dep(rel_cand)
                     elif node.module:
                         add_py_dep(mod_map.get(node.module))
                         for alias in node.names:
@@ -558,7 +577,7 @@ def _analyze_kotlin(
     pkg_dir = srcset_m.group(3) if srcset_m else ""
     pkg_name = pkg_dir.replace("/", ".")
 
-    pm = re.search(r"^\s*package\s+([A-Za-z0-9_.]+)", target_text, re.M)
+    pm = re.search(r"^\s*package\s+([A-Za-z0-9_.]+)", target_text, re.MULTILINE)
     if pm:
         pkg_name = pm.group(1)
 
@@ -646,7 +665,7 @@ def _analyze_kotlin(
         if gf.is_file():
             gradle_texts.append(gf.read_text(encoding="utf-8", errors="ignore"))
     combined_gradle = "\n".join(gradle_texts)
-    detected_stack = [name for name, rx in KT_STACK_MARKERS if re.search(rx, combined_gradle, re.I)]
+    detected_stack = [name for name, rx in KT_STACK_MARKERS if re.search(rx, combined_gradle, re.IGNORECASE)]
 
     helper_hints: list[str] = []
     uses_coroutines = bool(
@@ -678,7 +697,7 @@ def _analyze_kotlin(
                 fqn_to_file[f"{fp}.{fs}"] = f
                 pkg_stem_to_file[(fp, fs)] = f
 
-        imported_fqns = re.findall(r"^\s*import\s+([A-Za-z0-9_.]+)(?:\s+as\s+\w+)?\s*$", target_text, re.M)
+        imported_fqns = re.findall(r"^\s*import\s+([A-Za-z0-9_.]+)(?:\s+as\s+\w+)?\s*$", target_text, re.MULTILINE)
         cand_files: list[str] = []
 
         def add_dep(rel_f: str | None) -> None:
@@ -841,15 +860,14 @@ def _build_prompt(meta: TestAnalysis) -> str:
             "(CancellationException) и переходы состояния. Избегай тавтологичных тестов и лишних моков."
         )
 
-    return "\n".join([
-        intro,
-        "",
-        PROMPT_OUTPUT_MARKER,
-        "- Используй ТОЛЬКО библиотеки из обнаруженного стека (не выдумывай отсутствующие зависимости).",
-        behavior_rule,
-        "- Продакшен-код НЕ меняй (если в исходнике обнаружен явный баг, кратко укажи его отдельной строкой ДО блока кода).",
-        action_rules,
-    ])
+    return (
+        f"{intro}\n\n"
+        f"{PROMPT_OUTPUT_MARKER}\n"
+        "- Используй ТОЛЬКО библиотеки из обнаруженного стека (не выдумывай отсутствующие зависимости).\n"
+        f"{behavior_rule}\n"
+        "- Продакшен-код НЕ меняй (если в исходнике обнаружен явный баг, кратко укажи его отдельной строкой ДО блока кода).\n"
+        f"{action_rules}"
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
