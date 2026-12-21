@@ -21,7 +21,7 @@ from ai_kit.core.git_repo import find_repo_root, norm_sha8
 TOKEN_RE = re.compile(
     r"(?:^|\n)(?:(FILE|WRITE|NEW_FILE):\s*([^\n]+?)"
     r"|#{1,4}\s*`?([^\s`]+\.[a-zA-Z0-9]+)`?)[ \t]*(?=\n|$)"
-    r"|(?:^|\n)<<<<<<< SEARCH\n(.*?)\n=======\n(.*?)(?<=\n)>>>>>>> REPLACE(?=\n|$)"
+    r"|(?:^|\n)<<<<<<< SEARCH\n(.*?)(?<=\n)=======\n(.*?)(?<=\n)>>>>>>> REPLACE(?=\n|$)"
     r"|(?:^|\n)<<<<<<< CONTENT\n(.*?)(?<=\n)>>>>>>> END(?=\n|$)",
     re.DOTALL,
 )
@@ -30,7 +30,7 @@ SHA_SUFFIX_RE = re.compile(r"\s+\[sha:([0-9a-fA-F]{7,64})\]\s*$")
 
 @dataclass(slots=True)
 class PatchOp:
-    op_type: str       # "PATCH" | "WRITE"
+    op_type: str       # "PATCH" | "WRITE" | "ERROR"
     directive: str     # "FILE" | "WRITE" | "NEW_FILE"
     rel_path: str | None
     expected_sha: str | None
@@ -62,9 +62,12 @@ def parse_patch_ops(text: str) -> list[PatchOp]:
     cur_kind: str | None = None
     cur_file: str | None = None
     cur_sha: str | None = None
+    pending_directive = False
 
     for m in TOKEN_RE.finditer(text):
         if m.group(1):
+            if pending_directive:
+                ops.append(PatchOp("ERROR", cur_kind or "FILE", cur_file, cur_sha, "", ""))
             cur_kind = m.group(1)
             raw_path = m.group(2).strip()
             cur_sha = None
@@ -73,20 +76,31 @@ def parse_patch_ops(text: str) -> list[PatchOp]:
                 cur_sha = sm.group(1).lower()
                 raw_path = raw_path[: sm.start()].strip()
             cur_file = raw_path.strip("`").strip()
+            pending_directive = True
         elif m.group(3):
+            if pending_directive:
+                ops.append(PatchOp("ERROR", cur_kind or "FILE", cur_file, cur_sha, "", ""))
             cur_kind = "FILE"
             cur_file = m.group(3).strip("`").strip()
             cur_sha = None
+            pending_directive = False
         elif m.group(4) is not None:
+            pending_directive = False
+            search_block = m.group(4).removesuffix("\n")
             replace_block = m.group(5).removesuffix("\n")
             ops.append(
-                PatchOp("PATCH", cur_kind or "FILE", cur_file, cur_sha, m.group(4), replace_block)
+                PatchOp("PATCH", cur_kind or "FILE", cur_file, cur_sha, search_block, replace_block)
             )
         elif m.group(6) is not None:
+            pending_directive = False
             content_block = m.group(6).removesuffix("\n")
             ops.append(
                 PatchOp("WRITE", cur_kind or "", cur_file, cur_sha, "", content_block)
             )
+
+    if pending_directive:
+        ops.append(PatchOp("ERROR", cur_kind or "FILE", cur_file, cur_sha, "", ""))
+
     return ops
 
 
@@ -210,6 +224,15 @@ def apply_patch_text(
     applied, failed = 0, 0
 
     for i, op in enumerate(ops, 1):
+        if op.op_type == "ERROR":
+            print(
+                f"❌ [{i}] После {op.directive}: {op.rel_path or ''} "
+                "не найден блок SEARCH/REPLACE или CONTENT",
+                file=sys.stderr,
+            )
+            failed += 1
+            continue
+
         if not op.rel_path:
             print(f"❌ [{i}] Не указан FILE: / WRITE: перед блоком", file=sys.stderr)
             failed += 1

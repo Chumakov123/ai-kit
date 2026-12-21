@@ -1,0 +1,84 @@
+# --- Virtual environments ---
+.venv/
+venv/
+env/
+ENV/
+.python-version
+
+# --- Python bytecode / caches ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyd
+
+# --- Packaging / build ---
+build/
+dist/
+develop-eggs/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+*.egg
+MANIFEST
+
+# --- Linters / type checkers / test caches ---
+.ruff_cache/
+.mypy_cache/
+.dmypy.json
+dmypy.json
+.pytest_cache/
+.pyre/
+.pytype/
+.hypothesis/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+*.cover
+
+# --- Jupyter ---
+.ipynb_checkpoints/
+
+# --- IDEs / editors ---
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.project
+.pydevproject
+
+# --- OS files ---
+.DS_Store
+Thumbs.db
+
+# --- Env / secrets ---
+.env
+.env.*
+!.env.example
+
+# --- Logs / local data ---
+*.log
+local_settings.py
+db.sqlite3
+db.sqlite3-journal
+
+# --- uv / poetry / pipenv (если используешь) ---
+# uv.lock          # раскомментируй, если НЕ хочешь коммитить lock-файл
+# poetry.lock
+# Pipfile.lock
+
+# --- Прочее ---
+.cache/
+.mongodb/
+repomix-output.xml

@@ -1,0 +1,783 @@
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+from ai_kit.core.android import ANDROID_DIFF_EXCLUDES, PYTHON_DIFF_EXCLUDES
+from ai_kit.core.cli_io import emit_output
+from ai_kit.core.config import load_config
+from ai_kit.core.contracts import (
+    PATCH_BLOCK_INSTRUCTIONS,
+    PROMPT_OUTPUT_MARKER,
+    WRITE_BLOCK_INSTRUCTIONS,
+)
+from ai_kit.core.git_repo import file_sha8, find_module_root, find_repo_root, run_git
+from ai_kit.core.secrets import check_secrets
+from ai_kit.core.stack import StackKind, detect_stack
+
+STD_COMPOSE_TYPES = frozenset({
+    "Modifier", "String", "Int", "Long", "Float", "Double", "Boolean", "Unit", "Any",
+    "Color", "Dp", "TextUnit", "TextStyle", "Shape", "Painter", "ImageVector",
+    "PaddingValues", "Arrangement", "Alignment", "State", "MutableState", "Flow",
+    "StateFlow", "SharedFlow", "List", "Set", "Map", "ImmutableList", "PersistentList",
+    "Composable", "Function", "BoxScope", "RowScope", "ColumnScope", "Nothing",
+    "Throwable", "Exception", "CoroutineScope", "SnackbarHostState", "LazyListState",
+})
+
+
+def _run_cmd(cmd: list[str], cwd: Path, timeout: int = 5) -> str:
+    try:
+        res = subprocess.run(
+            cmd,
+            check=False,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+        )
+        return res.stdout.strip() if res.returncode == 0 else ""
+    except (subprocess.SubprocessError, OSError):
+        return ""
+
+
+def _detect_ast_grep(cwd: Path) -> str | None:
+    if shutil.which("ast-grep"):
+        return "ast-grep"
+    if shutil.which("sg"):
+        ver = _run_cmd(["sg", "--version"], cwd, timeout=2)
+        if "ast-grep" in ver.lower():
+            return "sg"
+    return None
+
+
+def safe_truncate_md(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    cut = text.rfind("\n", 0, max(0, limit - 80))
+    if cut <= 0:
+        cut = max(0, limit - 80)
+    chunk = text[:cut]
+    if chunk.count("```") % 2 == 1:
+        chunk += "\n```"
+    return chunk + "\n... [обрезано по бюджету контекста]"
+
+
+def build_intent_block(
+    repo_root: Path,
+    *,
+    branch: str,
+    explicit_intent: str,
+    base_ref: str,
+) -> str:
+    intent_lines: list[str] = []
+    if explicit_intent:
+        intent_lines.append(f"- **Заявленная цель:** {explicit_intent}")
+
+    ticket_m = re.search(r"([A-Z]{2,10}-\d+|#\d+)", branch)
+    if ticket_m:
+        intent_lines.append(f"- **Тикет из ветки:** {ticket_m.group(1)}")
+
+    resolved_base = base_ref
+    if not resolved_base:
+        for cand in ("origin/main", "main", "origin/master", "master", "develop"):
+            if run_git(repo_root, ["rev-parse", "--verify", "--quiet", cand]):
+                resolved_base = cand
+                break
+
+    if resolved_base and branch != resolved_base:
+        commits = run_git(repo_root, ["log", "-n", "5", "--oneline", f"{resolved_base}..HEAD"])
+        if commits:
+            formatted = " | ".join(commits.splitlines())
+            intent_lines.append(f"- **Коммиты ветки ({resolved_base}..HEAD):** {formatted}")
+
+    task_file = repo_root / ".ai" / "current-task.md"
+    if task_file.is_file():
+        txt = "\n".join(task_file.read_text(encoding="utf-8", errors="ignore").splitlines()[:15]).strip()
+        if txt:
+            intent_lines.append(f"- **Текущая задача (.ai/current-task.md):**\n{txt}")
+
+    return ("### Намерение (Intent)\n" + "\n".join(intent_lines)) if intent_lines else ""
+
+
+def extract_composable_param_types(diff_str: str) -> list[str]:
+    lines: list[tuple[bool, str]] = []
+    for raw in diff_str.splitlines():
+        if raw.startswith(("---", "+++", "@@", "diff ", "index ", "-")):
+            continue
+        is_added = raw.startswith("+")
+        lines.append((is_added, raw[1:] if raw[:1] in ("+", " ") else raw))
+
+    cand: list[str] = []
+    for i, (_, ln) in enumerate(lines):
+        if "@Composable" not in ln:
+            continue
+        window = lines[i : min(len(lines), i + 25)]
+        if not any(w[0] for w in window[:8]):
+            continue
+        joined = "\n".join(w[1] for w in window)
+        fm = re.search(r"\bfun\s+(?:[A-Z]\w*\.)?([A-Z]\w*)\s*\(", joined)
+        if not fm:
+            continue
+        pos = fm.end() - 1
+        depth = 0
+        end_pos = -1
+        for j in range(pos, len(joined)):
+            ch = joined[j]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    end_pos = j
+                    break
+        if end_pos <= pos:
+            continue
+        params_str = joined[pos + 1 : end_pos]
+        clean_chars: list[str] = []
+        b_depth = 0
+        in_default = False
+        for ch in params_str:
+            if ch in "([{":
+                b_depth += 1
+            elif ch in ")]}":
+                b_depth = max(0, b_depth - 1)
+            elif ch == "=" and b_depth == 0:
+                in_default = True
+                continue
+            elif ch == "," and b_depth == 0:
+                in_default = False
+            if not in_default:
+                clean_chars.append(ch)
+        clean_params = "".join(clean_chars)
+        for tm in re.finditer(r"(?::|<|,|\(|->)\s*([A-Z][A-Za-z0-9_]+)", clean_params):
+            t = tm.group(1)
+            if t not in STD_COMPOSE_TYPES and t not in cand:
+                cand.append(t)
+    return cand[:4]
+
+
+def _module_rel(repo_root: Path, rel_path: str) -> str:
+    mr = find_module_root(repo_root, rel_path)
+    return "." if mr == repo_root else str(mr.relative_to(repo_root))
+
+
+def _find_kt_type_definition(
+    repo_root: Path,
+    type_name: str,
+    touched_modules: set[str],
+    sg_bin: str | None,
+) -> tuple[str, int] | None:
+    search_roots = [m for m in sorted(touched_modules) if m != "."]
+    if "." not in search_roots:
+        search_roots.append(".")
+
+    if sg_bin:
+        for kw in ("data class", "sealed interface", "sealed class", "enum class"):
+            for sr in search_roots:
+                out = _run_cmd(
+                    [sg_bin, "run", "--lang", "kotlin", "--pattern", f"{kw} {type_name}", "--json", sr],
+                    repo_root,
+                    timeout=4,
+                )
+                if not out:
+                    continue
+                try:
+                    hits = json.loads(out)
+                    if hits:
+                        h = hits[0]
+                        return str(h["file"]), int(h["range"]["start"]["line"]) + 1
+                except (json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError):
+                    pass
+
+    hits_raw = run_git(
+        repo_root,
+        [
+            "grep", "-n", "-E", "-e",
+            rf"\b(data class|sealed interface|sealed class|enum class)\s+{type_name}\b",
+            "--", "*.kt",
+        ],
+    )
+    if not hits_raw:
+        return None
+    hits = hits_raw.splitlines()
+    same_mod = [h for h in hits if _module_rel(repo_root, h.split(":", 1)[0]) in touched_modules]
+    chosen = same_mod[0] if same_mod else hits[0]
+    fpath, lno_s = chosen.split(":", 2)[:2]
+    return fpath, int(lno_s)
+
+
+def _enrich_android(
+    repo_root: Path,
+    diff_text: str,
+    changed_files: list[str],
+    *,
+    slim: bool,
+    no_callers: bool,
+    mode: str,
+    lint_cli_out: str,
+) -> list[str]:
+    changed_set = set(changed_files)
+    touched_modules = {_module_rel(repo_root, f) for f in changed_files}
+    sg_bin = _detect_ast_grep(repo_root) if not slim else None
+    parts: list[str] = []
+
+    needs_sdk = any(
+        f.endswith((".kt", ".java", "AndroidManifest.xml", "build.gradle.kts", "build.gradle", "libs.versions.toml"))
+        for f in changed_files
+    )
+    if needs_sdk:
+        sdk_candidates = [repo_root / m / "build.gradle.kts" for m in sorted(touched_modules) if m != "."]
+        sdk_candidates += [
+            repo_root / "app" / "build.gradle.kts",
+            repo_root / "build.gradle.kts",
+            repo_root / "gradle" / "libs.versions.toml",
+        ]
+        seen: list[str] = []
+        for gradle_cand in sdk_candidates:
+            if gradle_cand.is_file():
+                content = gradle_cand.read_text(encoding="utf-8", errors="ignore")
+                for key in ("minSdk", "targetSdk", "compileSdk"):
+                    m = re.search(rf"\b{key}\s*=?\s*(\d+|libs\.versions\.[A-Za-z0-9_.-]+)", content)
+                    if m:
+                        entry = f"{key}={m.group(1)}"
+                        if entry not in seen:
+                            seen.append(entry)
+        if seen:
+            parts.append("- **SDK конфиг:** " + ", ".join(seen[:6]))
+
+    if slim:
+        return parts
+
+    if "@Composable" in diff_text:
+        type_snippets: list[str] = []
+        for t in extract_composable_param_types(diff_text):
+            found = _find_kt_type_definition(repo_root, t, touched_modules, sg_bin)
+            if not found:
+                continue
+            fpath, lno = found
+            fp = repo_root / fpath
+            if fp.is_file():
+                flines = fp.read_text(encoding="utf-8", errors="ignore").splitlines()
+                idx = max(0, lno - 4)
+                snippet = "\n".join(flines[idx : min(len(flines), lno + 12)])
+                type_snippets.append(f"// {fpath}:{lno}\n{snippet}")
+        if type_snippets:
+            parts.append(
+                "**Compose State-типы из параметров:**\n```kotlin\n"
+                + "\n\n".join(type_snippets)
+                + "\n```"
+            )
+
+    test_notes: list[str] = []
+    for f in changed_files:
+        if "/src/main/" in f and f.endswith(".kt"):
+            stem = Path(f).stem
+            mod_root = find_module_root(repo_root, f)
+            candidates = (
+                list(mod_root.glob(f"src/test/**/{stem}Test.kt"))
+                + list(mod_root.glob(f"src/test/**/{stem}Tests.kt"))
+            )
+            if not candidates:
+                candidates = (
+                    list(repo_root.glob(f"**/src/test/**/{stem}Test.kt"))
+                    + list(repo_root.glob(f"**/src/test/**/{stem}Tests.kt"))
+                )
+            if not candidates:
+                test_notes.append(f"- `{f}`: нет `{stem}Test.kt`")
+            else:
+                rel_t = str(candidates[0].relative_to(repo_root))
+                status = "обновлён в diff" if rel_t in changed_set else "НЕ затронут в diff"
+                test_notes.append(f"- `{f}` -> `{rel_t}` ({status})")
+    if test_notes:
+        parts.append("**Тесты:**\n" + "\n".join(test_notes[:8]))
+
+    if mode == "review" and not no_callers:
+        sig_names: list[str] = []
+        sig_re = re.compile(
+            r"^[+-]\s*(?:(?:override|suspend|inline|private|internal|public|protected|open)\s+)*"
+            r"fun\s+([a-zA-Z_][A-Za-z0-9_]{2,})\s*\(",
+            re.MULTILINE,
+        )
+        for m in sig_re.finditer(diff_text):
+            name = m.group(1)
+            if name not in sig_names and not name.startswith(("on", "get", "set")) and len(name) > 4:
+                sig_names.append(name)
+        caller_lines: list[str] = []
+        for fn in sig_names[:3]:
+            hits_raw = run_git(
+                repo_root,
+                ["grep", "-n", "-E", "-e", rf"\b{re.escape(fn)}\s*\(", "--", "*.kt", "*.java"],
+            )
+            filtered: list[str] = []
+            for h in hits_raw.splitlines():
+                split_h = h.split(":", 2)
+                if len(split_h) < 3:
+                    continue
+                hf, _, code = split_h
+                if hf in changed_set:
+                    continue
+                st = code.strip()
+                if st.startswith(("//", "*", "/*", "import ")) or re.search(rf"\bfun\s+{re.escape(fn)}\b", st):
+                    continue
+                filtered.append(h)
+            filtered.sort(
+                key=lambda h: 0 if _module_rel(repo_root, h.split(":", 1)[0]) in touched_modules else 1
+            )
+            if filtered:
+                caller_lines.append(f"`{fn}` callers:\n  " + "\n  ".join(filtered[:4]))
+        if caller_lines:
+            parts.append("**Callers изменённых функций:**\n```text\n" + "\n".join(caller_lines) + "\n```")
+
+    lint_notes: list[str] = []
+    if lint_cli_out:
+        lint_notes.append(lint_cli_out[:1200])
+    else:
+        now = time.time()
+        for rep in list(repo_root.glob("**/build/reports/detekt/*.xml"))[:5]:
+            if now - rep.stat().st_mtime < 900:
+                try:
+                    tree = ET.parse(rep)
+                    for fe in tree.findall(".//file"):
+                        fname = fe.attrib.get("name", "").replace("\\", "/")
+                        if any(fname == cf or fname.endswith("/" + cf) for cf in changed_files):
+                            for err in fe.findall("error")[:4]:
+                                lint_notes.append(
+                                    f"[detekt] {Path(fname).name}:{err.attrib.get('line')} "
+                                    f"{err.attrib.get('message')}"
+                                )
+                except (OSError, ET.ParseError):
+                    pass
+    if lint_notes:
+        parts.append("**Статический анализ (hints):**\n```text\n" + "\n".join(lint_notes[:10]) + "\n```")
+
+    return parts
+
+
+def _enrich_python(
+    repo_root: Path,
+    diff_text: str,
+    changed_files: list[str],
+    *,
+    slim: bool,
+    no_callers: bool,
+    mode: str,
+    lint_cli_out: str,
+) -> list[str]:
+    changed_set = set(changed_files)
+    parts: list[str] = []
+
+    pyproject = repo_root / "pyproject.toml"
+    if pyproject.is_file():
+        txt = pyproject.read_text(encoding="utf-8", errors="ignore")
+        m = re.search(r'requires-python\s*=\s*"([^"]+)"', txt)
+        if m:
+            parts.append(f"- **Python конфиг:** requires-python={m.group(1)}")
+
+    if slim:
+        return parts
+
+    test_notes: list[str] = []
+    for f in changed_files:
+        if f.endswith(".py") and not f.startswith("tests/") and Path(f).name != "__init__.py":
+            stem = Path(f).stem
+            candidates = list(repo_root.glob(f"tests/**/test_{stem}.py"))
+            if not candidates:
+                test_notes.append(f"- `{f}`: нет `test_{stem}.py`")
+            else:
+                rel_t = str(candidates[0].relative_to(repo_root))
+                status = "обновлён в diff" if rel_t in changed_set else "НЕ затронут в diff"
+                test_notes.append(f"- `{f}` -> `{rel_t}` ({status})")
+    if test_notes:
+        parts.append("**Тесты:**\n" + "\n".join(test_notes[:8]))
+
+    if mode == "review" and not no_callers:
+        sig_names: list[str] = []
+        for m in re.finditer(r"^[+-]\s*(?:async\s+)?def\s+([a-zA-Z_][A-Za-z0-9_]{2,})\s*\(", diff_text, re.MULTILINE):
+            name = m.group(1)
+            if not name.startswith("_") and name not in sig_names and len(name) > 4:
+                sig_names.append(name)
+        caller_lines: list[str] = []
+        for fn in sig_names[:3]:
+            hits_raw = run_git(repo_root, ["grep", "-n", "-E", "-e", rf"\b{re.escape(fn)}\s*\(", "--", "*.py"])
+            filtered: list[str] = []
+            for h in hits_raw.splitlines():
+                split_h = h.split(":", 2)
+                if len(split_h) < 3:
+                    continue
+                hf, _, code = split_h
+                if hf in changed_set:
+                    continue
+                st = code.strip()
+                if st.startswith("#") or re.search(rf"\bdef\s+{re.escape(fn)}\b", st):
+                    continue
+                filtered.append(h)
+            if filtered:
+                caller_lines.append(f"`{fn}` callers:\n  " + "\n  ".join(filtered[:4]))
+        if caller_lines:
+            parts.append("**Callers изменённых функций:**\n```text\n" + "\n".join(caller_lines) + "\n```")
+
+    if lint_cli_out:
+        parts.append("**Статический анализ (hints):**\n```text\n" + lint_cli_out[:1200] + "\n```")
+
+    return parts
+
+
+def build_enrichment_block(
+    repo_root: Path,
+    diff_text: str,
+    changed_files: list[str],
+    *,
+    stack: StackKind,
+    slim: bool,
+    no_callers: bool,
+    mode: str,
+    lint_cli_out: str,
+) -> str:
+    budget = min(7000, max(2500, len(diff_text) // 2))
+    if stack == "python":
+        enrich_parts = _enrich_python(
+            repo_root, diff_text, changed_files, slim=slim, no_callers=no_callers, mode=mode, lint_cli_out=lint_cli_out
+        )
+        header = "### Обогащение (Python Context)"
+    else:
+        enrich_parts = _enrich_android(
+            repo_root, diff_text, changed_files, slim=slim, no_callers=no_callers, mode=mode, lint_cli_out=lint_cli_out
+        )
+        header = "### Обогащение (Android Context)"
+
+    if not enrich_parts:
+        return ""
+
+    assembled: list[str] = []
+    used = 0
+    for part in enrich_parts:
+        sep_len = 2 if assembled else 0
+        if used + sep_len + len(part) <= budget:
+            assembled.append(part)
+            used += sep_len + len(part)
+        else:
+            remaining = budget - used - sep_len
+            if remaining > 350:
+                assembled.append(safe_truncate_md(part, remaining))
+            break
+
+    return (f"{header}\n" + "\n\n".join(assembled)) if assembled else ""
+
+
+def _run_lint_hints(repo_root: Path, stack: StackKind) -> str:
+    if stack == "python":
+        ruff_bin = repo_root / ".venv" / "bin" / "ruff"
+        ruff_exe = str(ruff_bin) if ruff_bin.is_file() else shutil.which("ruff")
+        if not ruff_exe:
+            return ""
+        res = subprocess.run(
+            [ruff_exe, "check", "."],
+            check=False,
+            cwd=repo_root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+        )
+        return "\n".join(res.stdout.splitlines()[-30:]) if res.returncode != 0 else ""
+
+    gradlew = repo_root / "gradlew"
+    if not gradlew.is_file():
+        return ""
+    if shutil.which("ai-gradle"):
+        cmd = ["ai-gradle", "detekt", "ktlintCheck", "--continue"]
+    elif shutil.which("rtk"):
+        cmd = ["rtk", str(gradlew), "--console=plain", "detekt", "ktlintCheck", "--continue"]
+    else:
+        cmd = [str(gradlew), "--console=plain", "detekt", "ktlintCheck", "--continue"]
+
+    res = subprocess.run(
+        cmd,
+        check=False,
+        cwd=repo_root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+    )
+    return "\n".join(res.stdout.splitlines()[-30:])
+
+
+def _build_prompt(mode: str, stack: StackKind, has_intent: bool) -> str:
+    if mode == "commit":
+        return (
+            "Напиши краткий commit message по стандарту Conventional Commits на основе этих изменений "
+            "(только заголовок, и если нужно — 2-3 буллета в теле):"
+        )
+
+    if mode == "agent":
+        if stack == "python":
+            return (
+                "Изучи текущие изменения (diff ниже — якорь; детали и определения добирай сам).\n"
+                "1. Проверь всех потребителей изменённых функций/классов по репозиторию на регрессии.\n"
+                "2. Проверь обработку ошибок, типы, граничные случаи и тесты.\n"
+                "3. Запусти проверки через pytest / ruff и укажи конкретные file:line, если есть проблемы."
+            )
+        return (
+            "Изучи текущие изменения (diff ниже — якорь; детали и определения добирай сам).\n"
+            "1. Через android studio find-usages / поиск проверь всех потребителей изменённых символов на регрессии.\n"
+            "2. Проверь зависимости, minSdk, Coroutines/Lifecycle и стабильность Compose-состояния.\n"
+            "3. Запусти проверки через ai-gradle / android studio analyze-file и укажи конкретные file:line, если есть проблемы."
+        )
+
+    # review
+    if stack == "python":
+        intro = (
+            "Ты Senior Python-разработчик (CLI, stdlib, pytest, ruff). Проведи код-ревью diff ниже.\n"
+            "Фокус:\n"
+            "1. Логические баги, граничные случаи (пустой ввод, кодировки, Windows/CRLF, пути вне корня).\n"
+            "2. Работа с subprocess, файловой системой, регулярными выражениями и утечки ресурсов.\n"
+            "3. Обратная совместимость CLI-флагов и покрытие тестами.\n"
+        )
+    else:
+        intro = (
+            "Ты Senior Android-developer (Kotlin, Jetpack Compose, Coroutines). Проведи код-ревью diff ниже.\n"
+            "Фокус:\n"
+            "1. Логические баги, гонки (race conditions, двойные клики), потеря состояния (rotation / process death).\n"
+            "2. Coroutines & Lifecycle: проглатывание CancellationException, работа на Main-потоке, сбор Flow вне lifecycle.\n"
+            "3. Jetpack Compose: лишние рекомпозиции (нестабильные типы/лямбды), сайд-эффекты вне *Effect, state hoisting.\n"
+            "4. Совместимость с minSdk, устаревшие API, ошибки в build.gradle.kts / libs.versions.toml / ProGuard.\n"
+        )
+
+    rules = [
+        f"\n{PROMPT_OUTPUT_MARKER}",
+        "- НЕ комментируй форматирование, отступы, порядок импортов и вкусовщину (это проверяет линтер).",
+    ]
+    if has_intent:
+        rules.append(
+            "- Учитывай блок «Намерение» — не предлагай откатывать изменения, которые прямо соответствуют цели задачи."
+        )
+    rules.extend([
+        (
+            "- Confidence Gate: не выдумывай [MEDIUM] придирки ради галочки. "
+            + "Указывай проблему только если уверен (80%+) и есть конкретный сценарий отказа."
+        ),
+        "- Формат проблемы: #N [CRITICAL|HIGH|MEDIUM] file:line + сценарий отказа и краткое решение.",
+        "- Если критических проблем нет, напиши об этом кратко в 1-2 строках.",
+        (
+            '- Патчи на этапе ревью НЕ пиши. Но если пользователь ответит "fix ..." '
+            + '(например "fix 1, 2" или "fix all"), выдай ТОЛЬКО исправления для указанных пунктов '
+            + "без лишнего текста строго внутри ОДНОГО markdown-блока ```text в формате:"
+        ),
+        PATCH_BLOCK_INSTRUCTIONS,
+        "Для создания нового файла используй формат:",
+        WRITE_BLOCK_INSTRUCTIONS,
+        "(Поле [sha:...] копируй только если оно указано в «Метаданных diff».)",
+    ])
+    return intro + "\n".join(rules)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="ai-diff", description="Prepare git diff with context for AI review/commit")
+    p.add_argument("-s", "--staged", action="store_true", help="Diff staged changes (--cached)")
+    p.add_argument("-c", "--commit", action="store_true", help="Generate Conventional Commit prompt (implies -s)")
+    p.add_argument("-a", "--agent", action="store_true", help="Agent anchor mode (-U2)")
+    p.add_argument("-w", "--whole-fn", action="store_true", help="Include enclosing function context (-W)")
+    p.add_argument("-u", "--unified", action="store_true", help="Default unified context (-U12)")
+    p.add_argument("--compact", action="store_true", help="Compact mode (-U4 and excludes PROJECT_MAP.md)")
+    p.add_argument("--slim", action="store_true", help="Minimal enrichment (Intent + SDK/runtime config only)")
+    p.add_argument("--no-callers", action="store_true", help="Disable callers lookup in enrichment")
+    p.add_argument("--allow-secrets", action="store_true", help="Do not abort if secret scanner flags the diff")
+    p.add_argument("-i", "--intent", default="", help="Explicit developer intent (why this change is made)")
+    p.add_argument("-b", "--base", default="", help="Base branch for commit intent log (auto-detected by default)")
+    p.add_argument("--no-enrich", action="store_true", help="Disable context enrichment")
+    p.add_argument("--no-prompt", action="store_true", help="Do not prepend prompt to diff")
+    p.add_argument("--lint", action="store_true", help="Run linter check and attach hints")
+    p.add_argument("--stdout", action="store_true", help="Print to stdout instead of clipboard")
+    p.add_argument("--max-tokens", type=int, default=None, help="Warn if output exceeds N estimated tokens")
+    p.add_argument("targets", nargs="*", help="Revisions/ranges and/or paths")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+
+    mode = "review"
+    use_cached = args.staged
+    enrich = not args.no_enrich
+    context_flag = "-U12"
+
+    if args.commit:
+        mode = "commit"
+        use_cached = True
+        enrich = False
+    elif args.agent:
+        mode = "agent"
+        context_flag = "-U2"
+
+    if args.whole_fn:
+        context_flag = "-W"
+    elif args.unified:
+        context_flag = "-U12"
+    elif args.compact:
+        context_flag = "-U4"
+
+    repo_root = find_repo_root(require_git=True)
+    if repo_root is None:
+        print("❌ Текущая директория не является git-репозиторием.", file=sys.stderr)
+        return 1
+
+    cfg = load_config(repo_root)
+    max_tokens = args.max_tokens if args.max_tokens is not None else cfg.max_tokens
+    stack = detect_stack(repo_root)
+
+    revs: list[str] = []
+    paths: list[str] = []
+    for arg in args.targets:
+        if ".." in arg or run_git(repo_root, ["rev-parse", "--verify", "--quiet", f"{arg}^{{object}}"]):
+            revs.append(arg)
+        else:
+            paths.append(arg)
+    if not paths:
+        paths = [":/"]
+
+    base_excludes = PYTHON_DIFF_EXCLUDES if stack == "python" else ANDROID_DIFF_EXCLUDES
+    excludes = [*base_excludes, *(f":(top,exclude){pat}" for pat in cfg.extra_excludes)]
+    if args.compact:
+        excludes.append(":(top,exclude)PROJECT_MAP.md")
+
+    common_diff_flags = ["-M", "-C", "--no-color", "--no-ext-diff", "--no-textconv"]
+    if use_cached:
+        common_diff_flags.append("--cached")
+
+    git_diff_cmd = [
+        "git", "-C", str(repo_root), "diff",
+        context_flag, "--diff-algorithm=histogram",
+        *common_diff_flags,
+        "--src-prefix=a/", "--dst-prefix=b/",
+        *revs, "--", *paths, *excludes,
+    ]
+    diff_res = subprocess.run(
+        git_diff_cmd,
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    diff_body = diff_res.stdout.rstrip("\n")
+
+    untracked = run_git(
+        repo_root,
+        ["ls-files", "--others", "--exclude-standard", "--", *paths, *excludes],
+        timeout=10,
+    )
+
+    if not diff_body:
+        print("⚠️ Нет отслеживаемых изменений.", file=sys.stderr)
+        if untracked:
+            print("📄 Найдены untracked файлы — выполните 'git add -N .' чтобы включить их в diff:", file=sys.stderr)
+            print(untracked, file=sys.stderr)
+        return 1
+
+    if not check_secrets(diff_body, allow_secrets=args.allow_secrets, git_diff=True):
+        return 2
+
+    diff_stat = run_git(repo_root, ["diff", "--stat", *common_diff_flags, *revs, "--", *paths, *excludes])
+    changed_raw = run_git(repo_root, ["diff", "--name-only", *common_diff_flags, *revs, "--", *paths, *excludes])
+    changed_files = [f for f in changed_raw.splitlines() if f.strip()]
+    branch_name = run_git(repo_root, ["branch", "--show-current"]) or "detached"
+
+    lint_hint = _run_lint_hints(repo_root, stack) if args.lint else ""
+
+    intent_block = build_intent_block(
+        repo_root,
+        branch=branch_name,
+        explicit_intent=args.intent.strip(),
+        base_ref=args.base.strip(),
+    )
+    enrichment_block = ""
+    if enrich:
+        enrichment_block = build_enrichment_block(
+            repo_root,
+            diff_body,
+            changed_files,
+            stack=stack,
+            slim=args.slim,
+            no_callers=args.no_callers,
+            mode=mode,
+            lint_cli_out=lint_hint,
+        )
+
+    sha_lines: list[str] = []
+    if mode in ("review", "agent") and changed_files:
+        for f in changed_files[:30]:
+            h = file_sha8(repo_root / f)
+            if h:
+                sha_lines.append(f"  - `{f}` `[sha:{h}]`")
+    sha_block = ("- **Контрольные SHA (для ai-apply):**\n" + "\n".join(sha_lines)) if sha_lines else ""
+
+    if mode != "commit" and not intent_block:
+        print('ℹ️  Блок «Намерение» пуст (передайте -i "..." или создайте .ai/current-task.md).', file=sys.stderr)
+
+    sections: list[str] = []
+    if not args.no_prompt:
+        sections.append(_build_prompt(mode, stack, bool(intent_block)))
+    if enrichment_block:
+        sections.append(enrichment_block)
+
+    meta_lines = [
+        "### Метаданные diff",
+        f"- **Ветка:** {branch_name}",
+    ]
+    if revs:
+        meta_lines.append(f"- **Диапазон:** {' '.join(revs)}")
+    meta_lines.append(f"- **Статистика:**\n```text\n{diff_stat}\n```")
+    if sha_block:
+        meta_lines.append(sha_block)
+    if untracked:
+        meta_lines.append(f"- **Untracked файлы (не в diff):**\n```text\n{untracked}\n```")
+    sections.append("\n".join(meta_lines))
+
+    if intent_block:
+        sections.append(intent_block)
+
+    fence = "`" * 3
+    sections.append(f"### Diff\n{fence}diff\n{diff_body}\n{fence}")
+
+    if not args.no_prompt and mode == "review":
+        if intent_block:
+            sections.append(
+                '> Напоминание: учитывай «Намерение», Confidence Gate 80%+, без вкусовщины. Патчи не пиши до команды "fix ...".'
+            )
+        else:
+            sections.append(
+                '> Напоминание: Confidence Gate 80%+, без вкусовщины. Патчи не пиши до команды "fix ...".'
+            )
+
+    output = "\n\n".join(sections)
+
+    tags = [mode, context_flag]
+    if args.slim:
+        tags.append("slim")
+    if args.compact:
+        tags.append("compact")
+    summary = f"✅ [{' | '.join(tags)}] Скопировано! Символов: {len(output)}"
+
+    rc = emit_output(
+        output,
+        to_stdout=args.stdout,
+        max_tokens=max_tokens,
+        summary_line=summary,
+        large_hint="Совет: 'ai-diff --compact' или '--slim', либо срез по модулю.",
+    )
+    if untracked and not args.stdout:
+        print("ℹ️  Есть untracked-файлы (указаны в контексте). Для включения в diff: git add -N .")
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -15,8 +15,8 @@ dev = ["pytest>=8.0", "ruff>=0.6"]
 [project.scripts]
 ai-apply = "ai_kit.commands.apply:main"
 # Раскомментируйте по мере переноса остальных скриптов:
-# ai-gradle = "ai_kit.commands.gradle:main"
-# ai-diff = "ai_kit.commands.diff:main"
+ai-gradle = "ai_kit.commands.gradle:main"
+ai-diff = "ai_kit.commands.diff:main"
 # ai-ctx = "ai_kit.commands.ctx:main"
 # ai-fix = "ai_kit.commands.fix:main"
 # ai-test = "ai_kit.commands.test:main"
