@@ -293,7 +293,7 @@ def _enrich_android(
             if not candidates:
                 test_notes.append(f"- `{f}`: нет `{stem}Test.kt`")
             else:
-                rel_t = str(candidates[0].relative_to(repo_root))
+                rel_t = candidates[0].relative_to(repo_root).as_posix()
                 status = "обновлён в diff" if rel_t in changed_set else "НЕ затронут в diff"
                 test_notes.append(f"- `{f}` -> `{rel_t}` ({status})")
     if test_notes:
@@ -392,7 +392,7 @@ def _enrich_python(
             if not candidates:
                 test_notes.append(f"- `{f}`: нет `test_{stem}.py`")
             else:
-                rel_t = str(candidates[0].relative_to(repo_root))
+                rel_t = candidates[0].relative_to(repo_root).as_posix()
                 status = "обновлён в diff" if rel_t in changed_set else "НЕ затронут в diff"
                 test_notes.append(f"- `{f}` -> `{rel_t}` ({status})")
     if test_notes:
@@ -506,9 +506,10 @@ def _run_lint_hints(repo_root: Path, stack: StackKind) -> str:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
         errors="replace",
     )
-    return "\n".join(res.stdout.splitlines()[-30:])
+    return "\n".join(res.stdout.splitlines()[-30:]) if res.returncode != 0 else ""
 
 
 def _build_prompt(mode: str, stack: StackKind, has_intent: bool) -> str:
@@ -634,12 +635,23 @@ def main(argv: list[str] | None = None) -> int:
     max_tokens = args.max_tokens if args.max_tokens is not None else cfg.max_tokens
     stack = detect_stack(repo_root)
 
+    cwd = Path.cwd().resolve()
     revs: list[str] = []
     paths: list[str] = []
     for arg in args.targets:
-        if ".." in arg or run_git(repo_root, ["rev-parse", "--verify", "--quiet", f"{arg}^{{object}}"]):
+        local_candidate = (cwd / arg).resolve()
+        is_explicit_path = arg.startswith(("./", "../", ".\\", "..\\", "/")) or local_candidate.exists()
+        if not is_explicit_path and (
+            ".." in arg or run_git(repo_root, ["rev-parse", "--verify", "--quiet", f"{arg}^{{object}}"])
+        ):
             revs.append(arg)
         else:
+            if local_candidate.exists() or arg.startswith(("./", "../", ".\\", "..\\")):
+                try:
+                    paths.append(local_candidate.relative_to(repo_root).as_posix())
+                    continue
+                except ValueError:
+                    pass
             paths.append(arg)
     if not paths:
         paths = [":/"]
@@ -668,6 +680,10 @@ def main(argv: list[str] | None = None) -> int:
         encoding="utf-8",
         errors="replace",
     )
+    if diff_res.returncode != 0:
+        err_msg = diff_res.stderr.strip() or f"git diff завершился с кодом {diff_res.returncode}"
+        print(f"❌ {err_msg}", file=sys.stderr)
+        return diff_res.returncode
     diff_body = diff_res.stdout.rstrip("\n")
 
     untracked = run_git(

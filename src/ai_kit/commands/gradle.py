@@ -34,7 +34,8 @@ NOISE_PATTERNS = (
 
 
 def _is_java_home(path: Path) -> bool:
-    java_bin = path / "bin" / "java"
+    exe_name = "java.exe" if os.name == "nt" else "java"
+    java_bin = path / "bin" / exe_name
     return java_bin.is_file() and os.access(java_bin, os.X_OK)
 
 
@@ -61,15 +62,19 @@ def build_java_env(project_root: Path) -> dict[str, str]:
     existing = env.get("JAVA_HOME")
     if existing and _is_java_home(Path(existing)):
         return env
-    if shutil.which("java", path=env.get("PATH")):
+
+    from_props = _read_gradle_java_home(project_root)
+    if from_props:
+        env["JAVA_HOME"] = str(from_props)
+        env["PATH"] = f"{from_props / 'bin'}{os.pathsep}{env.get('PATH', '')}"
+        return env
+
+    java_in_path = shutil.which("java", path=env.get("PATH"))
+    if java_in_path and not (sys.platform == "darwin" and Path(java_in_path) == Path("/usr/bin/java")):
         return env
 
     home = Path.home()
     candidates: list[Path] = []
-
-    from_props = _read_gradle_java_home(project_root)
-    if from_props:
-        candidates.append(from_props)
 
     if Path("/usr/libexec/java_home").is_file():
         try:
@@ -120,8 +125,9 @@ def build_java_env(project_root: Path) -> dict[str, str]:
 
 def find_gradle_cmd(start_dir: Path) -> tuple[list[str], Path]:
     cur = start_dir.resolve()
+    wrapper_name = "gradlew.bat" if os.name == "nt" else "gradlew"
     while True:
-        wrapper = cur / "gradlew"
+        wrapper = cur / wrapper_name
         if wrapper.is_file():
             return [str(wrapper)], cur
         if cur.parent == cur:
@@ -233,9 +239,20 @@ def _parse_cli_args(raw_args: list[str]) -> tuple[bool, bool, int, list[str]]:
             raw_mode = True
         elif a == "--warnings":
             show_warnings = True
-        elif a == "--max-lines" and i + 1 < len(raw_args):
-            i += 1
-            max_lines = int(raw_args[i])
+        elif a == "--max-lines" or a.startswith("--max-lines="):
+            if a.startswith("--max-lines="):
+                val_str = a.split("=", 1)[1]
+            else:
+                if i + 1 >= len(raw_args):
+                    raise ValueError("--max-lines требует целочисленный аргумент >= 1")
+                i += 1
+                val_str = raw_args[i]
+            try:
+                max_lines = int(val_str)
+            except ValueError as exc:
+                raise ValueError(f"Некорректное значение --max-lines: {val_str}") from exc
+            if max_lines < 1:
+                raise ValueError(f"--max-lines должно быть >= 1, получено: {max_lines}")
         else:
             gradle_args.append(a)
         i += 1
@@ -244,7 +261,11 @@ def _parse_cli_args(raw_args: list[str]) -> tuple[bool, bool, int, list[str]]:
 
 def main(argv: list[str] | None = None) -> int:
     raw_args = sys.argv[1:] if argv is None else argv
-    raw_mode, show_warnings, max_lines, gradle_args = _parse_cli_args(raw_args)
+    try:
+        raw_mode, show_warnings, max_lines, gradle_args = _parse_cli_args(raw_args)
+    except ValueError as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        return 2
 
     gradle_cmd, project_root = find_gradle_cmd(Path.cwd())
     if gradle_cmd == ["gradle"] and not shutil.which("gradle"):
@@ -272,17 +293,25 @@ def main(argv: list[str] | None = None) -> int:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
         errors="replace",
     )
 
     raw_lines: list[str] = []
-    with log_path.open("w", encoding="utf-8") as lf:
+    try:
+        with log_path.open("w", encoding="utf-8") as lf:
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    lf.write(line)
+                    raw_lines.append(ANSI_RE.sub("", line.rstrip("\r\n")))
+    except BaseException:
+        if proc.poll() is None:
+            proc.terminate()
+        raise
+    finally:
         if proc.stdout is not None:
-            for line in proc.stdout:
-                lf.write(line)
-                raw_lines.append(ANSI_RE.sub("", line.rstrip("\r\n")))
-
-    rc = proc.wait()
+            proc.stdout.close()
+        rc = proc.wait()
     elapsed = time.time() - start_time
 
     executed_tasks = 0
@@ -433,10 +462,18 @@ def main(argv: list[str] | None = None) -> int:
     out_lines.append(f"\n[Raw log ({len(raw_lines)} lines): {log_path}]")
 
     if len(out_lines) > max_lines:
-        out_lines = out_lines[: max_lines - 2] + [
-            f"  [... truncated to {max_lines} lines]",
-            f"[Raw log ({len(raw_lines)} lines): {log_path}]",
-        ]
+        if max_lines == 1:
+            out_lines = [f"[Raw log ({len(raw_lines)} lines): {log_path}]"]
+        elif max_lines == 2:
+            out_lines = [
+                f"  [... truncated to {max_lines} lines]",
+                f"[Raw log ({len(raw_lines)} lines): {log_path}]",
+            ]
+        else:
+            out_lines = out_lines[: max_lines - 2] + [
+                f"  [... truncated to {max_lines} lines]",
+                f"[Raw log ({len(raw_lines)} lines): {log_path}]",
+            ]
 
     print("\n".join(out_lines))
     return rc
