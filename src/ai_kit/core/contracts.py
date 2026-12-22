@@ -92,20 +92,29 @@ def is_patch_payload(text: str) -> bool:
     if is_outgoing_prompt(normalized):
         return False
 
-    search_state = 0  # 0: none, 1: saw SEARCH, 2: saw SEP
-    saw_content = False
+    state = "IDLE"  # "IDLE" | "IN_SEARCH" | "IN_REPLACE" | "IN_CONTENT" | "IN_REQUEST"
     for line in normalized.split("\n"):
         stripped = line.rstrip(" \t")
-        if stripped == SEARCH_START_MARKER:
-            search_state = 1
-        elif stripped == BLOCK_SEP_MARKER and search_state == 1:
-            search_state = 2
-        elif stripped == SEARCH_END_MARKER and search_state == 2:
-            return True
-        elif stripped == CONTENT_START_MARKER:
-            saw_content = True
-        elif stripped == CONTENT_END_MARKER and saw_content:
-            return True
+        if state == "IDLE":
+            if stripped == SEARCH_START_MARKER:
+                state = "IN_SEARCH"
+            elif stripped == CONTENT_START_MARKER:
+                state = "IN_CONTENT"
+            elif stripped == REQUEST_START_MARKER:
+                state = "IN_REQUEST"
+        elif state == "IN_SEARCH":
+            if stripped == BLOCK_SEP_MARKER:
+                state = "IN_REPLACE"
+            elif stripped == SEARCH_END_MARKER:
+                state = "IDLE"
+        elif state == "IN_REPLACE":
+            if stripped == SEARCH_END_MARKER:
+                return True
+        elif state == "IN_CONTENT":
+            if stripped == CONTENT_END_MARKER:
+                return True
+        elif stripped == REQUEST_END_MARKER:
+            state = "IDLE"
     return False
 
 
@@ -135,13 +144,6 @@ def is_request_payload(text: str) -> bool:
         elif state == "IN_CONTENT":
             if stripped == CONTENT_END_MARKER:
                 state = "IDLE"
-        else:
-            if stripped == REQUEST_END_MARKER:
-                return True
-            if stripped == SEARCH_START_MARKER:
-                state = "IN_SEARCH"
-            elif stripped == CONTENT_START_MARKER:
-                state = "IN_CONTENT"
-            elif stripped == REQUEST_START_MARKER:
-                state = "IN_REQUEST"
+        elif stripped == REQUEST_END_MARKER:
+            return True
     return False

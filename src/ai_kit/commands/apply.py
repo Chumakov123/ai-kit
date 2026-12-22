@@ -30,7 +30,12 @@ from ai_kit.core.contracts import (
     is_request_payload,
     normalize_newlines,
 )
-from ai_kit.core.git_repo import find_repo_root, is_inside_undo_dir, norm_sha8
+from ai_kit.core.git_repo import (
+    find_repo_root,
+    is_inside_undo_dir,
+    norm_sha8,
+    safe_resolve_repo_path,
+)
 from ai_kit.core.request import execute_request_text
 from ai_kit.core.toolchains import find_gradle_runner, resolve_venv_bin
 
@@ -712,6 +717,7 @@ def apply_patch_text(
     force_write: bool = False,
     ignore_sha: bool = False,
     mode: str = "once",
+    out_snapshot: list[Path] | None = None,
 ) -> int:
     text = normalize_newlines(patch_text)
 
@@ -762,21 +768,25 @@ def apply_patch_text(
             failed += 1
             continue
 
-        target = (repo_root_resolved / op.rel_path).resolve()
-        try:
-            rel_norm = target.relative_to(repo_root_resolved)
-        except ValueError:
-            print(f"⚠️  [{i}] Путь вне репозитория: {op.rel_path}", file=sys.stderr)
+        resolved_target = safe_resolve_repo_path(
+            repo_root_resolved, op.rel_path, reject_symlinks=True
+        )
+        if resolved_target is None:
+            norm_check = PurePosixPath(op.rel_path.strip().replace("\\", "/"))
+            if is_inside_undo_dir(norm_check):
+                print(
+                    f"⚠️  [{i}] Запись в защищённую директорию снапшотов .ai/undo/ запрещена: {op.rel_path}",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"⚠️  [{i}] Небезопасный путь или путь вне репозитория: {op.rel_path}",
+                    file=sys.stderr,
+                )
             failed += 1
             continue
-
-        if is_inside_undo_dir(rel_norm):
-            print(
-                f"⚠️  [{i}] Запись в защищённую директорию снапшотов .ai/undo/ запрещена: {op.rel_path}",
-                file=sys.stderr,
-            )
-            failed += 1
-            continue
+        target, posix_rel = resolved_target
+        rel_norm = Path(*posix_rel.parts)
 
         if op.op_type == "WRITE":
             if op.directive not in ("WRITE", "NEW_FILE"):
@@ -784,6 +794,11 @@ def apply_patch_text(
                     f"❌ [{i}] Для блока CONTENT требуется явная директива WRITE: или NEW_FILE: ({op.rel_path})",
                     file=sys.stderr,
                 )
+                failed += 1
+                continue
+
+            if target.exists() and target.is_dir():
+                print(f"❌ [{i}] Целевой путь является директорией: {op.rel_path}", file=sys.stderr)
                 failed += 1
                 continue
 
@@ -806,8 +821,16 @@ def apply_patch_text(
                 orig_bytes: bytes | None = None
                 eol = "\n"
                 if existed_on_disk:
-                    orig_bytes = target.read_bytes()
-                    raw_str = orig_bytes.decode("utf-8")
+                    try:
+                        orig_bytes = target.read_bytes()
+                        raw_str = orig_bytes.decode("utf-8")
+                    except (OSError, UnicodeDecodeError) as exc:
+                        print(
+                            f"❌ [{i}] Не удалось прочитать {op.rel_path} как UTF-8: {exc}",
+                            file=sys.stderr,
+                        )
+                        failed += 1
+                        continue
                     eol = "\r\n" if "\r\n" in raw_str else "\n"
                     orig_norm = raw_str.replace("\r\n", "\n")
                 file_states[target] = FileState(
@@ -833,12 +856,25 @@ def apply_patch_text(
             continue
 
         # PATCH
-        if target not in file_states and not target.exists():
-            print(f"❌ [{i}] Файл не найден: {op.rel_path}", file=sys.stderr)
+        if target not in file_states:
+            if not target.exists():
+                print(f"❌ [{i}] Файл не найден: {op.rel_path}", file=sys.stderr)
+                failed += 1
+                continue
+            if target.is_dir():
+                print(f"❌ [{i}] Целевой путь является директорией: {op.rel_path}", file=sys.stderr)
+                failed += 1
+                continue
+
+        try:
+            st = _load_target(file_states, target)
+        except (OSError, UnicodeDecodeError) as exc:
+            print(
+                f"❌ [{i}] Не удалось прочитать {op.rel_path} как UTF-8: {exc}",
+                file=sys.stderr,
+            )
             failed += 1
             continue
-
-        st = _load_target(file_states, target)
 
         if op.expected_sha and not ignore_sha and target not in sha_checked and st.orig is not None:
             actual_sha = norm_sha8(st.orig)
@@ -972,14 +1008,20 @@ def apply_patch_text(
 
     if pending_writes:
         try:
-            _create_undo_snapshot(repo_root_resolved, pending_writes)
+            snap_dir = _create_undo_snapshot(repo_root_resolved, pending_writes)
+            if out_snapshot is not None:
+                out_snapshot.append(snap_dir)
         except OSError as exc:
             print(f"❌ Не удалось создать снапшот отката в .ai/undo/: {exc}", file=sys.stderr)
             return 1
 
-    for target, _, _, out_bytes in pending_writes:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(out_bytes)
+    try:
+        for target, _, _, out_bytes in pending_writes:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(out_bytes)
+    except OSError as exc:
+        print(f"❌ Ошибка записи файлов: {exc}", file=sys.stderr)
+        return 1
 
     is_jetbrains = os.environ.get("TERMINAL_EMULATOR") == "JetBrains-JediTerm"
     grouped: OrderedDict[Path, list[AppliedOp]] = OrderedDict()
@@ -1043,7 +1085,44 @@ def _print_diff_summary(repo_root: Path, file_states: dict[Path, FileState]) -> 
             sys.stdout.write("\n")
 
 
-def run_verify(repo_root: Path, verify_cmd: str | None) -> int:
+def _sync_undo_snapshot_shas(repo_root: Path, snap_dir: Path, targets: list[str]) -> None:
+    manifest_path = snap_dir / UNDO_MANIFEST_NAME
+    if not manifest_path.is_file():
+        return
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        entries = manifest.get("entries")
+        if not isinstance(entries, list):
+            return
+        target_set = set(targets)
+        changed = False
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            rel_p = entry.get("rel_path")
+            if isinstance(rel_p, str) and rel_p in target_set:
+                fp = repo_root / rel_p
+                if fp.is_file():
+                    new_sha = _sha256_8(fp.read_bytes())
+                    if entry.get("after_sha8") != new_sha:
+                        entry["after_sha8"] = new_sha
+                        changed = True
+        if changed:
+            manifest_path.write_text(
+                json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        pass
+
+
+def run_verify(
+    repo_root: Path,
+    verify_cmd: str | None,
+    *,
+    allow_autofix: bool = True,
+    undo_snapshot: Path | None = None,
+) -> int:
     commands: list[tuple[str, list[str]]] = []
 
     if verify_cmd:
@@ -1063,17 +1142,37 @@ def run_verify(repo_root: Path, verify_cmd: str | None) -> int:
     elif (repo_root / "pyproject.toml").is_file():
         pytest_exe = resolve_venv_bin(repo_root, "pytest")
         ruff_exe = resolve_venv_bin(repo_root, "ruff")
-        if ruff_exe:
-            print("🔧 Автоисправление: ruff check --fix .")
-            subprocess.run(
-                [ruff_exe, "check", "--fix", "."],
-                check=False,
-                cwd=repo_root,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
-            )
+        if ruff_exe and allow_autofix:
+            fix_targets: list[str] = ["."]
+            if undo_snapshot is not None:
+                fix_targets = []
+                try:
+                    snap_data = json.loads((undo_snapshot / UNDO_MANIFEST_NAME).read_text(encoding="utf-8"))
+                    for e in snap_data.get("entries", []):
+                        rp = e.get("rel_path") if isinstance(e, dict) else None
+                        if isinstance(rp, str) and rp.endswith(".py") and (repo_root / rp).is_file():
+                            fix_targets.append(rp)
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    fix_targets = ["."]
+            if fix_targets:
+                print(f"🔧 Автоисправление: ruff check --fix {' '.join(fix_targets)}")
+                try:
+                    subprocess.run(
+                        [ruff_exe, "check", "--fix", *fix_targets],
+                        check=False,
+                        cwd=repo_root,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=60,
+                    )
+                except (subprocess.SubprocessError, OSError):
+                    pass
+                if undo_snapshot is not None and fix_targets != ["."]:
+                    _sync_undo_snapshot_shas(repo_root, undo_snapshot, fix_targets)
         if pytest_exe:
             commands.append(("pytest -q", [pytest_exe, "-q"]))
         if ruff_exe:
@@ -1085,15 +1184,22 @@ def run_verify(repo_root: Path, verify_cmd: str | None) -> int:
 
     for cmd_label, cmd in commands:
         print(f"🔍 Проверяю: {cmd_label}")
-        res = subprocess.run(
-            cmd,
-            check=False,
-            cwd=repo_root,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
-        )
+        try:
+            res = subprocess.run(
+                cmd,
+                check=False,
+                cwd=repo_root,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=180,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            print(f"❌ Verify не завершился ({cmd_label}): {exc}", file=sys.stderr)
+            return 1
         if res.returncode != 0:
             short_err = "\n".join(res.stdout.splitlines()[-45:])
             print(f"❌ Verify упал (exit {res.returncode}):", file=sys.stderr)
@@ -1112,6 +1218,26 @@ def run_verify(repo_root: Path, verify_cmd: str | None) -> int:
     return 0
 
 
+_REAL_RUN_VERIFY = run_verify
+
+
+def _invoke_verify(
+    repo_root: Path,
+    verify_cmd: str | None,
+    *,
+    allow_autofix: bool = True,
+    undo_snapshot: Path | None = None,
+) -> int:
+    if run_verify is _REAL_RUN_VERIFY:
+        return run_verify(
+            repo_root,
+            verify_cmd,
+            allow_autofix=allow_autofix,
+            undo_snapshot=undo_snapshot,
+        )
+    return run_verify(repo_root, verify_cmd)
+
+
 def _hash_text(s: str) -> str:
     return hashlib.sha256(s.encode("utf-8", errors="ignore")).hexdigest()
 
@@ -1122,6 +1248,7 @@ def _handle_request(
     *,
     max_req_tokens: int,
     allow_test: bool,
+    allow_secrets: bool = False,
     force_clipboard: bool,
 ) -> tuple[int, str]:
     rc, response = execute_request_text(
@@ -1129,6 +1256,7 @@ def _handle_request(
         repo_root,
         max_tokens=max_req_tokens,
         allow_test=allow_test,
+        allow_secrets=allow_secrets,
     )
     if rc != 0:
         if rc == 2:
@@ -1187,6 +1315,7 @@ def _watch_loop(
                         repo_root,
                         max_req_tokens=max_req_tokens,
                         allow_test=args.allow_test,
+                        allow_secrets=args.allow_secrets,
                         force_clipboard=True,
                     )
                     if rc == 0:
@@ -1203,6 +1332,7 @@ def _watch_loop(
                     print("\n👀 Жду следующий патч/REQUEST...")
                 elif has_patch:
                     print(f"\n📥 Патч обнаружен ({time.strftime('%H:%M:%S')}):")
+                    snap_out: list[Path] = []
                     rc = apply_patch_text(
                         clip,
                         repo_root,
@@ -1211,10 +1341,15 @@ def _watch_loop(
                         force_write=args.force_write,
                         ignore_sha=args.ignore_sha,
                         mode="watch",
+                        out_snapshot=snap_out,
                     )
                     if rc == 0:
                         if not args.dry_run and args.verify:
-                            if run_verify(repo_root, verify_cmd) == 0:
+                            if _invoke_verify(
+                                repo_root,
+                                verify_cmd,
+                                undo_snapshot=snap_out[0] if snap_out else None,
+                            ) == 0:
                                 notify_user("ai-apply ✅", f"Фиксы применены и проверены ({repo_root.name})")
                             else:
                                 last_hash = _hash_text(read_clipboard())
@@ -1239,6 +1374,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force-write", action="store_true", help="Allow WRITE: to overwrite existing files outside .ai/")
     p.add_argument("--ignore-sha", action="store_true", help="Ignore [sha:...] drift checks on FILE: headers")
     p.add_argument("--allow-test", action="store_true", help="Allow TEST: directives inside REQUEST blocks")
+    p.add_argument("--allow-secrets", action="store_true", help="Do not abort REQUEST if secret scanner flags context")
     p.add_argument("--verify", action="store_true", help="Run verification after applying (ai-gradle / gradlew / pytest)")
     p.add_argument("--verify-cmd", default="", help="Custom shell command for --verify")
     return p
@@ -1269,7 +1405,7 @@ def main(argv: list[str] | None = None) -> int:
             force_write=args.force_write,
         )
         if rc == 0 and not args.dry_run and args.verify:
-            rc = run_verify(repo_root, verify_cmd)
+            rc = _invoke_verify(repo_root, verify_cmd, allow_autofix=False)
         return rc
 
     if args.watch:
@@ -1293,10 +1429,12 @@ def main(argv: list[str] | None = None) -> int:
             repo_root,
             max_req_tokens=max_req_tokens,
             allow_test=args.allow_test,
+            allow_secrets=args.allow_secrets,
             force_clipboard=False,
         )
         return rc
 
+    snap_out: list[Path] = []
     rc = apply_patch_text(
         payload,
         repo_root,
@@ -1305,9 +1443,14 @@ def main(argv: list[str] | None = None) -> int:
         force_write=args.force_write,
         ignore_sha=args.ignore_sha,
         mode="once",
+        out_snapshot=snap_out,
     )
     if rc == 0 and not args.dry_run and args.verify:
-        rc = run_verify(repo_root, verify_cmd)
+        rc = _invoke_verify(
+            repo_root,
+            verify_cmd,
+            undo_snapshot=snap_out[0] if snap_out else None,
+        )
     return rc
 
 

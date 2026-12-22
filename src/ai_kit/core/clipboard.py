@@ -21,7 +21,12 @@ def read_clipboard() -> str:
     elif shutil.which("xsel"):
         cmd = ["xsel", "--clipboard", "--output"]
     elif ps := _powershell_bin():
-        cmd = [ps, "-NoProfile", "-Command", "Get-Clipboard -Raw"]
+        cmd = [
+            ps,
+            "-NoProfile",
+            "-Command",
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw",
+        ]
 
     if not cmd:
         return ""

@@ -58,6 +58,9 @@ def test_read_clipboard_wl_paste_requires_wayland_display(
     assert clipboard.read_clipboard() == ""
 
 
+_PS_READ_CMD = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw"
+
+
 @pytest.mark.parametrize(
     ("available", "wayland_value", "os_name", "expected_cmd"),
     [
@@ -101,13 +104,13 @@ def test_read_clipboard_wl_paste_requires_wayland_display(
             ("powershell.exe",),
             None,
             "posix",
-            ["powershell.exe", "-NoProfile", "-Command", "Get-Clipboard -Raw"],
+            ["powershell.exe", "-NoProfile", "-Command", _PS_READ_CMD],
         ),
         (
             ("powershell",),
             None,
             "nt",
-            ["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"],
+            ["powershell", "-NoProfile", "-Command", _PS_READ_CMD],
         ),
     ],
 )

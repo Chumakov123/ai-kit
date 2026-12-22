@@ -96,3 +96,48 @@ def test_ctx_main_mode_after_flags_sha_task_and_secrets(tmp_path: Path, monkeypa
     src.write_text('KEY = "AKIA1234567890ABCDEF"\n', encoding="utf-8")
     assert main(["--stdout", "code", "app.py"]) == 2
     assert main(["--stdout", "--allow-secrets", "code", "app.py"]) == 0
+
+
+def test_ctx_external_dir_and_audit_sha(tmp_path: Path, monkeypatch, capsys):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git(repo)
+    (repo / "pyproject.toml").write_text('[project]\nrequires-python=">=3.11"\n', encoding="utf-8")
+    inside = repo / "inside.py"
+    inside.write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], check=True, cwd=repo, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], check=True, cwd=repo, capture_output=True)
+
+    ext = tmp_path / "outside"
+    ext.mkdir()
+    ext_file = ext / "ext_file.py"
+    ext_file.write_text("y = 2\n", encoding="utf-8")
+
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr("ai_kit.commands.ctx.shutil.which", lambda name: "/usr/bin/repomix" if name == "repomix" else None)
+
+    real_run = subprocess.run
+    repomix_inputs: list[str] = []
+
+    def fake_run(cmd, **kwargs):
+        if cmd and cmd[0] == "/usr/bin/repomix":
+            repomix_inputs.append(str(kwargs.get("input", "")))
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=0,
+                stdout="# Files\n## File: sample.py\npass\n",
+                stderr="",
+            )
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr("ai_kit.commands.ctx.subprocess.run", fake_run)
+
+    assert main(["--stdout", "code", str(ext)]) == 0
+    assert len(repomix_inputs) == 1
+    assert str(ext_file.resolve()) in repomix_inputs[0]
+    assert "inside.py" not in repomix_inputs[0]
+    capsys.readouterr()
+
+    assert main(["--stdout", "audit", "inside.py"]) == 0
+    audit_out = capsys.readouterr().out
+    assert "### Контрольные SHA" in audit_out

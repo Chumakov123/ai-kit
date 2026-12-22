@@ -28,6 +28,8 @@ def test_run_git_returns_stripped_stdout_on_success(monkeypatch, tmp_path: Path)
         check=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=7,
     )
 
@@ -73,6 +75,8 @@ def test_find_repo_root_success_and_default_cwd(monkeypatch, tmp_path: Path) -> 
         check=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=3,
     )
 
@@ -84,6 +88,8 @@ def test_find_repo_root_success_and_default_cwd(monkeypatch, tmp_path: Path) -> 
         check=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=3,
     )
 
@@ -220,6 +226,8 @@ def test_git_ls_files_parses_output_and_passes_patterns(monkeypatch, tmp_path: P
         check=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=10,
     )
 
@@ -230,6 +238,8 @@ def test_git_ls_files_parses_output_and_passes_patterns(monkeypatch, tmp_path: P
         check=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=10,
     )
 

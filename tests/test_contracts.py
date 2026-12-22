@@ -1,0 +1,85 @@
+from __future__ import annotations
+
+from ai_kit.core.contracts import (
+    PROMPT_OUTPUT_MARKER,
+    REQUEST_RESPONSE_MARKER,
+    is_outgoing_prompt,
+    is_patch_payload,
+    is_request_payload,
+    normalize_newlines,
+)
+
+
+def test_normalize_newlines() -> None:
+    assert normalize_newlines("a\r\nb\rc\n") == "a\nb\nc\n"
+
+
+def test_patch_and_request_state_machines_isolate_nested_markers() -> None:
+    patch_with_request_literal = (
+        "FILE: src/ai_kit/core/contracts.py\n"
+        "<<<<<<< SEARCH\n"
+        "<<<<<<< REQUEST\n"
+        "READ: foo.py\n"
+        ">>>>>>> END\n"
+        "=======\n"
+        "<<<<<<< REQUEST\n"
+        "READ: bar.py\n"
+        ">>>>>>> END\n"
+        ">>>>>>> REPLACE\n"
+    )
+    assert is_patch_payload(patch_with_request_literal)
+    assert not is_request_payload(patch_with_request_literal)
+
+    req_with_search_literal = (
+        "<<<<<<< REQUEST\n"
+        "GREP: foo\n"
+        "<<<<<<< SEARCH\n"
+        "=======\n"
+        ">>>>>>> REPLACE\n"
+        ">>>>>>> END\n"
+    )
+    assert is_request_payload(req_with_search_literal)
+    assert not is_patch_payload(req_with_search_literal)
+
+
+def test_write_content_and_incomplete_search_do_not_cross_trigger() -> None:
+    write_payload = (
+        "WRITE: docs/note.md\n"
+        "<<<<<<< CONTENT\n"
+        "hello\n"
+        ">>>>>>> END\n"
+    )
+    assert is_patch_payload(write_payload)
+    assert not is_request_payload(write_payload)
+
+    req_payload = (
+        "<<<<<<< REQUEST\n"
+        "READ: a.py\n"
+        ">>>>>>> END\n"
+    )
+    assert is_request_payload(req_payload)
+    assert not is_patch_payload(req_payload)
+
+    incomplete_search = (
+        "FILE: a.py\n"
+        "<<<<<<< SEARCH\n"
+        "x = 1\n"
+        ">>>>>>> REPLACE\n"
+    )
+    assert not is_patch_payload(incomplete_search)
+
+
+def test_is_outgoing_prompt_ignores_markers_inside_content_and_request() -> None:
+    write_with_prompt_marker = (
+        "WRITE: docs/prompt.md\n"
+        "<<<<<<< CONTENT\n"
+        f"{PROMPT_OUTPUT_MARKER}\n"
+        f"{REQUEST_RESPONSE_MARKER}\n"
+        ">>>>>>> END\n"
+    )
+    assert not is_outgoing_prompt(write_with_prompt_marker)
+    assert is_patch_payload(write_with_prompt_marker)
+
+    outside_prompt = f"{PROMPT_OUTPUT_MARKER}\n\nWRITE: x.py\n<<<<<<< CONTENT\na\n>>>>>>> END\n"
+    assert is_outgoing_prompt(outside_prompt)
+    assert not is_patch_payload(outside_prompt)

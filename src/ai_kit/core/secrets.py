@@ -40,27 +40,51 @@ def _scan_with_cli(text: str, *, git_diff: bool) -> int | None:
         cmd = ["betterleaks", "stdin", "--redact", "--exit-code=2"]
         if git_diff:
             cmd.append("--git-diff")
-        res = subprocess.run(cmd, check=False, input=text, text=True, capture_output=True)
-        if res.returncode == 2:
-            out = (res.stdout or res.stderr).splitlines()[:30]
-            print("🛑 [betterleaks] Обнаружены потенциальные секреты (замаскировано):", file=sys.stderr)
-            print("\n".join(out), file=sys.stderr)
-            return 2
-        if res.returncode == 0:
-            return 0
-        print(f"⚠️  betterleaks вернул код {res.returncode} — переключаюсь на regex.", file=sys.stderr)
+        try:
+            res = subprocess.run(
+                cmd,
+                check=False,
+                input=text,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                capture_output=True,
+                timeout=30,
+            )
+            if res.returncode == 2:
+                out = (res.stdout or res.stderr).splitlines()[:30]
+                print("🛑 [betterleaks] Обнаружены потенциальные секреты (замаскировано):", file=sys.stderr)
+                print("\n".join(out), file=sys.stderr)
+                return 2
+            if res.returncode == 0:
+                return 0
+            print(f"⚠️  betterleaks вернул код {res.returncode} — переключаюсь на regex.", file=sys.stderr)
+        except (subprocess.SubprocessError, OSError) as exc:
+            print(f"⚠️  Ошибка запуска betterleaks ({exc}) — переключаюсь на regex.", file=sys.stderr)
 
     elif shutil.which("gitleaks"):
         cmd = ["gitleaks", "stdin", "--redact", "--exit-code", "2"]
-        res = subprocess.run(cmd, check=False, input=text, text=True, capture_output=True)
-        if res.returncode == 2:
-            out = (res.stdout or res.stderr).splitlines()[:30]
-            print("🛑 [gitleaks] Обнаружены потенциальные секреты (замаскировано):", file=sys.stderr)
-            print("\n".join(out), file=sys.stderr)
-            return 2
-        if res.returncode == 0:
-            return 0
-        print(f"⚠️  gitleaks вернул код {res.returncode} — переключаюсь на regex.", file=sys.stderr)
+        try:
+            res = subprocess.run(
+                cmd,
+                check=False,
+                input=text,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                capture_output=True,
+                timeout=30,
+            )
+            if res.returncode == 2:
+                out = (res.stdout or res.stderr).splitlines()[:30]
+                print("🛑 [gitleaks] Обнаружены потенциальные секреты (замаскировано):", file=sys.stderr)
+                print("\n".join(out), file=sys.stderr)
+                return 2
+            if res.returncode == 0:
+                return 0
+            print(f"⚠️  gitleaks вернул код {res.returncode} — переключаюсь на regex.", file=sys.stderr)
+        except (subprocess.SubprocessError, OSError) as exc:
+            print(f"⚠️  Ошибка запуска gitleaks ({exc}) — переключаюсь на regex.", file=sys.stderr)
 
     return None
 

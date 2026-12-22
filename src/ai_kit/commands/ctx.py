@@ -236,34 +236,41 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _collect_files_for_sha(repo_root: Path, paths: list[str], limit: int = 30) -> list[str]:
+def _collect_files_for_sha(
+    repo_root: Path, paths: list[str], limit: int = 30, ignore_pattern: str = ""
+) -> list[str]:
+    resolved_root = repo_root.resolve()
     collected: list[str] = []
     for raw in paths:
         p = Path(raw)
         cand = p if p.is_absolute() else (Path.cwd() / p)
         if cand.is_file():
             try:
-                collected.append(cand.resolve().relative_to(repo_root).as_posix())
+                collected.append(cand.resolve().relative_to(resolved_root).as_posix())
             except ValueError:
                 pass
         elif cand.is_dir():
             try:
-                rel_dir = cand.resolve().relative_to(repo_root).as_posix()
+                cand_resolved = cand.resolve()
+                rel_dir = cand_resolved.relative_to(resolved_root).as_posix()
             except ValueError:
                 continue
-            tracked = git_ls_files(repo_root, ["--" if rel_dir == "." else rel_dir]) if rel_dir != "." else git_ls_files(repo_root)
+            tracked = (
+                git_ls_files(repo_root, ["--" if rel_dir == "." else rel_dir])
+                if rel_dir != "."
+                else git_ls_files(repo_root)
+            )
             if tracked:
                 for tf in tracked:
-                    collected.append(tf)
-                    if len(collected) > limit:
-                        return collected
+                    if not is_ignored_repo_path(tf, ignore_pattern):
+                        collected.append(tf)
+                        if len(collected) > limit:
+                            return collected
             else:
-                for fp in cand.rglob("*"):
-                    if fp.is_file() and ".git" not in fp.parts:
-                        try:
-                            collected.append(fp.resolve().relative_to(repo_root).as_posix())
-                        except (ValueError, OSError):
-                            continue
+                for sub_rel in walk_repo_files(cand_resolved):
+                    full_rel = sub_rel if rel_dir == "." else f"{rel_dir}/{sub_rel}"
+                    if not is_ignored_repo_path(full_rel, ignore_pattern):
+                        collected.append(full_rel)
                         if len(collected) > limit:
                             return collected
         if len(collected) > limit:
@@ -496,21 +503,28 @@ def main(argv: list[str] | None = None) -> int:
     repomix_args = ["--style", "markdown", "--ignore", ignore_pattern]
 
     if args.tree:
-        if use_stdin_mode:
-            res = subprocess.run(
-                [repomix_bin, "--stdin", *repomix_args, "--token-count-tree", "100"],
-                check=False,
-                cwd=str(repo_root),
-                input="\n".join(stdin_file_list) + "\n",
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-        else:
-            res = subprocess.run(
-                [repomix_bin, *repomix_args, "--token-count-tree", "100", *paths],
-                check=False,
-            )
+        try:
+            if use_stdin_mode:
+                res = subprocess.run(
+                    [repomix_bin, "--stdin", *repomix_args, "--token-count-tree", "100"],
+                    check=False,
+                    cwd=str(repo_root),
+                    input="\n".join(stdin_file_list) + "\n",
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=60,
+                )
+            else:
+                res = subprocess.run(
+                    [repomix_bin, *repomix_args, "--token-count-tree", "100", *paths],
+                    check=False,
+                    stdin=subprocess.DEVNULL,
+                    timeout=60,
+                )
+        except (subprocess.SubprocessError, OSError) as exc:
+            print(f"❌ Ошибка запуска repomix ({exc}).", file=sys.stderr)
+            return 1
         return res.returncode
 
     do_compress = mode in ("map", "plan")
@@ -557,21 +571,22 @@ def main(argv: list[str] | None = None) -> int:
                 try:
                     rel_dir = rc.relative_to(resolved_root).as_posix()
                 except ValueError:
-                    rel_dir = "."
+                    for sub_rel in walk_repo_files(rc):
+                        if not is_ignored_repo_path(sub_rel, ignore_pattern):
+                            expanded.append(str(rc / sub_rel))
+                    continue
                 tracked = (
                     git_ls_files(repo_root, ["--", rel_dir])
                     if rel_dir != "."
                     else git_ls_files(repo_root)
                 )
                 if tracked:
-                    expanded.extend(tracked)
+                    expanded.extend(f for f in tracked if not is_ignored_repo_path(f, ignore_pattern))
                 else:
-                    for fp in rc.rglob("*"):
-                        if fp.is_file() and ".git" not in fp.parts:
-                            try:
-                                expanded.append(fp.resolve().relative_to(resolved_root).as_posix())
-                            except (ValueError, OSError):
-                                continue
+                    for sub_rel in walk_repo_files(rc):
+                        full_rel = sub_rel if rel_dir == "." else f"{rel_dir}/{sub_rel}"
+                        if not is_ignored_repo_path(full_rel, ignore_pattern):
+                            expanded.append(full_rel)
             else:
                 print(f"❌ Путь не найден: {raw}", file=sys.stderr)
                 return 1
@@ -583,26 +598,33 @@ def main(argv: list[str] | None = None) -> int:
         use_stdin_mode = True
 
     if repomix_bin:
-        if use_stdin_mode:
-            rm_res = subprocess.run(
-                [repomix_bin, "--stdin", "--stdout", *repomix_args],
-                check=False,
-                cwd=str(repo_root),
-                input="\n".join(stdin_file_list) + "\n",
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-        else:
-            rm_res = subprocess.run(
-                [repomix_bin, "--stdout", *repomix_args, *paths],
-                check=False,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
+        try:
+            if use_stdin_mode:
+                rm_res = subprocess.run(
+                    [repomix_bin, "--stdin", "--stdout", *repomix_args],
+                    check=False,
+                    cwd=str(repo_root),
+                    input="\n".join(stdin_file_list) + "\n",
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=60,
+                )
+            else:
+                rm_res = subprocess.run(
+                    [repomix_bin, "--stdout", *repomix_args, *paths],
+                    check=False,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=60,
+                )
+        except (subprocess.SubprocessError, OSError) as exc:
+            print(f"❌ Ошибка запуска repomix ({exc}).", file=sys.stderr)
+            return 1
 
         packed = rm_res.stdout.rstrip("\n")
         if rm_res.returncode != 0 or not packed:
@@ -669,11 +691,13 @@ def main(argv: list[str] | None = None) -> int:
                 print("⚠️  ctx7 не вернул документацию — продолжаю без неё.", file=sys.stderr)
 
     sha_block = ""
-    if mode in ("code", "test") and not do_compress:
+    if mode in ("code", "test", "audit") and not do_compress:
         if use_stdin_mode:
             sha_candidates = stdin_file_list
         else:
-            sha_candidates = _collect_files_for_sha(repo_root, paths, limit=30)
+            sha_candidates = _collect_files_for_sha(
+                repo_root, paths, limit=30, ignore_pattern=ignore_pattern
+            )
         sha_block = format_sha_block(repo_root, sha_candidates, limit=30, skip_if_over_limit=True)
 
     prompt = ""

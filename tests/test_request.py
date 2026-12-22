@@ -227,3 +227,62 @@ def test_strip_repomix_preamble_and_prompt_spacing() -> None:
 
     plan_prompt = builtin_prompt("plan", "python")
     assert ">>>>>>> END\n\nЕсли не хватает контекста" in plan_prompt
+
+
+def test_execute_request_char_limit_out_of_range_grep_and_allow_secrets(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repo = _init_git_repo(tmp_path)
+    (repo / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    (repo / "long_lines.py").write_text(
+        "\n".join(f"x_{i} = '{'a' * 200}'" for i in range(120)) + "\n",
+        encoding="utf-8",
+    )
+    (repo / "short.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+    _commit_all(repo)
+
+    (repo / "untracked.py").write_text("unique_untracked_marker = 42\n", encoding="utf-8")
+    (repo / ".ai" / "undo").mkdir(parents=True)
+    (repo / ".ai" / "undo" / "snap.json").write_text('{"k": "unique_untracked_marker"}\n', encoding="utf-8")
+    (repo / "secret.py").write_text('KEY = "AKIA1234567890ABCDEF"\n', encoding="utf-8")
+
+    req = textwrap.dedent("""\
+    <<<<<<< REQUEST
+    READ: long_lines.py
+    READ: short.py:99-105
+    GREP: unique_untracked_marker
+    GREP: x | .ai/undo/*.json
+    GREP: x | .git/config
+    >>>>>>> END
+    """)
+    rc, resp = execute_request_text(req, repo)
+    assert rc == 0
+    assert "READ: long_lines.py:" in resp
+    assert "строка 99 вне диапазона, всего 2 строк" in resp
+    assert "untracked.py:1:" in resp
+    assert "Отклонено: небезопасный путь." in resp
+
+    monkeypatch.setattr("ai_kit.core.secrets.shutil.which", lambda _name: None)
+    secret_req = "<<<<<<< REQUEST\nREAD: secret.py\n>>>>>>> END\n"
+    rc_blocked, _ = execute_request_text(secret_req, repo, allow_secrets=False)
+    assert rc_blocked == 2
+    rc_allowed, resp_allowed = execute_request_text(secret_req, repo, allow_secrets=True)
+    assert rc_allowed == 0
+    assert "AKIA1234567890ABCDEF" in resp_allowed
+
+
+def test_execute_request_clips_first_block_preserving_4tick_fence(tmp_path: Path, monkeypatch) -> None:
+    repo = _init_git_repo(tmp_path)
+    md_block = "```python\n" + ("print('hello world')\n" * 6) + "```\n"
+    (repo / "guide.md").write_text(md_block * 12, encoding="utf-8")
+    _commit_all(repo)
+
+    monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
+    rc, resp = execute_request_text(
+        "<<<<<<< REQUEST\nREAD: guide.md\n>>>>>>> END\n",
+        repo,
+        max_tokens=300,
+    )
+    assert rc == 0
+    assert "````markdown\n" in resp
+    assert "\n````\n\n> Обрезано по бюджету ~300 токенов." in resp

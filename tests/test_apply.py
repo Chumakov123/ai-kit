@@ -898,3 +898,106 @@ def test_main_cli_errors_undo_and_stdin_apply(
     assert main(["--undo", "--verify"]) == 0
     assert not (tmp_path / "hello.txt").exists()
     assert verify_calls == ["echo ok", None]
+
+
+def test_run_verify_scoped_ruff_autofix_syncs_undo_manifest_and_undo_skips_autofix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+    bin_dir = tmp_path / ".venv" / ("Scripts" if os.name == "nt" else "bin")
+    bin_dir.mkdir(parents=True)
+    pytest_bin = bin_dir / ("pytest.exe" if os.name == "nt" else "pytest")
+    ruff_bin = bin_dir / ("ruff.exe" if os.name == "nt" else "ruff")
+    pytest_bin.write_text("", encoding="utf-8")
+    ruff_bin.write_text("", encoding="utf-8")
+
+    mod_file = tmp_path / "mod.py"
+    other_file = tmp_path / "other.py"
+    mod_file.write_text("value = 1\n", encoding="utf-8")
+    other_file.write_text("other = 1\n", encoding="utf-8")
+
+    monkeypatch.setattr(apply_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(apply_mod, "load_config", lambda root: AiKitConfig())
+
+    ran: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        ran.append(cmd)
+        if cmd[:3] == [str(ruff_bin), "check", "--fix"]:
+            mod_file.write_text("value = 2  # autofixed\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    patch = (
+        "FILE: mod.py\n"
+        "<<<<<<< SEARCH\n"
+        "value = 1\n"
+        "=======\n"
+        "import os\nvalue = 2\n"
+        ">>>>>>> REPLACE\n"
+    )
+    monkeypatch.setattr(sys, "stdin", io.StringIO(patch))
+    assert main(["--verify"]) == 0
+    assert ran == [
+        [str(ruff_bin), "check", "--fix", "mod.py"],
+        [str(pytest_bin), "-q"],
+        [str(ruff_bin), "check", "."],
+    ]
+
+    # Undo must succeed without --ignore-sha because manifest after_sha8 was synced
+    ran.clear()
+    assert main(["--undo", "--verify"]) == 0
+    assert mod_file.read_text(encoding="utf-8") == "value = 1\n"
+    assert ran == [
+        [str(pytest_bin), "-q"],
+        [str(ruff_bin), "check", "."],
+    ]
+
+
+def test_apply_patch_errors_on_dir_non_utf8_and_forwards_allow_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    (tmp_path / "subdir").mkdir()
+    bad_file = tmp_path / "bin.dat"
+    bad_file.write_bytes(b"\xff\xfe\x00")
+
+    dir_write = _write_block("subdir", "x", directive="WRITE")
+    assert apply_mod.apply_patch_text(dir_write, tmp_path) == 1
+
+    dir_patch = (
+        "FILE: subdir\n"
+        "<<<<<<< SEARCH\n"
+        "a\n"
+        "=======\n"
+        "b\n"
+        ">>>>>>> REPLACE\n"
+    )
+    assert apply_mod.apply_patch_text(dir_patch, tmp_path) == 1
+
+    bin_write = _write_block("bin.dat", "text", directive="WRITE")
+    assert apply_mod.apply_patch_text(bin_write, tmp_path, force_write=True) == 1
+
+    bin_patch = (
+        "FILE: bin.dat\n"
+        "<<<<<<< SEARCH\n"
+        "a\n"
+        "=======\n"
+        "b\n"
+        ">>>>>>> REPLACE\n"
+    )
+    assert apply_mod.apply_patch_text(bin_patch, tmp_path) == 1
+
+    monkeypatch.setattr(apply_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(apply_mod, "load_config", lambda root: AiKitConfig())
+    seen: list[bool] = []
+
+    def fake_exec_req(payload: str, root: Path, **kwargs: object) -> tuple[int, str]:
+        seen.append(bool(kwargs.get("allow_secrets")))
+        return 0, "ok"
+
+    monkeypatch.setattr(apply_mod, "execute_request_text", fake_exec_req)
+    req_payload = "<<<<<<< REQUEST\nREAD: foo.py\n>>>>>>> END\n"
+    monkeypatch.setattr(sys, "stdin", io.StringIO(req_payload))
+    assert main(["--allow-secrets"]) == 0
+    assert seen == [True]

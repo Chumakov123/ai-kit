@@ -17,6 +17,8 @@ def run_git(repo_root: Path, args: list[str], timeout: int = 5) -> str:
             check=False,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
         )
         return res.stdout.strip() if res.returncode == 0 else ""
@@ -32,6 +34,8 @@ def find_repo_root(start: Path | None = None, *, require_git: bool = True) -> Pa
             check=False,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=3,
         )
         if res.returncode == 0 and res.stdout.strip():
@@ -95,18 +99,20 @@ def format_sha_block(
         return ""
     if skip_if_over_limit and len(rel_paths) > limit:
         return ""
+    from ai_kit.core.android import is_ignored_repo_path
+
     resolved_root = repo_root.resolve()
     lines: list[str] = []
     for rel in rel_paths[:limit]:
-        try:
-            target = (resolved_root / rel).resolve()
-        except OSError:
+        resolved = safe_resolve_repo_path(resolved_root, rel, reject_symlinks=True)
+        if resolved is None:
             continue
-        if not target.is_relative_to(resolved_root):
+        target, posix_rel = resolved
+        if is_ignored_repo_path(posix_rel.as_posix()):
             continue
         h = file_sha8(target)
         if h:
-            lines.append(f"- `{rel}` `[sha:{h}]`")
+            lines.append(f"- `{posix_rel.as_posix()}` `[sha:{h}]`")
     if not lines:
         return ""
     return "### Контрольные SHA (для ai-apply)\n" + "\n".join(lines)

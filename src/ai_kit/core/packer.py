@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from ai_kit.core.android import is_ignored_repo_path
+from ai_kit.core.git_repo import safe_resolve_repo_path
 
 _LANG_BY_EXT: dict[str, str] = {
     ".kt": "kotlin",
@@ -41,8 +42,21 @@ def pack_files_markdown(
     ignore_pattern: str = "",
 ) -> str:
     """Pack explicit repo-relative files via repomix, with pure-Python markdown fallback."""
-    clean_paths = [p.strip() for p in rel_paths if p.strip()]
-    if not clean_paths:
+    resolved_root = repo_root.resolve()
+    safe_entries: list[tuple[Path, str]] = []
+    for raw_rel in rel_paths:
+        cleaned = raw_rel.strip()
+        if not cleaned:
+            continue
+        resolved = safe_resolve_repo_path(resolved_root, cleaned, reject_symlinks=True)
+        if resolved is None:
+            continue
+        target, posix_rel = resolved
+        rel_norm = posix_rel.as_posix()
+        if is_ignored_repo_path(rel_norm, ignore_pattern):
+            continue
+        safe_entries.append((target, rel_norm))
+    if not safe_entries:
         return ""
 
     repomix_bin = shutil.which("repomix")
@@ -56,8 +70,8 @@ def pack_files_markdown(
             res = subprocess.run(
                 cmd,
                 check=False,
-                cwd=str(repo_root),
-                input="\n".join(clean_paths) + "\n",
+                cwd=str(resolved_root),
+                input="\n".join(rel_norm for _, rel_norm in safe_entries) + "\n",
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -76,19 +90,14 @@ def pack_files_markdown(
                 file=sys.stderr,
             )
 
-    resolved_root = repo_root.resolve()
     sections: list[str] = ["# Files"]
-    for rel in clean_paths:
+    for fp, rel in safe_entries:
+        if not fp.is_file():
+            continue
         try:
-            fp = (resolved_root / rel).resolve()
+            raw = fp.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
         except OSError:
             continue
-        if not fp.is_relative_to(resolved_root) or not fp.is_file():
-            continue
-        rel_norm = fp.relative_to(resolved_root).as_posix()
-        if is_ignored_repo_path(rel_norm, ignore_pattern):
-            continue
-        raw = fp.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
         if line_numbers:
             lines = raw.splitlines()
             body = "\n".join(f"{idx:4d}: {ln}" for idx, ln in enumerate(lines, 1))

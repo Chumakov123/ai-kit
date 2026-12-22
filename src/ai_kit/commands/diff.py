@@ -40,8 +40,10 @@ def _run_cmd(cmd: list[str], cwd: Path, timeout: int = 5) -> str:
             cmd,
             check=False,
             cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             errors="replace",
             timeout=timeout,
         )
@@ -493,15 +495,21 @@ def _run_lint_hints(
         ]
         if changed_files is not None and not py_targets:
             return ""
-        res = subprocess.run(
-            [ruff_exe, "check", *(py_targets if py_targets else ["."])],
-            check=False,
-            cwd=repo_root,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
-        )
+        try:
+            res = subprocess.run(
+                [ruff_exe, "check", *(py_targets if py_targets else ["."])],
+                check=False,
+                cwd=repo_root,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
+        except (subprocess.SubprocessError, OSError):
+            return ""
         return "\n".join(res.stdout.splitlines()[-30:]) if res.returncode != 0 else ""
 
     runner = find_gradle_runner(
@@ -513,16 +521,21 @@ def _run_lint_hints(
         return ""
     _, cmd = runner
 
-    res = subprocess.run(
-        cmd,
-        check=False,
-        cwd=repo_root,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    try:
+        res = subprocess.run(
+            cmd,
+            check=False,
+            cwd=repo_root,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return ""
     return "\n".join(res.stdout.splitlines()[-30:]) if res.returncode != 0 else ""
 
 
@@ -702,14 +715,20 @@ def main(argv: list[str] | None = None) -> int:
         "--src-prefix=a/", "--dst-prefix=b/",
         *revs, "--", *paths, *excludes,
     ]
-    diff_res = subprocess.run(
-        git_diff_cmd,
-        check=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    try:
+        diff_res = subprocess.run(
+            git_diff_cmd,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+    except (subprocess.SubprocessError, OSError) as exc:
+        print(f"❌ Ошибка запуска git diff: {exc}", file=sys.stderr)
+        return 1
     if diff_res.returncode != 0:
         err_msg = diff_res.stderr.strip() or f"git diff завершился с кодом {diff_res.returncode}"
         print(f"❌ {err_msg}", file=sys.stderr)

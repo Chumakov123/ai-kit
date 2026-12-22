@@ -83,6 +83,8 @@ def build_java_env(project_root: Path) -> dict[str, str]:
                 check=False,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=3,
             )
             if res.returncode == 0 and res.stdout.strip():
@@ -311,7 +313,13 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if proc.stdout is not None:
             proc.stdout.close()
-        rc = proc.wait()
+        try:
+            rc = proc.wait(timeout=5)
+        except TypeError:
+            rc = proc.wait()
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            rc = proc.wait()
     elapsed = time.time() - start_time
 
     executed_tasks = 0

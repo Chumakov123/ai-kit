@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import subprocess
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from ai_kit.core.android import get_repomix_ignores, is_ignored_repo_path, match_repo_glob
 from ai_kit.core.cli_io import estimate_tokens
@@ -17,7 +17,13 @@ from ai_kit.core.contracts import (
     is_outgoing_prompt,
     normalize_newlines,
 )
-from ai_kit.core.git_repo import git_ls_files, norm_sha8, safe_resolve_repo_path, walk_repo_files
+from ai_kit.core.git_repo import (
+    git_ls_files,
+    is_inside_undo_dir,
+    norm_sha8,
+    safe_resolve_repo_path,
+    walk_repo_files,
+)
 from ai_kit.core.packer import code_fence as _code_fence
 from ai_kit.core.packer import lang_for_path as _lang_for_path
 from ai_kit.core.secrets import check_secrets
@@ -32,6 +38,7 @@ SAFE_GRADLE_TEST_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.*]*$")
 
 AUTO_WINDOW_THRESHOLD = 300
 AUTO_WINDOW_LINES = 250
+MAX_READ_CHARS = 18000
 SINGLE_LINE_BEFORE = 15
 SINGLE_LINE_AFTER = 25
 MAX_GLOB_RESULTS = 60
@@ -170,11 +177,28 @@ def _exec_read(repo_root: Path, op: RequestOp, ignore_pattern: str) -> str:
     if total == 0:
         return f"## File: {rel} [sha:{sha8}] (пустой файл)"
 
+    def _slice_numbered(start_idx: int, end_idx: int) -> tuple[str, int]:
+        chunk_lines: list[str] = []
+        chars = 0
+        actual_end = start_idx - 1
+        for idx in range(start_idx, end_idx + 1):
+            entry = f"{idx}| {lines[idx - 1]}"
+            if chunk_lines and chars + len(entry) + 1 > MAX_READ_CHARS:
+                break
+            if not chunk_lines and len(entry) > MAX_READ_CHARS:
+                entry = entry[: MAX_READ_CHARS - 3] + "..."
+            chunk_lines.append(entry)
+            chars += len(entry) + 1
+            actual_end = idx
+        return "\n".join(chunk_lines), actual_end
+
     lang = _lang_for_path(target)
     if op.start_line is not None and op.end_line is not None:
-        start = min(op.start_line, total)
-        end = min(op.end_line, total)
-        numbered = "\n".join(f"{idx}| {lines[idx - 1]}" for idx in range(start, end + 1))
+        if op.start_line > total:
+            return f"## File: {rel} [sha:{sha8}] (строка {op.start_line} вне диапазона, всего {total} строк)"
+        start = op.start_line
+        req_end = min(op.end_line, total)
+        numbered, end = _slice_numbered(start, req_end)
         header = f"## File: {rel} [sha:{sha8}] (строки {start}-{end} из {total})"
         extra = ""
         if end < total:
@@ -182,16 +206,17 @@ def _exec_read(repo_root: Path, op: RequestOp, ignore_pattern: str) -> str:
             extra = f"\n\n> Продолжение: `READ: {rel}:{end + 1}-{next_end}`"
         return f"{header}\n{_code_fence(numbered, lang)}{extra}"
 
-    if total > AUTO_WINDOW_THRESHOLD:
-        end = AUTO_WINDOW_LINES
-        numbered = "\n".join(f"{idx}| {lines[idx - 1]}" for idx in range(1, end + 1))
+    if total > AUTO_WINDOW_THRESHOLD or len(raw) > MAX_READ_CHARS:
+        limit_end = min(total, AUTO_WINDOW_LINES)
+        numbered, end = _slice_numbered(1, limit_end)
         header = f"## File: {rel} [sha:{sha8}] (показаны строки 1-{end} из {total})"
         sig = extract_signatures(target, max_lines=40)
         parts = [f"{header}\n{_code_fence(numbered, lang)}"]
         if sig:
             parts.append(f"### Сигнатуры `{rel}`\n{_code_fence(sig, lang)}")
-        next_end = min(total, end + AUTO_WINDOW_LINES)
-        parts.append(f"> Файл большой — добери нужный участок: `READ: {rel}:{end + 1}-{next_end}`")
+        if end < total:
+            next_end = min(total, end + AUTO_WINDOW_LINES)
+            parts.append(f"> Файл большой — добери нужный участок: `READ: {rel}:{end + 1}-{next_end}`")
         return "\n\n".join(parts)
 
     numbered = "\n".join(f"{idx}| {lines[idx - 1]}" for idx in range(1, total + 1))
@@ -264,12 +289,18 @@ def _exec_glob(repo_root: Path, op: RequestOp, ignore_pattern: str) -> str:
 
 
 def _exec_grep(repo_root: Path, op: RequestOp, ignore_pattern: str) -> str:
-    cmd = ["git", "-C", str(repo_root), "grep", "-n", "-I", "-E", "-e", op.arg]
+    cmd = ["git", "-C", str(repo_root), "grep", "--untracked", "-n", "-I", "-E", "-e", op.arg]
     if op.scope:
         scope_norm = op.scope.replace("\\", "/").strip()
         if scope_norm != ".":
             if _is_unsafe_path_prefix(scope_norm) or scope_norm.startswith(":"):
                 return f"## GREP: {op.arg} | {op.scope}\nОтклонено: путь вне репозитория."
+            scope_posix = PurePosixPath(scope_norm)
+            if (
+                scope_posix.parts
+                and scope_posix.parts[0].casefold() == ".git"
+            ) or is_inside_undo_dir(scope_posix):
+                return f"## GREP: {op.arg} | {op.scope}\nОтклонено: небезопасный путь."
             if "*" not in scope_norm and "?" not in scope_norm:
                 resolved = safe_resolve_repo_path(repo_root, scope_norm, reject_symlinks=True)
                 if resolved is None:
@@ -397,6 +428,7 @@ def execute_request_text(
     *,
     max_tokens: int = 16000,
     allow_test: bool = False,
+    allow_secrets: bool = False,
 ) -> tuple[int, str]:
     """Execute read-only/allowlisted REQUEST blocks and return (exit_code, response_markdown)."""
     if is_outgoing_prompt(request_text):
@@ -431,12 +463,33 @@ def execute_request_text(
             block = f"## ERROR\nНеизвестная операция: {op.kind}"
 
         block_tokens = estimate_tokens(block)
-        if used_tokens + block_tokens > max_tokens and len(sections) > 1:
+        if used_tokens + block_tokens > max_tokens:
+            if len(sections) == 1:
+                char_budget = max(200, (max_tokens - used_tokens) * 3)
+                clipped = block[:char_budget]
+                open_fence = ""
+                for ln in clipped.splitlines():
+                    stripped_ln = ln.strip()
+                    if not open_fence:
+                        m_fence = re.match(r"^(`{3,})([^`]*)$", stripped_ln)
+                        if m_fence:
+                            open_fence = m_fence.group(1)
+                    elif (
+                        stripped_ln.startswith(open_fence)
+                        and set(stripped_ln) == {"`"}
+                        and len(stripped_ln) >= len(open_fence)
+                    ):
+                        open_fence = ""
+                if open_fence:
+                    clipped += f"\n{open_fence}"
+                clipped += f"\n\n> Обрезано по бюджету ~{max_tokens} токенов."
+                sections.append(clipped)
+            else:
+                sections.append(
+                    f"> Обрезано по бюджету ~{max_tokens} токенов. "
+                    f"Оставшиеся запросы (начиная с `{op.kind}: {op.arg}`) отправь отдельным REQUEST."
+                )
             truncated = True
-            sections.append(
-                f"> Обрезано по бюджету ~{max_tokens} токенов. "
-                f"Оставшиеся запросы (начиная с `{op.kind}: {op.arg}`) отправь отдельным REQUEST."
-            )
             break
 
         sections.append(block)
@@ -448,7 +501,7 @@ def execute_request_text(
         )
 
     response = "\n\n".join(sections)
-    if not check_secrets(response, allow_secrets=False):
+    if not check_secrets(response, allow_secrets=allow_secrets):
         return 2, ""
 
     return 0, response

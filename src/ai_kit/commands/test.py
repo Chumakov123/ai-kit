@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import os
 import re
 import sys
 from dataclasses import dataclass
@@ -128,6 +129,24 @@ def _all_repo_source_files(repo_root: Path, stack: StackKind) -> list[str]:
     return sorted(files)
 
 
+def _pick_with_fzf_in_repo(
+    repo_root: Path,
+    items: list[str],
+    *,
+    prompt: str,
+    preview_cmd: str,
+    height: str,
+) -> list[str]:
+    prev_cwd = Path.cwd()
+    try:
+        if prev_cwd != repo_root:
+            os.chdir(repo_root)
+        return pick_with_fzf(items, prompt=prompt, preview_cmd=preview_cmd, height=height)
+    finally:
+        if Path.cwd() != prev_cwd:
+            os.chdir(prev_cwd)
+
+
 def _pick_changed_target(repo_root: Path, stack: StackKind) -> str | None:
     diff_raw = run_git(repo_root, ["diff", "--name-only"])
     cached_raw = run_git(repo_root, ["diff", "--cached", "--name-only"])
@@ -146,7 +165,9 @@ def _pick_changed_target(repo_root: Path, stack: StackKind) -> str | None:
         if len(candidates) == 1:
             print(f"ℹ️  Автовыбор изменённого файла: {candidates[0]}", file=sys.stderr)
             return candidates[0]
-        picked = pick_with_fzf(candidates, prompt="ai-test (изменённые)> ", preview_cmd=FZF_PREVIEW, height="60%")
+        picked = _pick_with_fzf_in_repo(
+            repo_root, candidates, prompt="ai-test (изменённые)> ", preview_cmd=FZF_PREVIEW, height="60%"
+        )
         if picked:
             return picked[0]
         if sys.stdin.isatty():
@@ -156,7 +177,9 @@ def _pick_changed_target(repo_root: Path, stack: StackKind) -> str | None:
         return candidates[0]
 
     if all_pool and sys.stdin.isatty():
-        picked = pick_with_fzf(all_pool, prompt="ai-test> ", preview_cmd=FZF_PREVIEW, height="75%")
+        picked = _pick_with_fzf_in_repo(
+            repo_root, all_pool, prompt="ai-test> ", preview_cmd=FZF_PREVIEW, height="75%"
+        )
         if picked:
             return picked[0]
         print("ℹ️  Выбор отменён.", file=sys.stderr)
@@ -217,7 +240,9 @@ def resolve_target(query: str, repo_root: Path, stack: StackKind) -> tuple[str |
         return matches[0], 0
 
     if len(matches) > 1:
-        picked = pick_with_fzf(matches[:25], prompt="Уточните файл> ", preview_cmd=FZF_PREVIEW, height="60%")
+        picked = _pick_with_fzf_in_repo(
+            repo_root, matches[:25], prompt="Уточните файл> ", preview_cmd=FZF_PREVIEW, height="60%"
+        )
         if picked:
             return picked[0], 0
         if sys.stdin.isatty():

@@ -117,6 +117,8 @@ def read_adb_logcat(serial: str = "") -> str | None:
             check=False,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
         if st_res.returncode != 0 or st_res.stdout.strip() != "device":

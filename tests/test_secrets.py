@@ -240,11 +240,27 @@ def test_scan_with_cli_betterleaks_preferred_and_flags(
     assert calls == [
         (
             ["betterleaks", "stdin", "--redact", "--exit-code=2"],
-            {"check": False, "input": "", "text": True, "capture_output": True},
+            {
+                "check": False,
+                "input": "",
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "capture_output": True,
+                "timeout": 30,
+            },
         ),
         (
             ["betterleaks", "stdin", "--redact", "--exit-code=2", "--git-diff"],
-            {"check": False, "input": "diff text", "text": True, "capture_output": True},
+            {
+                "check": False,
+                "input": "diff text",
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "capture_output": True,
+                "timeout": 30,
+            },
         ),
     ]
 
