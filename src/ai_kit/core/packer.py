@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from ai_kit.core.android import is_ignored_repo_path
+
 _LANG_BY_EXT: dict[str, str] = {
     ".kt": "kotlin",
     ".kts": "kotlin",
@@ -72,6 +74,9 @@ def pack_files_markdown(
         except OSError:
             continue
         if not fp.is_relative_to(resolved_root) or not fp.is_file():
+            continue
+        rel_norm = fp.relative_to(resolved_root).as_posix()
+        if is_ignored_repo_path(rel_norm, ignore_pattern):
             continue
         raw = fp.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
         if line_numbers:

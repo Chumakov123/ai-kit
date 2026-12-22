@@ -16,6 +16,7 @@ from ai_kit.core.config import load_config
 from ai_kit.core.contracts import (
     PATCH_BLOCK_INSTRUCTIONS,
     PROMPT_OUTPUT_MARKER,
+    PROTOCOL_REQUEST_INSTRUCTIONS,
     WRITE_BLOCK_INSTRUCTIONS,
 )
 from ai_kit.core.git_repo import file_sha8, find_module_root, find_repo_root, run_git
@@ -609,6 +610,7 @@ def _build_prompt(mode: str, stack: StackKind, has_intent: bool) -> str:
         "Для создания нового файла используй формат:",
         WRITE_BLOCK_INSTRUCTIONS,
         "(Поле [sha:...] копируй только если оно указано в «Метаданных diff».)",
+        PROTOCOL_REQUEST_INSTRUCTIONS,
     ])
     return intro + "\n".join(rules)
 

@@ -16,6 +16,7 @@ from ai_kit.core.config import load_config
 from ai_kit.core.contracts import (
     PATCH_BLOCK_INSTRUCTIONS,
     PROMPT_OUTPUT_MARKER,
+    PROTOCOL_REQUEST_INSTRUCTIONS,
     WRITE_BLOCK_INSTRUCTIONS,
     is_outgoing_prompt,
 )
@@ -831,7 +832,7 @@ def _build_prompt(stack: StackKind, trace_kind: str) -> str:
         "Для создания нового файла используй формат:\n"
         f"{WRITE_BLOCK_INSTRUCTIONS}\n"
         "(Поле [sha:...] копируй из метаданных.)\n"
-        "- Если ключевого файла не хватает в контексте — не угадывай, явно укажи, какие файлы добрать."
+        f"{PROTOCOL_REQUEST_INSTRUCTIONS}"
     )
 
 

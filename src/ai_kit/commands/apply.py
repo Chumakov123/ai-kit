@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
+from ai_kit.core.cli_io import estimate_tokens, should_use_stdout
 from ai_kit.core.clipboard import notify_user, read_clipboard, write_clipboard
 from ai_kit.core.config import load_config
 from ai_kit.core.contracts import (
@@ -26,9 +27,11 @@ from ai_kit.core.contracts import (
     SEARCH_START_MARKER,
     is_outgoing_prompt,
     is_patch_payload,
+    is_request_payload,
     normalize_newlines,
 )
 from ai_kit.core.git_repo import find_repo_root, norm_sha8
+from ai_kit.core.request import execute_request_text
 
 DIRECTIVE_LINE_RE = re.compile(r"^(FILE|WRITE|NEW_FILE):\s*(.+?)[ \t]*$")
 HEADING_FILE_RE = re.compile(r"^#{1,4}\s*`?([^\s`]+\.[a-zA-Z0-9]+)`?[ \t]*$")
@@ -721,6 +724,14 @@ def apply_patch_text(
             print("ℹ️  В буфере сейчас промпт от ai-*, а не патч от AI.", file=sys.stderr)
         return 2
 
+    if is_request_payload(text) and is_patch_payload(text):
+        print(
+            "❌ Смешанный ответ: одновременно найдены REQUEST и FILE:/WRITE: — "
+            "правки отклонены, чтобы не менять код на неполном контексте.",
+            file=sys.stderr,
+        )
+        return 1
+
     if not text.strip():
         print("❌ Блоки FILE/SEARCH/REPLACE или WRITE/CONTENT не найдены.", file=sys.stderr)
         return 1
@@ -1110,15 +1121,57 @@ def _hash_text(s: str) -> str:
     return hashlib.sha256(s.encode("utf-8", errors="ignore")).hexdigest()
 
 
-def _watch_loop(repo_root: Path, args: argparse.Namespace, verify_cmd: str | None) -> int:
+def _handle_request(
+    payload: str,
+    repo_root: Path,
+    *,
+    max_req_tokens: int,
+    allow_test: bool,
+    force_clipboard: bool,
+) -> tuple[int, str]:
+    rc, response = execute_request_text(
+        payload,
+        repo_root,
+        max_tokens=max_req_tokens,
+        allow_test=allow_test,
+    )
+    if rc != 0:
+        if rc == 2:
+            print("🛑 REQUEST отклонён проверкой секретов.", file=sys.stderr)
+        elif response:
+            print(f"❌ {response}", file=sys.stderr)
+        return rc, ""
+
+    tokens = estimate_tokens(response)
+    if not force_clipboard and should_use_stdout(False):
+        sys.stdout.write(response if response.endswith("\n") else response + "\n")
+        return 0, response
+
+    if write_clipboard(response):
+        print(f"📋 Контекст по REQUEST скопирован (~{tokens} токенов) — вставьте в чат (Ctrl+V).")
+        return 0, response
+
+    print("ℹ️  Инструмент буфера обмена не найден, вывожу в stdout:", file=sys.stderr)
+    sys.stdout.write(response if response.endswith("\n") else response + "\n")
+    return 0, ""
+
+
+def _watch_loop(
+    repo_root: Path,
+    args: argparse.Namespace,
+    verify_cmd: str | None,
+    max_req_tokens: int,
+) -> int:
     init_clip = read_clipboard()
     last_hash = _hash_text(init_clip)
     print(f"👀 [ai-apply --watch] Репозиторий: {repo_root}")
     if args.verify:
         print("   🔍 Автопроверка (--verify) включена.")
-    if is_patch_payload(init_clip):
-        print("ℹ️  В буфере уже есть патч! Нажмите Copy в браузере ещё раз или выполните 'ai-apply' разово.")
-    print("   Жду новый патч/файл в буфере обмена (Ctrl+C для выхода)...")
+    if args.allow_test:
+        print("   🧪 Команда TEST: внутри REQUEST разрешена.")
+    if is_patch_payload(init_clip) or is_request_payload(init_clip):
+        print("ℹ️  В буфере уже есть патч/REQUEST! Нажмите Copy ещё раз или выполните 'ai-apply' разово.")
+    print("   Жду новый патч/REQUEST в буфере обмена (Ctrl+C для выхода)...")
 
     try:
         while True:
@@ -1126,7 +1179,34 @@ def _watch_loop(repo_root: Path, args: argparse.Namespace, verify_cmd: str | Non
             cur_hash = _hash_text(clip)
             if cur_hash != last_hash:
                 last_hash = cur_hash
-                if is_patch_payload(clip):
+                has_patch = is_patch_payload(clip)
+                has_req = is_request_payload(clip)
+                if has_patch and has_req:
+                    print(f"\n⚠️  Смешанный ответ ({time.strftime('%H:%M:%S')}): REQUEST + FILE/WRITE — пропущено.")
+                    notify_user("ai-apply ⚠️", "Смешанный REQUEST и патч — не применено")
+                    print("\n👀 Жду следующий патч/REQUEST...")
+                elif has_req:
+                    print(f"\n🔎 REQUEST обнаружен ({time.strftime('%H:%M:%S')}):")
+                    rc, response = _handle_request(
+                        clip,
+                        repo_root,
+                        max_req_tokens=max_req_tokens,
+                        allow_test=args.allow_test,
+                        force_clipboard=True,
+                    )
+                    if rc == 0:
+                        if response:
+                            last_hash = _hash_text(read_clipboard())
+                            notify_user("ai-apply 📋", "Контекст готов — жми Ctrl+V")
+                        else:
+                            last_hash = cur_hash
+                            notify_user("ai-apply ⚠️", "Контекст выведен в терминал (буфер недоступен)")
+                    elif rc == 2:
+                        notify_user("ai-apply 🛑", "REQUEST заблокирован: найдены секреты")
+                    else:
+                        notify_user("ai-apply ⚠️", "Ошибка REQUEST — проверь терминал")
+                    print("\n👀 Жду следующий патч/REQUEST...")
+                elif has_patch:
                     print(f"\n📥 Патч обнаружен ({time.strftime('%H:%M:%S')}):")
                     rc = apply_patch_text(
                         clip,
@@ -1148,7 +1228,7 @@ def _watch_loop(repo_root: Path, args: argparse.Namespace, verify_cmd: str | Non
                             notify_user("ai-apply ✅", f"Фиксы применены в {repo_root.name}")
                     else:
                         notify_user("ai-apply ⚠️", "Патч отклонён — проверь терминал")
-                    print("\n👀 Жду следующий патч...")
+                    print("\n👀 Жду следующий патч/REQUEST...")
             time.sleep(0.5)
     except KeyboardInterrupt:
         print("\n👋 Watch остановлен.")
@@ -1156,13 +1236,14 @@ def _watch_loop(repo_root: Path, args: argparse.Namespace, verify_cmd: str | Non
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="ai-apply", description="Apply AI SEARCH/REPLACE & WRITE patches")
-    p.add_argument("-w", "--watch", action="store_true", help="Watch clipboard and apply patches automatically")
+    p = argparse.ArgumentParser(prog="ai-apply", description="Apply AI SEARCH/REPLACE, WRITE & REQUEST blocks")
+    p.add_argument("-w", "--watch", action="store_true", help="Watch clipboard and apply patches/REQUEST automatically")
     p.add_argument("-n", "--dry-run", action="store_true", help="Validate and preview without writing files")
     p.add_argument("--undo", action="store_true", help="Rollback the latest applied patch snapshot (LIFO)")
     p.add_argument("--partial", action="store_true", help="Apply valid hunks even if some hunks fail")
     p.add_argument("--force-write", action="store_true", help="Allow WRITE: to overwrite existing files outside .ai/")
     p.add_argument("--ignore-sha", action="store_true", help="Ignore [sha:...] drift checks on FILE: headers")
+    p.add_argument("--allow-test", action="store_true", help="Allow TEST: directives inside REQUEST blocks")
     p.add_argument("--verify", action="store_true", help="Run verification after applying (ai-gradle / gradlew / pytest)")
     p.add_argument("--verify-cmd", default="", help="Custom shell command for --verify")
     return p
@@ -1180,6 +1261,7 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg = load_config(repo_root)
     verify_cmd = args.verify_cmd or cfg.verify_cmd
+    max_req_tokens = min(16000, cfg.max_tokens_ctx)
 
     if args.undo:
         if args.watch:
@@ -1196,9 +1278,30 @@ def main(argv: list[str] | None = None) -> int:
         return rc
 
     if args.watch:
-        return _watch_loop(repo_root, args, verify_cmd)
+        return _watch_loop(repo_root, args, verify_cmd, max_req_tokens)
 
     payload = sys.stdin.read() if not sys.stdin.isatty() else read_clipboard()
+    has_patch = is_patch_payload(payload)
+    has_req = is_request_payload(payload)
+
+    if has_patch and has_req:
+        print(
+            "❌ Смешанный ответ: одновременно найдены REQUEST и FILE:/WRITE: — "
+            "правки отклонены, чтобы не менять код на неполном контексте.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if has_req:
+        rc, _ = _handle_request(
+            payload,
+            repo_root,
+            max_req_tokens=max_req_tokens,
+            allow_test=args.allow_test,
+            force_clipboard=False,
+        )
+        return rc
+
     rc = apply_patch_text(
         payload,
         repo_root,

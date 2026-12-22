@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from pathlib import Path
 
 ANDROID_DIFF_EXCLUDES: tuple[str, ...] = (
@@ -140,6 +141,88 @@ GENERIC_REPOMIX_IGNORES: tuple[str, ...] = (
     "**/*.jpg",
     "**/*.webp",
 )
+
+
+SENSITIVE_IGNORE_PATTERNS: tuple[str, ...] = (
+    "**/.env*",
+    "*.env*",
+    "**/*.keystore",
+    "**/*.jks",
+    "**/*.p12",
+    "**/*.pem",
+    "**/local.properties",
+    "**/keystore.properties",
+    "**/google-services.json",
+)
+
+
+def _strip_leading_dotslash(value: str) -> str:
+    norm = value.strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
+@lru_cache(maxsize=256)
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    pat = _strip_leading_dotslash(pattern)
+    if not pat:
+        return re.compile(r"^$")
+    if pat.endswith("/"):
+        pat = pat + "**"
+
+    anchored = "/" in pat and not pat.startswith("**/")
+    parts: list[str] = ["^" if anchored else r"^(?:.*/)?"]
+    i = 0
+    n = len(pat)
+    while i < n:
+        ch = pat[i]
+        if ch == "*":
+            if i + 1 < n and pat[i + 1] == "*":
+                if i + 2 < n and pat[i + 2] == "/":
+                    parts.append(r"(?:.*/)?")
+                    i += 3
+                    continue
+                if i > 0 and pat[i - 1] == "/":
+                    parts[-1] = r"(?:/.*)?"
+                    i += 2
+                    continue
+                parts.append(".*")
+                i += 2
+                continue
+            parts.append("[^/]*")
+        elif ch == "?":
+            parts.append("[^/]")
+        else:
+            parts.append(re.escape(ch))
+        i += 1
+    parts.append("$")
+    return re.compile("".join(parts))
+
+
+def match_repo_glob(rel_path: str, pattern: str) -> bool:
+    norm = _strip_leading_dotslash(rel_path)
+    pat = pattern.strip().replace("\\", "/")
+    if not norm or not pat:
+        return False
+    return bool(_glob_to_regex(pat).match(norm))
+
+
+def is_ignored_repo_path(rel_path: str, ignore_pattern: str = "") -> bool:
+    norm = _strip_leading_dotslash(rel_path)
+    if not norm:
+        return True
+    if norm == ".git" or norm.startswith(".git/"):
+        return True
+    for sens in SENSITIVE_IGNORE_PATTERNS:
+        if match_repo_glob(norm, sens):
+            return True
+    if ignore_pattern:
+        for raw_pat in ignore_pattern.split(","):
+            pat = raw_pat.strip()
+            if pat and match_repo_glob(norm, pat):
+                return True
+    return False
 
 
 def get_repomix_ignores(stack: str, extra_excludes: list[str] | None = None) -> str:

@@ -2,20 +2,22 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-from ai_kit.core.android import get_repomix_ignores
+from ai_kit.core.android import get_repomix_ignores, is_ignored_repo_path
 from ai_kit.core.cli_io import emit_output, pick_with_fzf
 from ai_kit.core.config import load_config
 from ai_kit.core.contracts import (
     PATCH_BLOCK_INSTRUCTIONS,
     PROMPT_OUTPUT_MARKER,
+    PROTOCOL_REQUEST_INSTRUCTIONS,
     WRITE_BLOCK_INSTRUCTIONS,
 )
-from ai_kit.core.git_repo import find_repo_root, format_sha_block, git_ls_files
+from ai_kit.core.git_repo import find_repo_root, format_sha_block, git_ls_files, run_git
 from ai_kit.core.packer import pack_files_markdown
 from ai_kit.core.secrets import check_secrets
 from ai_kit.core.stack import StackKind, detect_stack
@@ -90,7 +92,8 @@ def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = Fals
             "  2. Поток данных и управление состоянием.",
             "  3. Ключевые контракты, связки и зависимости.",
             "  4. Ограничения, скрытые риски или неочевидные места («куда смотреть, если нужно поменять X»).",
-            "- Ссылайся на конкретные пути файлов и имена классов/функций. Не додумывай то, чего нет в контексте (лучше явно отметь, какие файлы нужно добрать).",
+            "- Ссылайся на конкретные пути файлов и имена классов/функций. Не додумывай то, чего нет в контексте.",
+            PROTOCOL_REQUEST_INSTRUCTIONS,
         ])
 
     if mode == "plan":
@@ -103,6 +106,7 @@ def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = Fals
                 "- Не задавай вопросов — прими разумные дефолты для очевидных деталей.",
                 "- Сразу выдай ТОЛЬКО компактное ТЗ и вертикальные шаги реализации внутри ОДНОГО блока ```text в формате:",
                 PLAN_WRITE_EXAMPLE,
+                PROTOCOL_REQUEST_INSTRUCTIONS,
             ])
         return "\n".join([
             f"{architect} Помоги спроектировать изменение/фичу на основе кода ниже.",
@@ -113,6 +117,7 @@ def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = Fals
             f"- Предложи разумные дефолты (учитывая: {plan_edges}). Задавай до 3 вопросов ТОЛЬКО при реальной неоднозначности; если всё очевидно — напиши «Если дефолты ок — ответь save».",
             '- Когда пользователь ответит и напишет "save", выдай ТОЛЬКО компактное ТЗ и вертикальные шаги реализации внутри ОДНОГО блока ```text в формате:',
             PLAN_WRITE_EXAMPLE,
+            PROTOCOL_REQUEST_INSTRUCTIONS,
         ])
 
     if mode == "code":
@@ -127,7 +132,7 @@ def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = Fals
             PATCH_BLOCK_INSTRUCTIONS,
             "  - Для создания НОВЫХ файлов:",
             WRITE_BLOCK_INSTRUCTIONS,
-            "- Если для безопасной реализации не хватает файла или типа — не угадывай, а перечисли, какие именно файлы добавить в контекст.",
+            PROTOCOL_REQUEST_INSTRUCTIONS,
         ])
 
     if mode == "test":
@@ -148,6 +153,7 @@ def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = Fals
             write_test_ex,
             "  - Для дополнения существующего теста:",
             patch_test_ex,
+            PROTOCOL_REQUEST_INSTRUCTIONS,
         ])
 
     # audit
@@ -161,6 +167,7 @@ def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = Fals
         *audit_focus,
         "- Формат: #N [CRITICAL|HIGH|MEDIUM] path:symbol + сценарий отказа и краткое решение.",
         '- Патчи НЕ пиши до команды "fix ..." (по ней выдай только FILE:/SEARCH/REPLACE внутри одного блока ```text).',
+        PROTOCOL_REQUEST_INSTRUCTIONS,
     ])
 
 
@@ -263,6 +270,60 @@ def _walk_fallback_files(cwd: Path) -> list[str]:
     return items
 
 
+def _infer_lazy_paths(repo_root: Path, ignore_pattern: str, limit: int = 8) -> tuple[list[str], str]:
+    resolved_root = repo_root.resolve()
+    candidates: list[str] = []
+    sources: list[str] = []
+
+    task_file = resolved_root / ".ai" / "current-task.md"
+    if task_file.is_file():
+        task_text = task_file.read_text(encoding="utf-8", errors="ignore")
+        for raw_hit in re.findall(r"`([^`\s]+)`", task_text):
+            cleaned = raw_hit.strip().split(":", 1)[0].replace("\\", "/")
+            if not cleaned or ".." in cleaned.split("/") or cleaned.startswith("/"):
+                continue
+            cand = (resolved_root / cleaned).resolve()
+            if cand.is_relative_to(resolved_root) and cand.is_file():
+                rel = cand.relative_to(resolved_root).as_posix()
+                if not is_ignored_repo_path(rel, ignore_pattern) and rel not in candidates:
+                    candidates.append(rel)
+        if candidates:
+            sources.append("current-task.md")
+
+    dirty_raw = run_git(repo_root, ["diff", "--relative", "--name-only"])
+    cached_raw = run_git(repo_root, ["diff", "--cached", "--relative", "--name-only"])
+    dirty_added = False
+    for raw_f in [*dirty_raw.splitlines(), *cached_raw.splitlines()]:
+        rel = raw_f.strip()
+        if (
+            rel
+            and (resolved_root / rel).is_file()
+            and not is_ignored_repo_path(rel, ignore_pattern)
+            and rel not in candidates
+        ):
+            candidates.append(rel)
+            dirty_added = True
+    if dirty_added:
+        sources.append("git diff")
+
+    if candidates:
+        return candidates[:limit], "+".join(sources)
+
+    recent_raw = run_git(repo_root, ["log", "-n", "10", "--relative", "--name-only", "--pretty=format:"])
+    for raw_f in recent_raw.splitlines():
+        rel = raw_f.strip()
+        if (
+            rel
+            and (resolved_root / rel).is_file()
+            and not is_ignored_repo_path(rel, ignore_pattern)
+            and rel not in candidates
+        ):
+            candidates.append(rel)
+            if len(candidates) >= limit:
+                break
+    return candidates, "git log" if candidates else ""
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_args = sys.argv[1:] if argv is None else argv
     parser = build_parser()
@@ -318,6 +379,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config(repo_root)
     max_tokens = args.max_tokens if args.max_tokens is not None else cfg.max_tokens_ctx
 
+    ignore_pattern = get_repomix_ignores(stack, cfg.extra_excludes)
     use_stdin_mode = False
     stdin_file_list: list[str] = []
 
@@ -360,33 +422,50 @@ def main(argv: list[str] | None = None) -> int:
             use_stdin_mode = True
         elif args.tree:
             paths = ["."]
-        elif shutil.which("fzf") and sys.stdin.isatty():
-            pool = git_ls_files(git_root) if git_root else _walk_fallback_files(repo_root)
-            prev_cwd = Path.cwd()
-            try:
-                if prev_cwd != repo_root:
-                    os.chdir(repo_root)
-                picked = pick_with_fzf(
-                    pool,
-                    prompt=f"ai-ctx ({mode})> ",
-                    multi=True,
-                    preview_cmd=FZF_PREVIEW,
-                    height="75%",
-                )
-            finally:
-                if Path.cwd() != prev_cwd:
-                    os.chdir(prev_cwd)
-            if not picked:
-                print("ℹ️  Выбор отменён.", file=sys.stderr)
-                return 0
-            stdin_file_list = picked
-            use_stdin_mode = True
         else:
-            print("❌ Не указаны пути (и fzf не установлен для интерактивного выбора).", file=sys.stderr)
-            print(f"   Пример: ai-ctx {mode} src/   или   rg -l Foo | ai-ctx {mode}", file=sys.stderr)
-            return 1
+            lazy_files, lazy_src = (
+                _infer_lazy_paths(repo_root, ignore_pattern) if git_root else ([], "")
+            )
+            if lazy_files and lazy_src in ("current-task.md", "git diff", "current-task.md+git diff"):
+                print(
+                    f"ℹ️  Автовыбор файлов ({lazy_src}): {', '.join(lazy_files)}",
+                    file=sys.stderr,
+                )
+                stdin_file_list = lazy_files
+                use_stdin_mode = True
+            elif shutil.which("fzf") and sys.stdin.isatty():
+                pool = git_ls_files(git_root) if git_root else _walk_fallback_files(repo_root)
+                prev_cwd = Path.cwd()
+                try:
+                    if prev_cwd != repo_root:
+                        os.chdir(repo_root)
+                    picked = pick_with_fzf(
+                        pool,
+                        prompt=f"ai-ctx ({mode})> ",
+                        multi=True,
+                        preview_cmd=FZF_PREVIEW,
+                        height="75%",
+                    )
+                finally:
+                    if Path.cwd() != prev_cwd:
+                        os.chdir(prev_cwd)
+                if not picked:
+                    print("ℹ️  Выбор отменён.", file=sys.stderr)
+                    return 0
+                stdin_file_list = picked
+                use_stdin_mode = True
+            elif lazy_files:
+                print(
+                    f"ℹ️  Автовыбор файлов ({lazy_src}): {', '.join(lazy_files)}",
+                    file=sys.stderr,
+                )
+                stdin_file_list = lazy_files
+                use_stdin_mode = True
+            else:
+                print("❌ Не указаны пути (и fzf не установлен для интерактивного выбора).", file=sys.stderr)
+                print(f"   Пример: ai-ctx {mode} src/   или   rg -l Foo | ai-ctx {mode}", file=sys.stderr)
+                return 1
 
-    ignore_pattern = get_repomix_ignores(stack, cfg.extra_excludes)
     repomix_args = ["--style", "markdown", "--ignore", ignore_pattern]
 
     if args.tree:

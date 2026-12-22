@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 def run_git(repo_root: Path, args: list[str], timeout: int = 5) -> str:
@@ -93,3 +93,56 @@ def format_sha_block(
     if not lines:
         return ""
     return "### Контрольные SHA (для ai-apply)\n" + "\n".join(lines)
+
+
+def is_inside_undo_dir(rel_norm: Path | PurePosixPath) -> bool:
+    parts = rel_norm.parts
+    return len(parts) >= 2 and parts[0].casefold() == ".ai" and parts[1].casefold() == "undo"
+
+
+def safe_resolve_repo_path(
+    repo_root: Path,
+    raw_rel: str,
+    *,
+    reject_symlinks: bool = True,
+    allow_undo_dir: bool = False,
+) -> tuple[Path, PurePosixPath] | None:
+    if not isinstance(raw_rel, str):
+        return None
+    cleaned = raw_rel.strip()
+    if not cleaned or "\x00" in cleaned:
+        return None
+    if len(cleaned) >= 2 and cleaned[1] == ":" and cleaned[0].isalpha():
+        return None
+    norm = cleaned.replace("\\", "/")
+    if norm.startswith("/"):
+        return None
+    posix_rel = PurePosixPath(norm)
+    if posix_rel.is_absolute() or not posix_rel.parts or ".." in posix_rel.parts:
+        return None
+    if posix_rel.parts[0].casefold() == ".git":
+        return None
+    if not allow_undo_dir and is_inside_undo_dir(posix_rel):
+        return None
+
+    repo_root_resolved = repo_root.resolve()
+    cur = repo_root_resolved
+    for part in posix_rel.parts:
+        cur = cur / part
+        if reject_symlinks and cur.is_symlink():
+            return None
+
+    try:
+        resolved = cur.resolve()
+        rel_resolved = resolved.relative_to(repo_root_resolved)
+    except (OSError, ValueError):
+        return None
+
+    if rel_resolved == Path("."):
+        return None
+    if rel_resolved.parts and rel_resolved.parts[0].casefold() == ".git":
+        return None
+    if not allow_undo_dir and is_inside_undo_dir(rel_resolved):
+        return None
+
+    return cur, posix_rel
