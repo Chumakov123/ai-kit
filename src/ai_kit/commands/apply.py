@@ -1063,6 +1063,17 @@ def run_verify(repo_root: Path, verify_cmd: str | None) -> int:
     elif (repo_root / "pyproject.toml").is_file():
         pytest_exe = resolve_venv_bin(repo_root, "pytest")
         ruff_exe = resolve_venv_bin(repo_root, "ruff")
+        if ruff_exe:
+            print("🔧 Автоисправление: ruff check --fix .")
+            subprocess.run(
+                [ruff_exe, "check", "--fix", "."],
+                check=False,
+                cwd=repo_root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+            )
         if pytest_exe:
             commands.append(("pytest -q", [pytest_exe, "-q"]))
         if ruff_exe:

@@ -827,7 +827,46 @@ def test_run_verify_pyproject_runs_detected_pytest_and_ruff(
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert run_verify(tmp_path, None) == 0
-    assert ran == [[str(pytest_bin), "-q"], [str(ruff_bin), "check", "."]]
+    assert ran == [
+        [str(ruff_bin), "check", "--fix", "."],
+        [str(pytest_bin), "-q"],
+        [str(ruff_bin), "check", "."],
+    ]
+
+
+def test_run_verify_pyproject_runs_final_checks_after_ruff_fix_nonzero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+    bin_dir = tmp_path / ".venv" / ("Scripts" if os.name == "nt" else "bin")
+    bin_dir.mkdir(parents=True)
+    pytest_bin = bin_dir / ("pytest.exe" if os.name == "nt" else "pytest")
+    ruff_bin = bin_dir / ("ruff.exe" if os.name == "nt" else "ruff")
+    pytest_bin.write_text("", encoding="utf-8")
+    ruff_bin.write_text("", encoding="utf-8")
+
+    captured: list[str] = []
+    monkeypatch.setattr(apply_mod, "write_clipboard", lambda text: captured.append(text) or True)
+
+    ran: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        ran.append(cmd)
+        if cmd == [str(ruff_bin), "check", "--fix", "."]:
+            return subprocess.CompletedProcess(cmd, returncode=1, stdout="unfixable")
+        if cmd == [str(pytest_bin), "-q"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="1 passed")
+        return subprocess.CompletedProcess(cmd, returncode=1, stdout="F821 undefined")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert run_verify(tmp_path, None) == 1
+    assert ran == [
+        [str(ruff_bin), "check", "--fix", "."],
+        [str(pytest_bin), "-q"],
+        [str(ruff_bin), "check", "."],
+    ]
+    assert len(captured) == 1
+    assert "F821 undefined" in captured[0]
 
 
 def test_main_cli_errors_undo_and_stdin_apply(
