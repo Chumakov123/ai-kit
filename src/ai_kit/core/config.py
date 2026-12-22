@@ -20,7 +20,7 @@ def _read_toml(path: Path) -> dict:
         return {}
     try:
         return tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         return {}
 
 
@@ -34,10 +34,16 @@ def load_config(repo_root: Path | None = None) -> AiKitConfig:
         data = _read_toml(src)
         if not data:
             continue
-        if isinstance(data.get("max_tokens"), int):
-            cfg.max_tokens = data["max_tokens"]
-        if isinstance(data.get("max_tokens_ctx"), int):
-            cfg.max_tokens_ctx = data["max_tokens_ctx"]
+        max_tokens = data.get("max_tokens")
+        if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens > 0:
+            cfg.max_tokens = max_tokens
+        max_tokens_ctx = data.get("max_tokens_ctx")
+        if (
+            isinstance(max_tokens_ctx, int)
+            and not isinstance(max_tokens_ctx, bool)
+            and max_tokens_ctx > 0
+        ):
+            cfg.max_tokens_ctx = max_tokens_ctx
         if isinstance(data.get("extra_packages"), list):
             cfg.extra_packages.extend(str(x) for x in data["extra_packages"])
         if isinstance(data.get("ignore_rules"), list):
