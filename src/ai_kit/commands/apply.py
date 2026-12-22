@@ -3,29 +3,43 @@ from __future__ import annotations
 import argparse
 import difflib
 import hashlib
+import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from pathlib import Path
+from datetime import UTC, datetime
+from pathlib import Path, PurePosixPath
 
 from ai_kit.core.clipboard import notify_user, read_clipboard, write_clipboard
 from ai_kit.core.config import load_config
-from ai_kit.core.contracts import is_outgoing_prompt, is_patch_payload
+from ai_kit.core.contracts import (
+    BLOCK_SEP_MARKER,
+    CONTENT_END_MARKER,
+    CONTENT_START_MARKER,
+    SEARCH_END_MARKER,
+    SEARCH_START_MARKER,
+    is_outgoing_prompt,
+    is_patch_payload,
+    normalize_newlines,
+)
 from ai_kit.core.git_repo import find_repo_root, norm_sha8
 
-TOKEN_RE = re.compile(
-    r"(?:^|\n)(?:(FILE|WRITE|NEW_FILE):\s*([^\n]+?)"
-    r"|#{1,4}\s*`?([^\s`]+\.[a-zA-Z0-9]+)`?)[ \t]*(?=\n|$)"
-    r"|(?:^|\n)<<<<<<< SEARCH\n(.*?)(?<=\n)=======\n(.*?)(?<=\n)>>>>>>> REPLACE(?=\n|$)"
-    r"|(?:^|\n)<<<<<<< CONTENT\n(.*?)(?<=\n)>>>>>>> END(?=\n|$)",
-    re.DOTALL,
-)
+DIRECTIVE_LINE_RE = re.compile(r"^(FILE|WRITE|NEW_FILE):\s*(.+?)[ \t]*$")
+HEADING_FILE_RE = re.compile(r"^#{1,4}\s*`?([^\s`]+\.[a-zA-Z0-9]+)`?[ \t]*$")
 SHA_SUFFIX_RE = re.compile(r"\s+\[sha:([0-9a-fA-F]{7,64})\]\s*$")
+SHA8_RE = re.compile(r"^[0-9a-fA-F]{8}$")
+
+UNDO_DIR_REL = Path(".ai") / "undo"
+UNDO_MANIFEST_NAME = "manifest.json"
+UNDO_MANIFEST_VERSION = 1
+UNDO_MAX_SNAPSHOTS = 20
+UNDO_BLOBS_DIR = "blobs"
 
 
 @dataclass(slots=True)
@@ -36,6 +50,7 @@ class PatchOp:
     expected_sha: str | None
     search_block: str
     replace_block: str
+    error: str = ""
 
 
 @dataclass(slots=True)
@@ -45,6 +60,7 @@ class FileState:
     eol: str
     existed: bool
     written: bool
+    orig_bytes: bytes | None = None
 
 
 @dataclass(slots=True)
@@ -57,49 +73,174 @@ class AppliedOp:
     tier: str
 
 
+def _parse_directive_target(raw_path: str) -> tuple[str, str | None]:
+    path = raw_path.strip()
+    sha: str | None = None
+    sm = SHA_SUFFIX_RE.search(path)
+    if sm:
+        sha = sm.group(1).lower()
+        path = path[: sm.start()].strip()
+    return path.strip("`").strip(), sha
+
+
 def parse_patch_ops(text: str) -> list[PatchOp]:
+    normalized = normalize_newlines(text)
+    if not normalized.strip():
+        return []
+
     ops: list[PatchOp] = []
+    state = "IDLE"  # "IDLE" | "IN_SEARCH" | "IN_REPLACE" | "IN_CONTENT"
     cur_kind: str | None = None
     cur_file: str | None = None
     cur_sha: str | None = None
     pending_directive = False
+    search_lines: list[str] = []
+    replace_lines: list[str] = []
+    content_lines: list[str] = []
 
-    for m in TOKEN_RE.finditer(text):
-        if m.group(1):
-            if pending_directive:
-                ops.append(PatchOp("ERROR", cur_kind or "FILE", cur_file, cur_sha, "", ""))
-            cur_kind = m.group(1)
-            raw_path = m.group(2).strip()
-            cur_sha = None
-            sm = SHA_SUFFIX_RE.search(raw_path)
-            if sm:
-                cur_sha = sm.group(1).lower()
-                raw_path = raw_path[: sm.start()].strip()
-            cur_file = raw_path.strip("`").strip()
-            pending_directive = True
-        elif m.group(3):
-            if pending_directive:
-                ops.append(PatchOp("ERROR", cur_kind or "FILE", cur_file, cur_sha, "", ""))
-            cur_kind = "FILE"
-            cur_file = m.group(3).strip("`").strip()
-            cur_sha = None
-            pending_directive = False
-        elif m.group(4) is not None:
-            pending_directive = False
-            search_block = m.group(4).removesuffix("\n")
-            replace_block = m.group(5).removesuffix("\n")
-            ops.append(
-                PatchOp("PATCH", cur_kind or "FILE", cur_file, cur_sha, search_block, replace_block)
-            )
-        elif m.group(6) is not None:
-            pending_directive = False
-            content_block = m.group(6).removesuffix("\n")
-            ops.append(
-                PatchOp("WRITE", cur_kind or "", cur_file, cur_sha, "", content_block)
-            )
+    def _emit_error(reason: str = "") -> None:
+        ops.append(
+            PatchOp("ERROR", cur_kind or "FILE", cur_file, cur_sha, "", "", error=reason)
+        )
 
-    if pending_directive:
-        ops.append(PatchOp("ERROR", cur_kind or "FILE", cur_file, cur_sha, "", ""))
+    for line in normalized.split("\n"):
+        stripped = line.rstrip(" \t")
+
+        if state == "IDLE":
+            if stripped == SEARCH_START_MARKER:
+                pending_directive = False
+                search_lines = []
+                state = "IN_SEARCH"
+                continue
+            if stripped == CONTENT_START_MARKER:
+                pending_directive = False
+                content_lines = []
+                state = "IN_CONTENT"
+                continue
+            if stripped in (BLOCK_SEP_MARKER, SEARCH_END_MARKER, CONTENT_END_MARKER):
+                pending_directive = False
+                _emit_error(f"лишний маркер '{stripped}' вне блока")
+                continue
+
+            dm = DIRECTIVE_LINE_RE.match(line)
+            if dm:
+                if pending_directive:
+                    _emit_error()
+                cur_kind = dm.group(1)
+                cur_file, cur_sha = _parse_directive_target(dm.group(2))
+                pending_directive = True
+                continue
+
+            hm = HEADING_FILE_RE.match(line)
+            if hm:
+                if pending_directive:
+                    _emit_error()
+                cur_kind = "FILE"
+                cur_file = hm.group(1).strip("`").strip()
+                cur_sha = None
+                pending_directive = False
+                continue
+
+        elif state == "IN_SEARCH":
+            if stripped == BLOCK_SEP_MARKER:
+                replace_lines = []
+                state = "IN_REPLACE"
+            elif stripped == SEARCH_START_MARKER:
+                _emit_error("незакрытый SEARCH-блок перед новым SEARCH")
+                search_lines = []
+            elif stripped == CONTENT_START_MARKER:
+                _emit_error("незакрытый SEARCH-блок перед CONTENT")
+                content_lines = []
+                state = "IN_CONTENT"
+            elif stripped == SEARCH_END_MARKER:
+                _emit_error(f"закрывающий маркер '{SEARCH_END_MARKER}' без разделителя '{BLOCK_SEP_MARKER}'")
+                state = "IDLE"
+            elif stripped == CONTENT_END_MARKER:
+                _emit_error(f"неожиданный маркер '{CONTENT_END_MARKER}' внутри SEARCH-блока")
+                state = "IDLE"
+            else:
+                search_lines.append(line)
+
+        elif state == "IN_REPLACE":
+            if stripped == SEARCH_END_MARKER:
+                ops.append(
+                    PatchOp(
+                        "PATCH",
+                        cur_kind or "FILE",
+                        cur_file,
+                        cur_sha,
+                        "\n".join(search_lines),
+                        "\n".join(replace_lines),
+                    )
+                )
+                search_lines = []
+                replace_lines = []
+                state = "IDLE"
+            elif stripped == BLOCK_SEP_MARKER:
+                _emit_error(f"лишний разделитель '{BLOCK_SEP_MARKER}' внутри REPLACE-блока")
+                search_lines = []
+                replace_lines = []
+                state = "IDLE"
+            elif stripped == SEARCH_START_MARKER:
+                _emit_error("незакрытый REPLACE-блок перед новым SEARCH")
+                search_lines = []
+                replace_lines = []
+                state = "IN_SEARCH"
+            elif stripped == CONTENT_START_MARKER:
+                _emit_error("незакрытый REPLACE-блок перед CONTENT")
+                search_lines = []
+                replace_lines = []
+                content_lines = []
+                state = "IN_CONTENT"
+            elif stripped == CONTENT_END_MARKER:
+                _emit_error(f"неожиданный маркер '{CONTENT_END_MARKER}' внутри REPLACE-блока")
+                search_lines = []
+                replace_lines = []
+                state = "IDLE"
+            else:
+                replace_lines.append(line)
+
+        else:  # IN_CONTENT
+            if stripped == CONTENT_END_MARKER:
+                ops.append(
+                    PatchOp(
+                        "WRITE",
+                        cur_kind or "",
+                        cur_file,
+                        cur_sha,
+                        "",
+                        "\n".join(content_lines),
+                    )
+                )
+                content_lines = []
+                state = "IDLE"
+            elif stripped == CONTENT_START_MARKER:
+                _emit_error("незакрытый CONTENT-блок перед новым CONTENT")
+                content_lines = []
+            elif stripped == SEARCH_START_MARKER:
+                _emit_error("незакрытый CONTENT-блок перед SEARCH")
+                content_lines = []
+                search_lines = []
+                state = "IN_SEARCH"
+            elif stripped == BLOCK_SEP_MARKER:
+                _emit_error(f"лишний разделитель '{BLOCK_SEP_MARKER}' внутри CONTENT-блока")
+                content_lines = []
+                state = "IDLE"
+            elif stripped == SEARCH_END_MARKER:
+                _emit_error(f"неожиданный маркер '{SEARCH_END_MARKER}' внутри CONTENT-блока")
+                content_lines = []
+                state = "IDLE"
+            else:
+                content_lines.append(line)
+
+    if state == "IN_SEARCH":
+        _emit_error("незакрытый SEARCH-блок")
+    elif state == "IN_REPLACE":
+        _emit_error("незакрытый REPLACE-блок")
+    elif state == "IN_CONTENT":
+        _emit_error("незакрытый CONTENT-блок")
+    elif pending_directive:
+        _emit_error()
 
     return ops
 
@@ -209,13 +350,358 @@ def reindent_replace(replace_block: str, s_base_ws: str, w_base_ws: str) -> str:
 
 def _load_target(file_states: dict[Path, FileState], target: Path) -> FileState:
     if target not in file_states:
-        raw_str = target.read_bytes().decode("utf-8")
+        raw_bytes = target.read_bytes()
+        raw_str = raw_bytes.decode("utf-8")
         eol = "\r\n" if "\r\n" in raw_str else "\n"
         norm = raw_str.replace("\r\n", "\n")
         file_states[target] = FileState(
-            content=norm, orig=norm, eol=eol, existed=True, written=False
+            content=norm,
+            orig=norm,
+            eol=eol,
+            existed=True,
+            written=False,
+            orig_bytes=raw_bytes,
         )
     return file_states[target]
+
+
+def _sha256_8(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()[:8]
+
+
+def _is_inside_undo_dir(rel_norm: Path) -> bool:
+    parts = rel_norm.parts
+    return len(parts) >= 2 and parts[0].casefold() == ".ai" and parts[1].casefold() == "undo"
+
+
+def _is_valid_posix_rel(raw: object) -> PurePosixPath | None:
+    if not isinstance(raw, str) or not raw or "\\" in raw or "\x00" in raw:
+        return None
+    if len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha():
+        return None
+    p = PurePosixPath(raw)
+    if p.is_absolute() or not p.parts or ".." in p.parts:
+        return None
+    return p
+
+
+def _list_undo_snapshots(undo_root: Path) -> list[Path]:
+    if not undo_root.is_dir():
+        return []
+    return sorted(
+        (p for p in undo_root.iterdir() if p.is_dir() and not p.is_symlink()),
+        key=lambda p: p.name,
+    )
+
+
+def _prune_undo_snapshots(undo_root: Path, keep: int = UNDO_MAX_SNAPSHOTS) -> None:
+    snapshots = _list_undo_snapshots(undo_root)
+    if len(snapshots) <= keep:
+        return
+    for old_snap in snapshots[: len(snapshots) - keep]:
+        shutil.rmtree(old_snap, ignore_errors=True)
+
+
+def _resolve_undo_root(repo_root: Path) -> Path:
+    repo_root_resolved = repo_root.resolve()
+    cur = repo_root_resolved
+    for part in UNDO_DIR_REL.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise OSError(
+                f"путь {UNDO_DIR_REL.as_posix()} не должен содержать символические ссылки ({part})"
+            )
+    undo_resolved = cur.resolve()
+    try:
+        undo_resolved.relative_to(repo_root_resolved)
+    except ValueError as exc:
+        raise OSError(f"директория {UNDO_DIR_REL.as_posix()} выходит за пределы репозитория") from exc
+    return undo_resolved
+
+
+def _create_undo_snapshot(
+    repo_root: Path,
+    pending_writes: list[tuple[Path, Path, FileState, bytes]],
+) -> Path:
+    undo_root = _resolve_undo_root(repo_root)
+
+    now = datetime.now(UTC)
+    snap_name = f"{now.strftime('%Y%m%dT%H%M%S%fZ')}-{secrets.token_hex(4)}"
+    snap_dir = undo_root / snap_name
+    snap_dir.mkdir(parents=True, exist_ok=False)
+
+    try:
+        entries: list[dict[str, object]] = []
+        for idx, (_, rel_norm, st, out_bytes) in enumerate(pending_writes, 1):
+            if _is_inside_undo_dir(rel_norm):
+                raise OSError(f"путь внутри защищённой директории .ai/undo: {rel_norm.as_posix()}")
+
+            blob_rel: str | None = None
+            if st.existed:
+                if st.orig_bytes is None:
+                    raise OSError(f"отсутствуют исходные байты для {rel_norm.as_posix()}")
+                blob_rel = f"{UNDO_BLOBS_DIR}/{idx:04d}.bin"
+                blob_path = snap_dir / UNDO_BLOBS_DIR / f"{idx:04d}.bin"
+                blob_path.parent.mkdir(parents=True, exist_ok=True)
+                blob_path.write_bytes(st.orig_bytes)
+
+            entries.append(
+                {
+                    "rel_path": rel_norm.as_posix(),
+                    "existed": st.existed,
+                    "blob": blob_rel,
+                    "after_sha8": _sha256_8(out_bytes),
+                }
+            )
+
+        manifest = {
+            "version": UNDO_MANIFEST_VERSION,
+            "created_at": now.isoformat().replace("+00:00", "Z"),
+            "entries": entries,
+        }
+        manifest_path = snap_dir / UNDO_MANIFEST_NAME
+        manifest_path.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    except Exception:
+        shutil.rmtree(snap_dir, ignore_errors=True)
+        raise
+
+    _prune_undo_snapshots(undo_root, UNDO_MAX_SNAPSHOTS)
+    return snap_dir
+
+
+def _validate_undo_target(repo_root_resolved: Path, raw_rel: object) -> tuple[Path, PurePosixPath] | None:
+    posix_rel = _is_valid_posix_rel(raw_rel)
+    if posix_rel is None:
+        return None
+
+    cur = repo_root_resolved
+    for part in posix_rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+
+    resolved = cur.resolve()
+    try:
+        rel_norm = resolved.relative_to(repo_root_resolved)
+    except ValueError:
+        return None
+
+    if rel_norm == Path(".") or (len(rel_norm.parts) == 1 and rel_norm.parts[0].casefold() == ".ai"):
+        return None
+    if _is_inside_undo_dir(rel_norm) or _is_inside_undo_dir(Path(*posix_rel.parts)):
+        return None
+
+    return cur, posix_rel
+
+
+def _remove_empty_parents(start_dir: Path, repo_root_resolved: Path) -> None:
+    cur = start_dir
+    while cur != repo_root_resolved:
+        try:
+            rel = cur.relative_to(repo_root_resolved)
+        except ValueError:
+            break
+        if len(rel.parts) == 1 and rel.parts[0].casefold() == ".ai":
+            break
+        if cur.is_symlink() or not cur.is_dir():
+            break
+        try:
+            next(cur.iterdir())
+            break
+        except StopIteration:
+            try:
+                cur.rmdir()
+            except OSError:
+                break
+        except OSError:
+            break
+        cur = cur.parent
+
+
+def undo_last_patch(
+    repo_root: Path,
+    *,
+    dry_run: bool = False,
+    ignore_sha: bool = False,
+    force_write: bool = False,
+) -> int:
+    repo_root_resolved = repo_root.resolve()
+    try:
+        undo_root = _resolve_undo_root(repo_root_resolved)
+    except OSError as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        return 1
+
+    snapshots = _list_undo_snapshots(undo_root)
+    if not snapshots:
+        print("ℹ️  Нет снапшотов для отката в .ai/undo/.", file=sys.stderr)
+        return 1
+
+    snap_dir = snapshots[-1]
+    snap_dir_resolved = snap_dir.resolve()
+    try:
+        snap_dir_resolved.relative_to(undo_root)
+    except ValueError:
+        print(f"❌ Снапшот вне директории .ai/undo/: {snap_dir.name}", file=sys.stderr)
+        return 1
+
+    manifest_path = snap_dir / UNDO_MANIFEST_NAME
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        print(f"❌ Повреждённый снапшот {snap_dir.name}: отсутствует manifest.json.", file=sys.stderr)
+        return 1
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        print(f"❌ Не удалось прочитать manifest.json в {snap_dir.name}: {exc}", file=sys.stderr)
+        return 1
+
+    if not isinstance(manifest, dict):
+        print(f"❌ Повреждённый manifest.json в {snap_dir.name}: ожидался объект JSON.", file=sys.stderr)
+        return 1
+
+    version = manifest.get("version")
+    if type(version) is not int or version != UNDO_MANIFEST_VERSION:
+        print(
+            f"❌ Неподдерживаемая версия manifest.json в {snap_dir.name}: {version!r}.",
+            file=sys.stderr,
+        )
+        return 1
+
+    entries = manifest.get("entries")
+    if not isinstance(entries, list) or not entries:
+        print(f"❌ Повреждённый manifest.json в {snap_dir.name}: пустой или некорректный список entries.", file=sys.stderr)
+        return 1
+
+    skip_sha = ignore_sha or force_write
+    seen_paths: set[PurePosixPath] = set()
+    plan: list[tuple[Path, PurePosixPath, bool, bytes | None]] = []
+
+    for idx, entry in enumerate(entries, 1):
+        if not isinstance(entry, dict):
+            print(f"❌ [{idx}] Некорректная запись в manifest.json ({snap_dir.name}).", file=sys.stderr)
+            return 1
+
+        validated = _validate_undo_target(repo_root_resolved, entry.get("rel_path"))
+        if validated is None:
+            print(
+                f"❌ [{idx}] Небезопасный или некорректный путь в снапшоте {snap_dir.name}: {entry.get('rel_path')!r}",
+                file=sys.stderr,
+            )
+            return 1
+        target, posix_rel = validated
+
+        if posix_rel in seen_paths:
+            print(f"❌ [{idx}] Дублирующийся путь в manifest.json ({snap_dir.name}): {posix_rel}", file=sys.stderr)
+            return 1
+        seen_paths.add(posix_rel)
+
+        existed = entry.get("existed")
+        if not isinstance(existed, bool):
+            print(f"❌ [{idx}] Некорректное поле existed в {snap_dir.name}: {posix_rel}", file=sys.stderr)
+            return 1
+
+        raw_sha = entry.get("after_sha8")
+        if not isinstance(raw_sha, str) or not SHA8_RE.fullmatch(raw_sha):
+            print(f"❌ [{idx}] Некорректное поле after_sha8 в {snap_dir.name}: {posix_rel}", file=sys.stderr)
+            return 1
+        after_sha8 = raw_sha.lower()
+
+        blob_raw = entry.get("blob")
+        orig_bytes: bytes | None = None
+        if existed:
+            blob_rel = _is_valid_posix_rel(blob_raw)
+            if blob_rel is None:
+                print(f"❌ [{idx}] Некорректный путь блоба в {snap_dir.name}: {blob_raw!r}", file=sys.stderr)
+                return 1
+            cur_blob = snap_dir_resolved
+            for part in blob_rel.parts:
+                cur_blob = cur_blob / part
+                if cur_blob.is_symlink():
+                    print(f"❌ [{idx}] Блоб не должен быть символической ссылкой: {blob_raw}", file=sys.stderr)
+                    return 1
+            blob_resolved = cur_blob.resolve()
+            try:
+                blob_resolved.relative_to(snap_dir_resolved)
+            except ValueError:
+                print(f"❌ [{idx}] Путь блоба выходит за пределы снапшота: {blob_raw}", file=sys.stderr)
+                return 1
+            if not blob_resolved.is_file():
+                print(f"❌ [{idx}] Отсутствует файл блоба в {snap_dir.name}: {blob_raw}", file=sys.stderr)
+                return 1
+            try:
+                orig_bytes = blob_resolved.read_bytes()
+            except OSError as exc:
+                print(f"❌ [{idx}] Ошибка чтения блоба {blob_raw}: {exc}", file=sys.stderr)
+                return 1
+        elif blob_raw is not None:
+            print(f"❌ [{idx}] Некорректный blob для созданного файла в {snap_dir.name}: {posix_rel}", file=sys.stderr)
+            return 1
+
+        if target.exists() and target.is_dir():
+            print(f"❌ [{idx}] Целевой путь является директорией: {posix_rel}", file=sys.stderr)
+            return 1
+
+        if not skip_sha:
+            if not target.exists():
+                print(
+                    f"❌ [{idx}] Откат отклонён: файл {posix_rel} отсутствует после патча "
+                    f"(ожидался sha:{after_sha8}; обход: --ignore-sha или --force-write).",
+                    file=sys.stderr,
+                )
+                return 1
+            try:
+                cur_sha8 = _sha256_8(target.read_bytes())
+            except OSError as exc:
+                print(f"❌ [{idx}] Не удалось прочитать {posix_rel}: {exc}", file=sys.stderr)
+                return 1
+            if cur_sha8 != after_sha8:
+                print(
+                    f"❌ [{idx}] Откат отклонён: файл {posix_rel} изменён после патча "
+                    f"(ожидался sha:{after_sha8}, на диске sha:{cur_sha8}; обход: --ignore-sha или --force-write).",
+                    file=sys.stderr,
+                )
+                return 1
+
+        plan.append((target, posix_rel, existed, orig_bytes))
+
+    if dry_run:
+        for idx, (_, posix_rel, existed, _) in enumerate(plan, 1):
+            action = "RESTORE" if existed else "DELETE"
+            print(f"🔎 [{idx}] Dry-run OK [{action}]: {posix_rel}")
+        print(f"Итого (--undo dry-run): файлов {len(plan)}, снапшот {snap_dir.name} сохранён.")
+        return 0
+
+    print(f"↩️  Откат снапшота {snap_dir.name}:")
+    try:
+        for target, posix_rel, existed, orig_bytes in plan:
+            if existed:
+                assert orig_bytes is not None
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(orig_bytes)
+                print(f"   🔄 восстановлен {posix_rel}")
+            else:
+                if target.exists():
+                    target.unlink()
+                    print(f"   🗑️  удалён {posix_rel}")
+                else:
+                    print(f"   ℹ️  уже отсутствует {posix_rel}")
+                _remove_empty_parents(target.parent, repo_root_resolved)
+    except OSError as exc:
+        print(f"❌ Ошибка при откате файлов (снапшот {snap_dir.name} сохранён): {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        shutil.rmtree(snap_dir)
+    except OSError as exc:
+        print(f"⚠️  Файлы откачены, но не удалось удалить снапшот {snap_dir.name}: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Итого (--undo): откачено {len(plan)}, снапшот {snap_dir.name} удалён.")
+    return 0
 
 
 def apply_patch_text(
@@ -228,18 +714,23 @@ def apply_patch_text(
     ignore_sha: bool = False,
     mode: str = "once",
 ) -> int:
-    text = patch_text.replace("\r\n", "\n")
+    text = normalize_newlines(patch_text)
 
     if is_outgoing_prompt(text):
         if mode == "once":
             print("ℹ️  В буфере сейчас промпт от ai-*, а не патч от AI.", file=sys.stderr)
         return 2
 
+    if not text.strip():
+        print("❌ Блоки FILE/SEARCH/REPLACE или WRITE/CONTENT не найдены.", file=sys.stderr)
+        return 1
+
     ops = parse_patch_ops(text)
     if not ops:
         print("❌ Блоки FILE/SEARCH/REPLACE или WRITE/CONTENT не найдены.", file=sys.stderr)
         return 1
 
+    repo_root_resolved = repo_root.resolve()
     file_states: dict[Path, FileState] = {}
     sha_checked: set[Path] = set()
     applied_ops: list[AppliedOp] = []
@@ -247,11 +738,15 @@ def apply_patch_text(
 
     for i, op in enumerate(ops, 1):
         if op.op_type == "ERROR":
-            print(
-                f"❌ [{i}] После {op.directive}: {op.rel_path or ''} "
-                "не найден блок SEARCH/REPLACE или CONTENT",
-                file=sys.stderr,
-            )
+            if op.error:
+                target_label = f"{op.directive}: {op.rel_path}" if op.rel_path else op.directive
+                print(f"❌ [{i}] {target_label}: {op.error}", file=sys.stderr)
+            else:
+                print(
+                    f"❌ [{i}] После {op.directive}: {op.rel_path or ''} "
+                    "не найден блок SEARCH/REPLACE или CONTENT",
+                    file=sys.stderr,
+                )
             failed += 1
             continue
 
@@ -260,11 +755,19 @@ def apply_patch_text(
             failed += 1
             continue
 
-        target = (repo_root / op.rel_path).resolve()
+        target = (repo_root_resolved / op.rel_path).resolve()
         try:
-            rel_norm = target.relative_to(repo_root)
+            rel_norm = target.relative_to(repo_root_resolved)
         except ValueError:
             print(f"⚠️  [{i}] Путь вне репозитория: {op.rel_path}", file=sys.stderr)
+            failed += 1
+            continue
+
+        if _is_inside_undo_dir(rel_norm):
+            print(
+                f"⚠️  [{i}] Запись в защищённую директорию снапшотов .ai/undo/ запрещена: {op.rel_path}",
+                file=sys.stderr,
+            )
             failed += 1
             continue
 
@@ -293,13 +796,20 @@ def apply_patch_text(
                 file_states[target].content = new_body
             else:
                 orig_norm: str | None = None
+                orig_bytes: bytes | None = None
                 eol = "\n"
                 if existed_on_disk:
-                    raw_str = target.read_bytes().decode("utf-8")
+                    orig_bytes = target.read_bytes()
+                    raw_str = orig_bytes.decode("utf-8")
                     eol = "\r\n" if "\r\n" in raw_str else "\n"
                     orig_norm = raw_str.replace("\r\n", "\n")
                 file_states[target] = FileState(
-                    content=new_body, orig=orig_norm, eol=eol, existed=existed_on_disk, written=True
+                    content=new_body,
+                    orig=orig_norm,
+                    eol=eol,
+                    existed=existed_on_disk,
+                    written=True,
+                    orig_bytes=orig_bytes,
                 )
 
             applied_ops.append(
@@ -444,12 +954,25 @@ def apply_patch_text(
         print(f"Итого (dry-run): валидно {applied}, ошибок {failed}.")
         return 0 if failed == 0 else 1
 
+    pending_writes: list[tuple[Path, Path, FileState, bytes]] = []
     for target, st in file_states.items():
         if st.orig is not None and st.content == st.orig:
             continue
-        target.parent.mkdir(parents=True, exist_ok=True)
         out_text = st.content.replace("\n", st.eol) if st.eol == "\r\n" else st.content
-        target.write_bytes(out_text.encode("utf-8"))
+        pending_writes.append(
+            (target, target.relative_to(repo_root_resolved), st, out_text.encode("utf-8"))
+        )
+
+    if pending_writes:
+        try:
+            _create_undo_snapshot(repo_root_resolved, pending_writes)
+        except OSError as exc:
+            print(f"❌ Не удалось создать снапшот отката в .ai/undo/: {exc}", file=sys.stderr)
+            return 1
+
+    for target, _, _, out_bytes in pending_writes:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(out_bytes)
 
     is_jetbrains = os.environ.get("TERMINAL_EMULATOR") == "JetBrains-JediTerm"
     grouped: OrderedDict[Path, list[AppliedOp]] = OrderedDict()
@@ -469,7 +992,7 @@ def apply_patch_text(
                 print(f"   ✅ [{h.idx}] {link}{note}")
 
     print(f"Итого: применено {applied}, ошибок {failed}.")
-    _print_diff_summary(repo_root, file_states)
+    _print_diff_summary(repo_root_resolved, file_states)
     return 0 if failed == 0 else 1
 
 
@@ -636,6 +1159,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ai-apply", description="Apply AI SEARCH/REPLACE & WRITE patches")
     p.add_argument("-w", "--watch", action="store_true", help="Watch clipboard and apply patches automatically")
     p.add_argument("-n", "--dry-run", action="store_true", help="Validate and preview without writing files")
+    p.add_argument("--undo", action="store_true", help="Rollback the latest applied patch snapshot (LIFO)")
     p.add_argument("--partial", action="store_true", help="Apply valid hunks even if some hunks fail")
     p.add_argument("--force-write", action="store_true", help="Allow WRITE: to overwrite existing files outside .ai/")
     p.add_argument("--ignore-sha", action="store_true", help="Ignore [sha:...] drift checks on FILE: headers")
@@ -656,6 +1180,20 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg = load_config(repo_root)
     verify_cmd = args.verify_cmd or cfg.verify_cmd
+
+    if args.undo:
+        if args.watch:
+            print("❌ Флаги --undo и --watch нельзя использовать вместе.", file=sys.stderr)
+            return 1
+        rc = undo_last_patch(
+            repo_root,
+            dry_run=args.dry_run,
+            ignore_sha=args.ignore_sha,
+            force_write=args.force_write,
+        )
+        if rc == 0 and not args.dry_run and args.verify:
+            rc = run_verify(repo_root, verify_cmd)
+        return rc
 
     if args.watch:
         return _watch_loop(repo_root, args, verify_cmd)
