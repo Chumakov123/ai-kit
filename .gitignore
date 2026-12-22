@@ -81,4 +81,4 @@ db.sqlite3-journal
 # --- Прочее ---
 .cache/
 .mongodb/
-repomix-output.xml
+repomix-output.*
