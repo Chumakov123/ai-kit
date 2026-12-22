@@ -93,6 +93,7 @@ def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = Fals
             "  3. Ключевые контракты, связки и зависимости.",
             "  4. Ограничения, скрытые риски или неочевидные места («куда смотреть, если нужно поменять X»).",
             "- Ссылайся на конкретные пути файлов и имена классов/функций. Не додумывай то, чего нет в контексте.",
+            "",
             PROTOCOL_REQUEST_INSTRUCTIONS,
         ])
 
@@ -106,6 +107,7 @@ def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = Fals
                 "- Не задавай вопросов — прими разумные дефолты для очевидных деталей.",
                 "- Сразу выдай ТОЛЬКО компактное ТЗ и вертикальные шаги реализации внутри ОДНОГО блока ```text в формате:",
                 PLAN_WRITE_EXAMPLE,
+                "",
                 PROTOCOL_REQUEST_INSTRUCTIONS,
             ])
         return "\n".join([
@@ -117,6 +119,7 @@ def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = Fals
             f"- Предложи разумные дефолты (учитывая: {plan_edges}). Задавай до 3 вопросов ТОЛЬКО при реальной неоднозначности; если всё очевидно — напиши «Если дефолты ок — ответь save».",
             '- Когда пользователь ответит и напишет "save", выдай ТОЛЬКО компактное ТЗ и вертикальные шаги реализации внутри ОДНОГО блока ```text в формате:',
             PLAN_WRITE_EXAMPLE,
+            "",
             PROTOCOL_REQUEST_INSTRUCTIONS,
         ])
 
@@ -132,6 +135,7 @@ def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = Fals
             PATCH_BLOCK_INSTRUCTIONS,
             "  - Для создания НОВЫХ файлов:",
             WRITE_BLOCK_INSTRUCTIONS,
+            "",
             PROTOCOL_REQUEST_INSTRUCTIONS,
         ])
 
@@ -153,6 +157,7 @@ def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = Fals
             write_test_ex,
             "  - Для дополнения существующего теста:",
             patch_test_ex,
+            "",
             PROTOCOL_REQUEST_INSTRUCTIONS,
         ])
 
@@ -167,6 +172,7 @@ def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = Fals
         *audit_focus,
         "- Формат: #N [CRITICAL|HIGH|MEDIUM] path:symbol + сценарий отказа и краткое решение.",
         '- Патчи НЕ пиши до команды "fix ..." (по ней выдай только FILE:/SEARCH/REPLACE внутри одного блока ```text).',
+        "",
         PROTOCOL_REQUEST_INSTRUCTIONS,
     ])
 
@@ -257,6 +263,33 @@ def _collect_files_for_sha(repo_root: Path, paths: list[str], limit: int = 30) -
         if len(collected) > limit:
             return collected
     return list(dict.fromkeys(collected))
+
+
+def _strip_repomix_preamble(packed: str, *, compressed: bool = False) -> str:
+    """Drop verbose repomix summary/notes boilerplate and single-file directory trees."""
+    dir_m = re.search(r"(?m)^# Directory Structure[ \t]*$", packed)
+    files_m = re.search(r"(?m)^# Files[ \t]*$", packed)
+
+    cleaned = packed
+    if dir_m and (not files_m or dir_m.start() < files_m.start()):
+        cleaned = packed[dir_m.start():]
+    elif files_m:
+        cleaned = packed[files_m.start():]
+
+    ds_re = re.compile(
+        r"^# Directory Structure[ \t]*\n(`{3,})[^\n]*\n(.*?)\n\1[ \t]*\n+",
+        re.DOTALL,
+    )
+    ds_m = ds_re.match(cleaned)
+    if ds_m:
+        entries = [ln for ln in ds_m.group(2).splitlines() if ln.strip()]
+        if len(entries) <= 1:
+            cleaned = cleaned[ds_m.end():]
+
+    cleaned = cleaned.strip("\n")
+    if compressed and "⋮----" in cleaned:
+        cleaned = "> Код сжат (⋮---- = скрытое тело). Для полного файла: READ: путь\n\n" + cleaned
+    return cleaned
 
 
 def _walk_fallback_files(cwd: Path) -> list[str]:
@@ -584,6 +617,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(err, file=sys.stderr)
             print(f"❌ repomix завершился с ошибкой (код {rm_res.returncode}).", file=sys.stderr)
             return 1
+        packed = _strip_repomix_preamble(packed, compressed=do_compress)
     else:
         if do_compress or args.diff or include_logs:
             print(

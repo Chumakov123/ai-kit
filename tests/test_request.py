@@ -5,6 +5,7 @@ import textwrap
 from pathlib import Path
 
 from ai_kit.commands.apply import apply_patch_text
+from ai_kit.commands.ctx import _strip_repomix_preamble, builtin_prompt
 from ai_kit.core.android import is_ignored_repo_path, match_repo_glob
 from ai_kit.core.contracts import (
     PROMPT_OUTPUT_MARKER,
@@ -144,7 +145,7 @@ def test_execute_request_read_sig_glob_grep(tmp_path: Path, monkeypatch) -> None
     assert rc == 0
     assert resp.startswith(REQUEST_RESPONSE_MARKER)
     assert f"[sha:{norm_sha8(src_body)}]" in resp
-    assert "   1: def alpha(x: int) -> int:" in resp
+    assert "1| def alpha(x: int) -> int:" in resp
     assert "def beta() -> str: ..." in resp
     assert "src/demo.py" in resp
     assert "Совпадений не найдено." in resp
@@ -195,3 +196,34 @@ def test_apply_patch_text_rejects_mixed_request_and_patch(tmp_path: Path) -> Non
     rc = apply_patch_text(mixed, repo)
     assert rc == 1
     assert target.read_text(encoding="utf-8") == "value = 1\n"
+
+
+def test_strip_repomix_preamble_and_prompt_spacing() -> None:
+    intro = "This file is a " + "merged representation"
+    single = (
+        f"{intro}\n\n# File Summary\n## Notes\n- lots of noise\n\n"
+        "# Directory Structure\n````\nREADME.md\n````\n\n"
+        "# Files\n\n## File: README.md\n```md\n# hi\n```"
+    )
+    cleaned_single = _strip_repomix_preamble(single)
+    assert "File Summary" not in cleaned_single
+    assert "Directory Structure" not in cleaned_single
+    assert "⋮----" not in cleaned_single
+    assert cleaned_single.startswith("# Files")
+
+    multi_compressed = (
+        f"{intro}\n\n# File Summary\nnoise\n\n"
+        "# Directory Structure\n```\na.py\nb.py\n```\n\n"
+        "# Files\n\n## File: a.py\n```py\ndef f()\n⋮----\n```"
+    )
+    cleaned_multi = _strip_repomix_preamble(multi_compressed, compressed=True)
+    assert cleaned_multi.startswith("> Код сжат (⋮----")
+    assert "# Directory Structure" in cleaned_multi
+    assert "File Summary" not in cleaned_multi
+
+    cleaned_uncompressed_literal = _strip_repomix_preamble(multi_compressed, compressed=False)
+    assert not cleaned_uncompressed_literal.startswith("> Код сжат")
+    assert "File Summary" not in cleaned_uncompressed_literal
+
+    plan_prompt = builtin_prompt("plan", "python")
+    assert ">>>>>>> END\n\nЕсли не хватает контекста" in plan_prompt

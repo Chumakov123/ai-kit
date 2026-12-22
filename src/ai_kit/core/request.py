@@ -200,7 +200,7 @@ def _exec_read(repo_root: Path, op: RequestOp, ignore_pattern: str) -> str:
     if op.start_line is not None and op.end_line is not None:
         start = min(op.start_line, total)
         end = min(op.end_line, total)
-        numbered = "\n".join(f"{idx:4d}: {lines[idx - 1]}" for idx in range(start, end + 1))
+        numbered = "\n".join(f"{idx}| {lines[idx - 1]}" for idx in range(start, end + 1))
         header = f"## File: {rel} [sha:{sha8}] (строки {start}-{end} из {total})"
         extra = ""
         if end < total:
@@ -210,7 +210,7 @@ def _exec_read(repo_root: Path, op: RequestOp, ignore_pattern: str) -> str:
 
     if total > AUTO_WINDOW_THRESHOLD:
         end = AUTO_WINDOW_LINES
-        numbered = "\n".join(f"{idx:4d}: {lines[idx - 1]}" for idx in range(1, end + 1))
+        numbered = "\n".join(f"{idx}| {lines[idx - 1]}" for idx in range(1, end + 1))
         header = f"## File: {rel} [sha:{sha8}] (показаны строки 1-{end} из {total})"
         sig = extract_signatures(target, max_lines=40)
         parts = [f"{header}\n{_code_fence(numbered, lang)}"]
@@ -220,7 +220,7 @@ def _exec_read(repo_root: Path, op: RequestOp, ignore_pattern: str) -> str:
         parts.append(f"> Файл большой — добери нужный участок: `READ: {rel}:{end + 1}-{next_end}`")
         return "\n\n".join(parts)
 
-    numbered = "\n".join(f"{idx:4d}: {lines[idx - 1]}" for idx in range(1, total + 1))
+    numbered = "\n".join(f"{idx}| {lines[idx - 1]}" for idx in range(1, total + 1))
     return f"## File: {rel} [sha:{sha8}] ({total} строк)\n{_code_fence(numbered, lang)}"
 
 
