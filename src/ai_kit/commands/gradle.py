@@ -215,10 +215,10 @@ def parse_fresh_junit_xml(
                 if "." in cls:
                     prefixes.append(".".join(cls.split(".")[:2]))
                 msg = fail_el.attrib.get("message", "").strip()
-                trace = fail_el.text or ""
+                trace = (fail_el.text or "").strip()
                 failures.append({
                     "test": f"{cls.split('.')[-1]}.{name}",
-                    "message": msg or (trace.splitlines()[0] if trace else "Failed"),
+                    "message": msg or (trace.splitlines()[0].strip() if trace else "Failed"),
                     "trace": trim_stacktrace(trace, prefixes),
                 })
         except (OSError, ET.ParseError):
@@ -363,6 +363,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if line.startswith("e: "):
             in_overload_candidates = 0
+            in_dagger_block = 0
             err = normalize_path(line[3:].strip(), project_root)
             errors.append(err)
             if "None of the following candidates is applicable" in err:

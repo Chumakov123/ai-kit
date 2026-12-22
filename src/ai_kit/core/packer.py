@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import sys
@@ -79,6 +80,7 @@ def pack_files_markdown(
         else:
             body = raw.rstrip("\n")
         lang = _LANG_BY_EXT.get(fp.suffix.lower(), "")
-        fence = "`" * 4 if "```" in body else "`" * 3
+        max_ticks = max((len(m.group(0)) for m in re.finditer(r"`+", body)), default=0)
+        fence = "`" * max(3, max_ticks + 1)
         sections.append(f"## File: {rel}\n{fence}{lang}\n{body}\n{fence}")
     return "\n\n".join(sections) if len(sections) > 1 else ""

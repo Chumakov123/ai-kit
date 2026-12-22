@@ -91,8 +91,8 @@ def notify_user(title: str, message: str) -> None:
                 timeout=3,
             )
         elif shutil.which("osascript"):
-            safe_title = title.replace('"', '\\"')
-            safe_msg = message.replace('"', '\\"')
+            safe_title = title.replace("\\", "\\\\").replace('"', '\\"')
+            safe_msg = message.replace("\\", "\\\\").replace('"', '\\"')
             subprocess.run(
                 ["osascript", "-e", f'display notification "{safe_msg}" with title "{safe_title}"'],
                 check=False,

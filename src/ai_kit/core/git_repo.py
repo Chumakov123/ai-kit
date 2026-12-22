@@ -52,12 +52,13 @@ def file_sha8(path: Path) -> str | None:
 
 
 def find_module_root(repo_root: Path, rel_path: str) -> Path:
-    p = (repo_root / rel_path).resolve().parent
-    while p != repo_root and p.is_relative_to(repo_root):
+    resolved_root = repo_root.resolve()
+    p = (resolved_root / rel_path).resolve().parent
+    while p != resolved_root and p.is_relative_to(resolved_root):
         if (p / "build.gradle.kts").exists() or (p / "build.gradle").exists():
             return p
         p = p.parent
-    return repo_root
+    return resolved_root
 
 
 def git_ls_files(repo_root: Path, patterns: list[str] | None = None) -> list[str]:
@@ -77,9 +78,16 @@ def format_sha_block(
         return ""
     if skip_if_over_limit and len(rel_paths) > limit:
         return ""
+    resolved_root = repo_root.resolve()
     lines: list[str] = []
     for rel in rel_paths[:limit]:
-        h = file_sha8(repo_root / rel)
+        try:
+            target = (resolved_root / rel).resolve()
+        except OSError:
+            continue
+        if not target.is_relative_to(resolved_root):
+            continue
+        h = file_sha8(target)
         if h:
             lines.append(f"- `{rel}` `[sha:{h}]`")
     if not lines:
