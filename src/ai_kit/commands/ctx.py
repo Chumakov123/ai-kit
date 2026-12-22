@@ -409,6 +409,54 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"❌ Путь не найден: {p}", file=sys.stderr)
                 return 1
 
+        # repomix принимает позиционно только директории.
+        # Раскрываем смешанные пути (файлы + директории) в единый список файлов
+        # и отдаём через --stdin.
+        resolved_root = repo_root.resolve()
+        expanded: list[str] = []
+        for raw in paths:
+            pp = Path(raw)
+            cand = pp if pp.is_absolute() else (Path.cwd() / pp)
+            try:
+                rc = cand.resolve()
+            except OSError:
+                print(f"❌ Не удалось разрешить путь: {raw}", file=sys.stderr)
+                return 1
+
+            if rc.is_file():
+                try:
+                    expanded.append(rc.relative_to(resolved_root).as_posix())
+                except ValueError:
+                    expanded.append(str(rc))
+            elif rc.is_dir():
+                try:
+                    rel_dir = rc.relative_to(resolved_root).as_posix()
+                except ValueError:
+                    rel_dir = "."
+                tracked = (
+                    git_ls_files(repo_root, ["--", rel_dir])
+                    if rel_dir != "."
+                    else git_ls_files(repo_root)
+                )
+                if tracked:
+                    expanded.extend(tracked)
+                else:
+                    for fp in rc.rglob("*"):
+                        if fp.is_file() and ".git" not in fp.parts:
+                            try:
+                                expanded.append(fp.resolve().relative_to(resolved_root).as_posix())
+                            except (ValueError, OSError):
+                                continue
+            else:
+                print(f"❌ Путь не найден: {raw}", file=sys.stderr)
+                return 1
+
+        stdin_file_list = list(dict.fromkeys(expanded))
+        if not stdin_file_list:
+            print("⚠️  Не найдено ни одного файла для упаковки.", file=sys.stderr)
+            return 1
+        use_stdin_mode = True
+
     if use_stdin_mode:
         rm_res = subprocess.run(
             [repomix_bin, "--stdin", "--stdout", *repomix_args],
@@ -479,7 +527,10 @@ def main(argv: list[str] | None = None) -> int:
 
     sha_block = ""
     if mode in ("code", "test") and not do_compress:
-        sha_candidates = stdin_file_list if use_stdin_mode else _collect_files_for_sha(repo_root, paths, limit=30)
+        if use_stdin_mode:
+            sha_candidates = stdin_file_list
+        else:
+            sha_candidates = _collect_files_for_sha(repo_root, paths, limit=30)
         sha_block = format_sha_block(repo_root, sha_candidates, limit=30, skip_if_over_limit=True)
 
     prompt = ""
