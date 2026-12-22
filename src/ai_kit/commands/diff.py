@@ -18,6 +18,7 @@ from ai_kit.core.contracts import (
     PROMPT_OUTPUT_MARKER,
     PROTOCOL_REQUEST_INSTRUCTIONS,
     WRITE_BLOCK_INSTRUCTIONS,
+    fence_for_text,
 )
 from ai_kit.core.git_repo import file_sha8, find_module_root, find_repo_root, run_git
 from ai_kit.core.secrets import check_secrets
@@ -69,8 +70,21 @@ def safe_truncate_md(text: str, limit: int) -> str:
     if cut <= 0:
         cut = max(0, limit - 80)
     chunk = text[:cut]
-    if chunk.count("```") % 2 == 1:
-        chunk += "\n```"
+    open_fence = ""
+    for ln in chunk.splitlines():
+        stripped_ln = ln.strip()
+        if not open_fence:
+            m_fence = re.match(r"^(`{3,})([^`]*)$", stripped_ln)
+            if m_fence:
+                open_fence = m_fence.group(1)
+        elif (
+            stripped_ln.startswith(open_fence)
+            and set(stripped_ln) == {"`"}
+            and len(stripped_ln) >= len(open_fence)
+        ):
+            open_fence = ""
+    if open_fence:
+        chunk += f"\n{open_fence}"
     return chunk + "\n... [обрезано по бюджету контекста]"
 
 
@@ -272,10 +286,12 @@ def _enrich_android(
                 snippet = "\n".join(flines[idx : min(len(flines), lno + 12)])
                 type_snippets.append(f"// {fpath}:{lno}\n{snippet}")
         if type_snippets:
+            joined_snippets = "\n\n".join(type_snippets)
+            fence = fence_for_text(joined_snippets)
             parts.append(
-                "**Compose State-типы из параметров:**\n```kotlin\n"
-                + "\n\n".join(type_snippets)
-                + "\n```"
+                f"**Compose State-типы из параметров:**\n{fence}kotlin\n"
+                + joined_snippets
+                + f"\n{fence}"
             )
 
     test_notes: list[str] = []
@@ -336,7 +352,9 @@ def _enrich_android(
             if filtered:
                 caller_lines.append(f"`{fn}` callers:\n  " + "\n  ".join(filtered[:4]))
         if caller_lines:
-            parts.append("**Callers изменённых функций:**\n```text\n" + "\n".join(caller_lines) + "\n```")
+            joined_callers = "\n".join(caller_lines)
+            fence = fence_for_text(joined_callers)
+            parts.append(f"**Callers изменённых функций:**\n{fence}text\n{joined_callers}\n{fence}")
 
     lint_notes: list[str] = []
     if lint_cli_out:
@@ -358,7 +376,9 @@ def _enrich_android(
                 except (OSError, ET.ParseError):
                     pass
     if lint_notes:
-        parts.append("**Статический анализ (hints):**\n```text\n" + "\n".join(lint_notes[:10]) + "\n```")
+        joined_lint = "\n".join(lint_notes[:10])
+        fence = fence_for_text(joined_lint)
+        parts.append(f"**Статический анализ (hints):**\n{fence}text\n{joined_lint}\n{fence}")
 
     return parts
 
@@ -424,10 +444,14 @@ def _enrich_python(
             if filtered:
                 caller_lines.append(f"`{fn}` callers:\n  " + "\n  ".join(filtered[:4]))
         if caller_lines:
-            parts.append("**Callers изменённых функций:**\n```text\n" + "\n".join(caller_lines) + "\n```")
+            joined_callers = "\n".join(caller_lines)
+            fence = fence_for_text(joined_callers)
+            parts.append(f"**Callers изменённых функций:**\n{fence}text\n{joined_callers}\n{fence}")
 
     if lint_cli_out:
-        parts.append("**Статический анализ (hints):**\n```text\n" + lint_cli_out[:1200] + "\n```")
+        lint_chunk = lint_cli_out[:1200]
+        fence = fence_for_text(lint_chunk)
+        parts.append(f"**Статический анализ (hints):**\n{fence}text\n{lint_chunk}\n{fence}")
 
     return parts
 
@@ -455,11 +479,12 @@ def build_enrichment_block(
         )
         header = "### Обогащение (Android Context)"
     else:
-        enrich_parts = (
-            ["**Статический анализ (hints):**\n```text\n" + lint_cli_out[:1200] + "\n```"]
-            if lint_cli_out
-            else []
-        )
+        if lint_cli_out:
+            lint_chunk = lint_cli_out[:1200]
+            fence = fence_for_text(lint_chunk)
+            enrich_parts = [f"**Статический анализ (hints):**\n{fence}text\n{lint_chunk}\n{fence}"]
+        else:
+            enrich_parts = []
         header = "### Обогащение (Context)"
 
     if not enrich_parts:
@@ -613,7 +638,8 @@ def _build_prompt(mode: str, stack: StackKind, has_intent: bool) -> str:
         (
             '- Патчи на этапе ревью НЕ пиши. Но если пользователь ответит "fix ..." '
             + '(например "fix 1, 2" или "fix all"), выдай ТОЛЬКО исправления для указанных пунктов '
-            + "без лишнего текста строго внутри ОДНОГО markdown-блока ```text в формате:"
+            + "без лишнего текста строго внутри ОДНОГО markdown-блока ```text "
+            + "(или ````text, если внутри патча есть ```) в формате:"
         ),
         PATCH_BLOCK_INSTRUCTIONS,
         "Для создания нового файла используй формат:",
@@ -800,17 +826,19 @@ def main(argv: list[str] | None = None) -> int:
     ]
     if revs:
         meta_lines.append(f"- **Диапазон:** {' '.join(revs)}")
-    meta_lines.append(f"- **Статистика:**\n```text\n{diff_stat}\n```")
+    stat_fence = fence_for_text(diff_stat)
+    meta_lines.append(f"- **Статистика:**\n{stat_fence}text\n{diff_stat}\n{stat_fence}")
     if sha_block:
         meta_lines.append(sha_block)
     if untracked:
-        meta_lines.append(f"- **Untracked файлы (не в diff):**\n```text\n{untracked}\n```")
+        untracked_fence = fence_for_text(untracked)
+        meta_lines.append(f"- **Untracked файлы (не в diff):**\n{untracked_fence}text\n{untracked}\n{untracked_fence}")
     sections.append("\n".join(meta_lines))
 
     if intent_block:
         sections.append(intent_block)
 
-    fence = "`" * 3
+    fence = fence_for_text(diff_body)
     sections.append(f"### Diff\n{fence}diff\n{diff_body}\n{fence}")
 
     if not args.no_prompt and mode == "review":

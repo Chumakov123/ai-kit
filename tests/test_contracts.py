@@ -3,6 +3,8 @@ from __future__ import annotations
 from ai_kit.core.contracts import (
     PROMPT_OUTPUT_MARKER,
     REQUEST_RESPONSE_MARKER,
+    fence_for_text,
+    format_code_fence,
     is_outgoing_prompt,
     is_patch_payload,
     is_request_payload,
@@ -83,3 +85,38 @@ def test_is_outgoing_prompt_ignores_markers_inside_content_and_request() -> None
     outside_prompt = f"{PROMPT_OUTPUT_MARKER}\n\nWRITE: x.py\n<<<<<<< CONTENT\na\n>>>>>>> END\n"
     assert is_outgoing_prompt(outside_prompt)
     assert not is_patch_payload(outside_prompt)
+
+
+def test_fence_helpers_and_dynamic_diff_ignore_marker() -> None:
+    assert fence_for_text("plain text") == "```"
+    assert fence_for_text("inline `code` and ``pair``") == "```"
+    assert fence_for_text("nested\n```python\nx = 1\n```\n") == "````"
+    assert fence_for_text("deep ```` fence") == "`````"
+
+    formatted = format_code_fence("```text\nhello\n```", "markdown")
+    assert formatted == "````markdown\n```text\nhello\n```\n````"
+
+    dynamic_diff_prompt = (
+        "### Diff\n"
+        "````diff\n"
+        "+<<<<<<< SEARCH\n"
+        "+old\n"
+        "+=======\n"
+        "+new\n"
+        "+>>>>>>> REPLACE\n"
+        "````\n"
+    )
+    assert is_outgoing_prompt(dynamic_diff_prompt)
+    assert not is_patch_payload(dynamic_diff_prompt)
+
+    patch_mentioning_diff_header = (
+        "WRITE: docs/diff_example.md\n"
+        "<<<<<<< CONTENT\n"
+        "### Diff\n"
+        "````diff\n"
+        "+x = 1\n"
+        "````\n"
+        ">>>>>>> END\n"
+    )
+    assert not is_outgoing_prompt(patch_mentioning_diff_header)
+    assert is_patch_payload(patch_mentioning_diff_header)

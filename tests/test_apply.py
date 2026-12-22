@@ -829,7 +829,7 @@ def test_run_verify_pyproject_runs_detected_pytest_and_ruff(
     assert run_verify(tmp_path, None) == 0
     assert ran == [
         [str(ruff_bin), "check", "--fix", "."],
-        [str(pytest_bin), "-q"],
+        [str(pytest_bin), "-q", "--tb=short"],
         [str(ruff_bin), "check", "."],
     ]
 
@@ -854,7 +854,7 @@ def test_run_verify_pyproject_runs_final_checks_after_ruff_fix_nonzero(
         ran.append(cmd)
         if cmd == [str(ruff_bin), "check", "--fix", "."]:
             return subprocess.CompletedProcess(cmd, returncode=1, stdout="unfixable")
-        if cmd == [str(pytest_bin), "-q"]:
+        if cmd == [str(pytest_bin), "-q", "--tb=short"]:
             return subprocess.CompletedProcess(cmd, returncode=0, stdout="1 passed")
         return subprocess.CompletedProcess(cmd, returncode=1, stdout="F821 undefined")
 
@@ -862,7 +862,7 @@ def test_run_verify_pyproject_runs_final_checks_after_ruff_fix_nonzero(
     assert run_verify(tmp_path, None) == 1
     assert ran == [
         [str(ruff_bin), "check", "--fix", "."],
-        [str(pytest_bin), "-q"],
+        [str(pytest_bin), "-q", "--tb=short"],
         [str(ruff_bin), "check", "."],
     ]
     assert len(captured) == 1
@@ -941,7 +941,7 @@ def test_run_verify_scoped_ruff_autofix_syncs_undo_manifest_and_undo_skips_autof
     assert main(["--verify"]) == 0
     assert ran == [
         [str(ruff_bin), "check", "--fix", "mod.py"],
-        [str(pytest_bin), "-q"],
+        [str(pytest_bin), "-q", "--tb=short"],
         [str(ruff_bin), "check", "."],
     ]
 
@@ -950,7 +950,7 @@ def test_run_verify_scoped_ruff_autofix_syncs_undo_manifest_and_undo_skips_autof
     assert main(["--undo", "--verify"]) == 0
     assert mod_file.read_text(encoding="utf-8") == "value = 1\n"
     assert ran == [
-        [str(pytest_bin), "-q"],
+        [str(pytest_bin), "-q", "--tb=short"],
         [str(ruff_bin), "check", "."],
     ]
 
@@ -1001,3 +1001,110 @@ def test_apply_patch_errors_on_dir_non_utf8_and_forwards_allow_secrets(
     monkeypatch.setattr(sys, "stdin", io.StringIO(req_payload))
     assert main(["--allow-secrets"]) == 0
     assert seen == [True]
+
+
+def test_compact_verify_error_parses_failures_errors_summary_and_fallback():
+    long_tb_lines = [f"    frame_{i}()" for i in range(25)]
+    pytest_out = "\n".join([
+        "FE.                                                                      [100%]",
+        "=================================== ERRORS ====================================",
+        "____________________ ERROR collecting tests/test_broken.py ____________________",
+        "tests/test_broken.py:1: in <module>",
+        "    import missing_mod",
+        "E   ModuleNotFoundError: No module named 'missing_mod'",
+        "================================== FAILURES ===================================",
+        "_________________________________ test_first __________________________________",
+        "tests/test_ok.py:10: in test_first",
+        *long_tb_lines,
+        "E   AssertionError: boom",
+        "_________________________________ test_second _________________________________",
+        "tests/test_ok.py:50: in test_second",
+        "    assert 1 == 2",
+        "E   assert 1 == 2",
+        "============================== warnings summary ===============================",
+        *[f"warning noise {i}" for i in range(30)],
+        "-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
+        "=========================== short test summary info ===========================",
+        "FAILED tests/test_ok.py::test_first - AssertionError: boom",
+        "FAILED tests/test_ok.py::test_second - assert 1 == 2",
+        "ERROR tests/test_broken.py",
+        "2 failed, 1 passed, 30 warnings, 1 error in 0.25s",
+    ])
+    compact = apply_mod.compact_verify_error(pytest_out)
+    assert "ERROR collecting tests/test_broken.py" in compact
+    assert "test_first" in compact
+    assert "frame_0()" in compact
+    assert "... (+" in compact
+    assert "test_second" in compact
+    assert "warning noise" not in compact
+    assert "FAILED tests/test_ok.py::test_first" in compact
+    assert "2 failed, 1 passed, 30 warnings, 1 error in 0.25s" in compact
+
+    # Fallback on non-pytest output
+    plain = "\n".join(f"err-{i}" for i in range(60))
+    plain_compact = apply_mod.compact_verify_error(plain)
+    assert "err-59" in plain_compact
+    assert "err-15" in plain_compact
+    assert "err-14" not in plain_compact
+
+
+def test_run_verify_failure_uses_dynamic_fence_and_attaches_norm_sha8(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+    bin_dir = tmp_path / ".venv" / ("Scripts" if os.name == "nt" else "bin")
+    bin_dir.mkdir(parents=True)
+    pytest_bin = bin_dir / ("pytest.exe" if os.name == "nt" else "pytest")
+    ruff_bin = bin_dir / ("ruff.exe" if os.name == "nt" else "ruff")
+    pytest_bin.write_text("", encoding="utf-8")
+    ruff_bin.write_text("", encoding="utf-8")
+
+    app_file = tmp_path / "app.py"
+    app_file.write_bytes(b"x = 1\r\n")
+
+    monkeypatch.setattr(apply_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(apply_mod, "load_config", lambda root: AiKitConfig())
+
+    captured: list[str] = []
+    monkeypatch.setattr(apply_mod, "write_clipboard", lambda text: captured.append(text) or True)
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == [str(ruff_bin), "check", "--fix"]:
+            app_file.write_bytes(b"x = 2  # autofixed\r\n")
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="")
+        if cmd == [str(pytest_bin), "-q", "--tb=short"]:
+            out = (
+                "================================== FAILURES ===================================\n"
+                "_________________________________ test_fence __________________________________\n"
+                "tests/test_app.py:5: in test_fence\n"
+                "    assert '```text' in res\n"
+                "E   AssertionError: expected ```text\n"
+                "=========================== short test summary info ===========================\n"
+                "FAILED tests/test_app.py::test_fence - AssertionError\n"
+                "1 failed in 0.05s\n"
+            )
+            return subprocess.CompletedProcess(cmd, returncode=1, stdout=out)
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    patch = (
+        "FILE: app.py\n"
+        "<<<<<<< SEARCH\n"
+        "x = 1\n"
+        "=======\n"
+        "x = 2\n"
+        ">>>>>>> REPLACE\n"
+    )
+    monkeypatch.setattr(sys, "stdin", io.StringIO(patch))
+    assert main(["--verify"]) == 1
+    assert len(captured) == 1
+
+    feedback = captured[0]
+    expected_norm_sha = norm_sha8("x = 2  # autofixed\n")
+    raw_crlf_sha = hashlib.sha256(b"x = 2  # autofixed\r\n").hexdigest()[:8]
+    assert expected_norm_sha != raw_crlf_sha
+    assert f"- `app.py` `[sha:{expected_norm_sha}]`" in feedback
+    assert "````text\n" in feedback
+    assert "\n````\n" in feedback
+    assert "test_fence" in feedback
