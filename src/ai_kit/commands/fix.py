@@ -203,7 +203,10 @@ def parse_crash_log(
 ) -> ParsedCrash:
     cleaned_text = ANSI_RE.sub("", raw_text).replace("\r\n", "\n").replace("\r", "\n")
 
-    repo_files = git_ls_files(repo_root, ["*.kt", "*.java", "*.kts", "*.py"])
+    repo_files = git_ls_files(
+        repo_root,
+        ["--cached", "--others", "--exclude-standard", "--", "*.kt", "*.java", "*.kts", "*.py"],
+    )
     if not repo_files:
         # Fallback if repo has untracked source files in tests/new projects
         repo_files = [
@@ -578,8 +581,17 @@ def parse_crash_log(
             desc = dm.group(4)
             rel = _to_repo_rel(raw_path, repo_root, all_repo_files_desc)
             if rel:
-                compiler_items.append((rel, lno, f"{rel}:{lno}: {desc}"))
-                i += 1
+                entry_lines = [f"{rel}:{lno}: {desc}"]
+                j = i + 1
+                while j < len(normalized) and j <= i + 4:
+                    ns = normalized[j][2].rstrip()
+                    if ns.startswith("E   "):
+                        entry_lines.append("  " + ns)
+                        j += 1
+                        continue
+                    break
+                compiler_items.append((rel, lno, "\n".join(entry_lines)))
+                i = j
                 continue
 
         i += 1
@@ -789,6 +801,15 @@ def _build_prompt(stack: StackKind, trace_kind: str) -> str:
         env_rule = (
             "- Системные и библиотечные фреймы уже удалены. НЕ обвиняй Python/библиотеки, "
             "если код проекта нарушает их контракт (типы, кодировки, пути, ресурсы, edge-cases)."
+        )
+    elif stack == "generic" and trace_kind != "jvm":
+        intro = (
+            "Ты Senior software engineer. "
+            "Найди корневую причину сбоя/ошибки ниже и предложи минимальный фикс."
+        )
+        env_rule = (
+            "- Системные фреймы уже удалены. Фокусируйся на контрактах проектного кода, "
+            "обработке ошибок и граничных случаях."
         )
     else:
         intro = (

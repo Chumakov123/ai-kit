@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import re
+
 # Маркеры исходящих промптов: по ним ai-apply --watch игнорирует собственный вывод скриптов ai-*
 PROMPT_OUTPUT_MARKER = "Правила вывода:"
 WATCH_IGNORE_MARKERS = (
     PROMPT_OUTPUT_MARKER,
     "### Diff\n```diff",
+    "This file is a merged representation",
+    "# Files\n\n## File: ",
 )
 
 PATCH_BLOCK_INSTRUCTIONS = """\
@@ -23,7 +27,10 @@ WRITE: путь/от/корня/репозитория
 
 
 def is_outgoing_prompt(text: str) -> bool:
-    return any(marker in text for marker in WATCH_IGNORE_MARKERS)
+    prompt_line_re = rf"(?:^|\n){re.escape(PROMPT_OUTPUT_MARKER)}[ \t]*(?:\n|$)"
+    if re.search(prompt_line_re, text):
+        return True
+    return any(marker in text for marker in WATCH_IGNORE_MARKERS[1:])
 
 
 def is_patch_payload(text: str) -> bool:

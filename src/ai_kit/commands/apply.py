@@ -168,6 +168,25 @@ def find_indent_agnostic_match(
     return (start, n, s_base_ws, w_base_ws), 1
 
 
+def find_trimmed_eol_match(content: str, search_block: str) -> tuple[tuple[int, int] | None, int]:
+    c_lines = [line.rstrip("\r\n").rstrip() for line in content.splitlines()]
+    s_lines = [line.rstrip() for line in search_block.splitlines()]
+    n = len(s_lines)
+    if n == 0 or n > len(c_lines):
+        return None, 0
+
+    matches: list[int] = []
+    for start in range(len(c_lines) - n + 1):
+        if c_lines[start : start + n] == s_lines:
+            matches.append(start)
+            if len(matches) > 1:
+                break
+
+    if len(matches) != 1:
+        return None, len(matches)
+    return (matches[0], n), 1
+
+
 def reindent_replace(replace_block: str, s_base_ws: str, w_base_ws: str) -> str:
     if replace_block == "":
         return ""
@@ -176,9 +195,12 @@ def reindent_replace(replace_block: str, s_base_ws: str, w_base_ws: str) -> str:
     for line in replace_block.splitlines():
         if not line.strip():
             out.append("")
+        elif s_len == 0:
+            out.append(w_base_ws + line)
+        elif line.startswith(s_base_ws):
+            out.append(w_base_ws + line[s_len:])
         elif w_len >= s_len:
-            delta_ws = w_base_ws[: w_len - s_len] if s_len > 0 else w_base_ws
-            out.append(delta_ws + line)
+            out.append(w_base_ws[: w_len - s_len] + line)
         else:
             drop = min(s_len - w_len, len(_leading_ws(line)))
             out.append(line[drop:])
@@ -338,18 +360,14 @@ def apply_patch_text(
             failed += 1
             continue
         else:
-            norm_content = "\n".join(line.rstrip() for line in content.splitlines())
-            norm_search = "\n".join(line.rstrip() for line in op.search_block.splitlines())
-            t2_count = norm_content.count(norm_search)
+            t2_match, t2_count = find_trimmed_eol_match(content, op.search_block)
 
-            if t2_count == 1:
+            if t2_count == 1 and t2_match is not None:
                 tier = "T2"
-                idx = norm_content.index(norm_search)
-                line_start = norm_content[:idx].count("\n")
+                line_start, line_count = t2_match
                 start_line = line_start + 1
-                line_count = norm_search.count("\n") + 1
                 lines = content.splitlines(keepends=True)
-                sep = "\n" if lines and lines[0].endswith("\n") else ""
+                sep = "\n" if lines and lines[line_start + line_count - 1].endswith("\n") else ""
                 if op.replace_block == "":
                     new_content = "".join(lines[:line_start]) + "".join(lines[line_start + line_count :])
                 else:
@@ -374,7 +392,7 @@ def apply_patch_text(
                     start_line = line_start + 1
                     adj_replace = reindent_replace(op.replace_block, s_base_ws, w_base_ws)
                     lines = content.splitlines(keepends=True)
-                    sep = "\n" if lines and lines[0].endswith("\n") else ""
+                    sep = "\n" if lines and lines[line_start + line_count - 1].endswith("\n") else ""
                     if adj_replace == "":
                         new_content = "".join(lines[:line_start]) + "".join(lines[line_start + line_count :])
                     else:
@@ -496,11 +514,15 @@ def _print_diff_summary(repo_root: Path, file_states: dict[Path, FileState]) -> 
 
 
 def run_verify(repo_root: Path, verify_cmd: str | None) -> int:
-    gradlew = repo_root / "gradlew"
+    gradlew = repo_root / ("gradlew.bat" if os.name == "nt" else "gradlew")
     commands: list[tuple[str, list[str]]] = []
 
     if verify_cmd:
-        commands.append((verify_cmd, ["bash", "-c", verify_cmd]))
+        if os.name == "nt":
+            commands.append((verify_cmd, ["cmd", "/c", verify_cmd]))
+        else:
+            sh_bin = "bash" if shutil.which("bash") else "sh"
+            commands.append((verify_cmd, [sh_bin, "-c", verify_cmd]))
     elif gradlew.is_file() and shutil.which("ai-gradle"):
         commands.append((
             "ai-gradle ktlintCheck detekt --continue",
@@ -518,8 +540,9 @@ def run_verify(repo_root: Path, verify_cmd: str | None) -> int:
                 [str(gradlew), "--console=plain", "ktlintCheck", "detekt", "--continue"],
             ))
     elif (repo_root / "pyproject.toml").is_file():
-        pytest_bin = repo_root / ".venv" / "bin" / "pytest"
-        ruff_bin = repo_root / ".venv" / "bin" / "ruff"
+        venv_dir = repo_root / ".venv" / ("Scripts" if os.name == "nt" else "bin")
+        pytest_bin = venv_dir / ("pytest.exe" if os.name == "nt" else "pytest")
+        ruff_bin = venv_dir / ("ruff.exe" if os.name == "nt" else "ruff")
         pytest_exe = str(pytest_bin) if pytest_bin.is_file() else shutil.which("pytest")
         ruff_exe = str(ruff_bin) if ruff_bin.is_file() else shutil.which("ruff")
         if pytest_exe:

@@ -76,3 +76,51 @@ def test_write_protects_existing_outside_ai_dir(tmp_path: Path):
     assert target.read_text(encoding="utf-8") == "original"
     assert apply_patch_text(patch, tmp_path, force_write=True) == 0
     assert target.read_text(encoding="utf-8") == "overwritten\n"
+
+
+def test_tier2_matches_whole_lines_only(tmp_path: Path):
+    target = tmp_path / "Sample.kt"
+    target.write_text("val max_x = 1   \nval y = 0\nx = 1   \nval y = 0\n", encoding="utf-8")
+
+    patch = (
+        "FILE: Sample.kt\n"
+        "<<<<<<< SEARCH\nx = 1\nval y = 0\n"
+        "=======\nx = 2\nval y = 0\n>>>>>>> REPLACE\n"
+    )
+    assert apply_patch_text(patch, tmp_path) == 0
+    assert target.read_text(encoding="utf-8") == "val max_x = 1   \nval y = 0\nx = 2\nval y = 0\n"
+
+
+def test_tier3_reindent_handles_tabs_and_spaces(tmp_path: Path):
+    target = tmp_path / "Tabbed.kt"
+    target.write_text("class T {\n\tval a = 1\n\tval b = 2\n}\n", encoding="utf-8")
+
+    patch = (
+        "FILE: Tabbed.kt\n"
+        "<<<<<<< SEARCH\n"
+        "  val a = 1\n"
+        "  val b = 2\n"
+        "=======\n"
+        "  val a = 1\n"
+        "  val b = 3\n"
+        ">>>>>>> REPLACE\n"
+    )
+    assert apply_patch_text(patch, tmp_path) == 0
+    assert "\tval a = 1\n\tval b = 3\n" in target.read_text(encoding="utf-8")
+
+
+def test_watch_ignores_packer_and_repomix_payloads():
+    s_mark = "<" * 7 + " SEARCH"
+    e_mark = ">" * 7 + " REPLACE"
+    packer_out = f"# Files\n\n## File: tests/test_apply.py\n{s_mark}\nx\n=======\ny\n{e_mark}"
+    repomix_out = f"This file is a merged representation\n{s_mark}\nx\n=======\ny\n{e_mark}"
+    assert not is_patch_payload(packer_out)
+    assert not is_patch_payload(repomix_out)
+
+
+def test_patch_modifying_prompt_marker_constant_is_not_ignored():
+    s_mark = "<" * 7 + " SEARCH"
+    e_mark = ">" * 7 + " REPLACE"
+    marker = "Правила " + "вывода:"
+    patch = f'FILE: contracts.py\n{s_mark}\nPROMPT = "{marker}"\n=======\nPROMPT = "{marker}"\n{e_mark}'
+    assert is_patch_payload(patch)

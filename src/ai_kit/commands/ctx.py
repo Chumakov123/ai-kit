@@ -16,6 +16,7 @@ from ai_kit.core.contracts import (
     WRITE_BLOCK_INSTRUCTIONS,
 )
 from ai_kit.core.git_repo import find_repo_root, format_sha_block, git_ls_files
+from ai_kit.core.packer import pack_files_markdown
 from ai_kit.core.secrets import check_secrets
 from ai_kit.core.stack import StackKind, detect_stack
 
@@ -292,8 +293,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     repomix_bin = shutil.which("repomix")
-    if not repomix_bin:
-        print("❌ repomix не найден. Установите: npm install -g repomix", file=sys.stderr)
+    if args.tree and not repomix_bin:
+        print(
+            "❌ repomix не найден (требуется для --tree). Установите: npm install -g repomix",
+            file=sys.stderr,
+        )
         return 1
 
     cfg = load_config(repo_root)
@@ -457,34 +461,51 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         use_stdin_mode = True
 
-    if use_stdin_mode:
-        rm_res = subprocess.run(
-            [repomix_bin, "--stdin", "--stdout", *repomix_args],
-            check=False,
-            cwd=str(repo_root),
-            input="\n".join(stdin_file_list) + "\n",
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-    else:
-        rm_res = subprocess.run(
-            [repomix_bin, "--stdout", *repomix_args, *paths],
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+    if repomix_bin:
+        if use_stdin_mode:
+            rm_res = subprocess.run(
+                [repomix_bin, "--stdin", "--stdout", *repomix_args],
+                check=False,
+                cwd=str(repo_root),
+                input="\n".join(stdin_file_list) + "\n",
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+        else:
+            rm_res = subprocess.run(
+                [repomix_bin, "--stdout", *repomix_args, *paths],
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
 
-    packed = rm_res.stdout.rstrip("\n")
-    if rm_res.returncode != 0 or not packed:
-        err = rm_res.stderr.strip()
-        if err:
-            print(err, file=sys.stderr)
-        print(f"❌ repomix завершился с ошибкой (код {rm_res.returncode}).", file=sys.stderr)
-        return 1
+        packed = rm_res.stdout.rstrip("\n")
+        if rm_res.returncode != 0 or not packed:
+            err = rm_res.stderr.strip()
+            if err:
+                print(err, file=sys.stderr)
+            print(f"❌ repomix завершился с ошибкой (код {rm_res.returncode}).", file=sys.stderr)
+            return 1
+    else:
+        if do_compress or args.diff or include_logs:
+            print(
+                "⚠️  repomix не найден — использую встроенный форматер (без --compress/--diff/--logs).",
+                file=sys.stderr,
+            )
+            do_compress = False
+        packed = pack_files_markdown(
+            repo_root,
+            stdin_file_list,
+            line_numbers=args.line_numbers,
+            ignore_pattern=ignore_pattern,
+        )
+        if not packed:
+            print("❌ Не удалось упаковать файлы.", file=sys.stderr)
+            return 1
 
     if not check_secrets(packed, allow_secrets=args.allow_secrets):
         return 2

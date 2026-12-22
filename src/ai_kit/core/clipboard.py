@@ -5,6 +5,11 @@ import shutil
 import subprocess
 
 
+def _powershell_bin() -> str | None:
+    cand = "powershell" if os.name == "nt" else "powershell.exe"
+    return cand if shutil.which(cand) else None
+
+
 def read_clipboard() -> str:
     cmd: list[str] | None = None
     if shutil.which("wl-paste") and os.environ.get("WAYLAND_DISPLAY"):
@@ -15,11 +20,21 @@ def read_clipboard() -> str:
         cmd = ["xclip", "-o", "-selection", "clipboard"]
     elif shutil.which("xsel"):
         cmd = ["xsel", "--clipboard", "--output"]
+    elif ps := _powershell_bin():
+        cmd = [ps, "-NoProfile", "-Command", "Get-Clipboard -Raw"]
 
     if not cmd:
         return ""
     try:
-        res = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=3)
+        res = subprocess.run(
+            cmd,
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3,
+        )
         return res.stdout if res.returncode == 0 else ""
     except (subprocess.SubprocessError, OSError):
         return ""
@@ -35,11 +50,31 @@ def write_clipboard(content: str) -> bool:
         cmd = ["xclip", "-selection", "clipboard"]
     elif shutil.which("xsel"):
         cmd = ["xsel", "--clipboard", "--input"]
+    elif ps := _powershell_bin():
+        cmd = [
+            ps,
+            "-NoProfile",
+            "-Command",
+            (
+                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; "
+                "Set-Clipboard -Value ([Console]::In.ReadToEnd())"
+            ),
+        ]
 
     if not cmd:
         return False
     try:
-        res = subprocess.run(cmd, check=False, input=content, text=True, capture_output=True, timeout=3)
+        # DEVNULL не даёт xclip/wl-copy заблокировать stdout после fork
+        res = subprocess.run(
+            cmd,
+            check=False,
+            input=content,
+            text=True,
+            encoding="utf-8",
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
         return res.returncode == 0
     except (subprocess.SubprocessError, OSError):
         return False

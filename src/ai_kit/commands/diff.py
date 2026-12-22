@@ -447,11 +447,18 @@ def build_enrichment_block(
             repo_root, diff_text, changed_files, slim=slim, no_callers=no_callers, mode=mode, lint_cli_out=lint_cli_out
         )
         header = "### Обогащение (Python Context)"
-    else:
+    elif stack == "android":
         enrich_parts = _enrich_android(
             repo_root, diff_text, changed_files, slim=slim, no_callers=no_callers, mode=mode, lint_cli_out=lint_cli_out
         )
         header = "### Обогащение (Android Context)"
+    else:
+        enrich_parts = (
+            ["**Статический анализ (hints):**\n```text\n" + lint_cli_out[:1200] + "\n```"]
+            if lint_cli_out
+            else []
+        )
+        header = "### Обогащение (Context)"
 
     if not enrich_parts:
         return ""
@@ -472,14 +479,24 @@ def build_enrichment_block(
     return (f"{header}\n" + "\n\n".join(assembled)) if assembled else ""
 
 
-def _run_lint_hints(repo_root: Path, stack: StackKind) -> str:
+def _run_lint_hints(
+    repo_root: Path, stack: StackKind, changed_files: list[str] | None = None
+) -> str:
+    if stack == "generic":
+        return ""
     if stack == "python":
-        ruff_bin = repo_root / ".venv" / "bin" / "ruff"
+        venv_dir = repo_root / ".venv" / ("Scripts" if sys.platform == "win32" else "bin")
+        ruff_bin = venv_dir / ("ruff.exe" if sys.platform == "win32" else "ruff")
         ruff_exe = str(ruff_bin) if ruff_bin.is_file() else shutil.which("ruff")
         if not ruff_exe:
             return ""
+        py_targets = [
+            f for f in (changed_files or []) if f.endswith(".py") and (repo_root / f).is_file()
+        ]
+        if changed_files is not None and not py_targets:
+            return ""
         res = subprocess.run(
-            [ruff_exe, "check", "."],
+            [ruff_exe, "check", *(py_targets if py_targets else ["."])],
             check=False,
             cwd=repo_root,
             stdout=subprocess.PIPE,
@@ -489,7 +506,7 @@ def _run_lint_hints(repo_root: Path, stack: StackKind) -> str:
         )
         return "\n".join(res.stdout.splitlines()[-30:]) if res.returncode != 0 else ""
 
-    gradlew = repo_root / "gradlew"
+    gradlew = repo_root / ("gradlew.bat" if sys.platform == "win32" else "gradlew")
     if not gradlew.is_file():
         return ""
     if shutil.which("ai-gradle"):
@@ -527,6 +544,13 @@ def _build_prompt(mode: str, stack: StackKind, has_intent: bool) -> str:
                 "2. Проверь обработку ошибок, типы, граничные случаи и тесты.\n"
                 "3. Запусти проверки через pytest / ruff и укажи конкретные file:line, если есть проблемы."
             )
+        if stack == "generic":
+            return (
+                "Изучи текущие изменения (diff ниже — якорь; детали и определения добирай сам).\n"
+                "1. Проверь всех потребителей изменённых символов по репозиторию на регрессии.\n"
+                "2. Проверь обработку ошибок, граничные случаи, совместимость и тесты.\n"
+                "3. Укажи конкретные file:line, если обнаружены проблемы."
+            )
         return (
             "Изучи текущие изменения (diff ниже — якорь; детали и определения добирай сам).\n"
             "1. Через android studio find-usages / поиск проверь всех потребителей изменённых символов на регрессии.\n"
@@ -542,6 +566,14 @@ def _build_prompt(mode: str, stack: StackKind, has_intent: bool) -> str:
             "1. Логические баги, граничные случаи (пустой ввод, кодировки, Windows/CRLF, пути вне корня).\n"
             "2. Работа с subprocess, файловой системой, регулярными выражениями и утечки ресурсов.\n"
             "3. Обратная совместимость CLI-флагов и покрытие тестами.\n"
+        )
+    elif stack == "generic":
+        intro = (
+            "Ты Senior software engineer. Проведи код-ревью diff ниже.\n"
+            "Фокус:\n"
+            "1. Логические баги, гонки, утечки ресурсов и граничные случаи.\n"
+            "2. Обработка ошибок, безопасность и обратная совместимость контрактов.\n"
+            "3. Покрытие тестами и потенциальные регрессии.\n"
         )
     else:
         intro = (
@@ -707,7 +739,7 @@ def main(argv: list[str] | None = None) -> int:
     changed_files = [f for f in changed_raw.splitlines() if f.strip()]
     branch_name = run_git(repo_root, ["branch", "--show-current"]) or "detached"
 
-    lint_hint = _run_lint_hints(repo_root, stack) if args.lint else ""
+    lint_hint = _run_lint_hints(repo_root, stack, changed_files) if args.lint else ""
 
     intent_block = build_intent_block(
         repo_root,
