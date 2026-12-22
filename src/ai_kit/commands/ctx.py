@@ -10,14 +10,20 @@ from pathlib import Path
 
 from ai_kit.core.android import get_repomix_ignores, is_ignored_repo_path
 from ai_kit.core.cli_io import emit_output, pick_with_fzf
-from ai_kit.core.config import load_config
+from ai_kit.core.config import load_config, read_current_task
 from ai_kit.core.contracts import (
     PATCH_BLOCK_INSTRUCTIONS,
     PROMPT_OUTPUT_MARKER,
     PROTOCOL_REQUEST_INSTRUCTIONS,
     WRITE_BLOCK_INSTRUCTIONS,
 )
-from ai_kit.core.git_repo import find_repo_root, format_sha_block, git_ls_files, run_git
+from ai_kit.core.git_repo import (
+    find_repo_root,
+    format_sha_block,
+    git_ls_files,
+    run_git,
+    walk_repo_files,
+)
 from ai_kit.core.packer import pack_files_markdown
 from ai_kit.core.secrets import check_secrets
 from ai_kit.core.stack import StackKind, detect_stack
@@ -292,25 +298,13 @@ def _strip_repomix_preamble(packed: str, *, compressed: bool = False) -> str:
     return cleaned
 
 
-def _walk_fallback_files(cwd: Path) -> list[str]:
-    skip = {".git", "build", ".gradle", ".venv", "venv", "__pycache__", "node_modules"}
-    items: list[str] = []
-    for root_dir, dirnames, filenames in os.walk(cwd):
-        dirnames[:] = [d for d in sorted(dirnames) if d not in skip]
-        for fn in sorted(filenames):
-            rel = (Path(root_dir) / fn).relative_to(cwd).as_posix()
-            items.append(rel)
-    return items
-
-
 def _infer_lazy_paths(repo_root: Path, ignore_pattern: str, limit: int = 8) -> tuple[list[str], str]:
     resolved_root = repo_root.resolve()
     candidates: list[str] = []
     sources: list[str] = []
 
-    task_file = resolved_root / ".ai" / "current-task.md"
-    if task_file.is_file():
-        task_text = task_file.read_text(encoding="utf-8", errors="ignore")
+    task_text = read_current_task(resolved_root)
+    if task_text:
         for raw_hit in re.findall(r"`([^`\s]+)`", task_text):
             cleaned = raw_hit.strip().split(":", 1)[0].replace("\\", "/")
             if not cleaned or ".." in cleaned.split("/") or cleaned.startswith("/"):
@@ -467,7 +461,7 @@ def main(argv: list[str] | None = None) -> int:
                 stdin_file_list = lazy_files
                 use_stdin_mode = True
             elif shutil.which("fzf") and sys.stdin.isatty():
-                pool = git_ls_files(git_root) if git_root else _walk_fallback_files(repo_root)
+                pool = git_ls_files(git_root) if git_root else walk_repo_files(repo_root)
                 prev_cwd = Path.cwd()
                 try:
                     if prev_cwd != repo_root:
@@ -694,9 +688,8 @@ def main(argv: list[str] | None = None) -> int:
             prompt = builtin_prompt(mode, stack, fast=args.fast)
 
     task_file_block = ""
-    task_file = repo_root / ".ai" / "current-task.md"
-    if not args.no_task and mode != "map" and task_file.is_file():
-        tc = task_file.read_text(encoding="utf-8", errors="replace").strip()
+    if not args.no_task and mode != "map":
+        tc = read_current_task(repo_root, errors="replace")
         if tc:
             task_file_block = f"### Текущая задача (.ai/current-task.md)\n{tc}"
 

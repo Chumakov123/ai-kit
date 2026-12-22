@@ -10,7 +10,7 @@ from typing import Literal
 
 from ai_kit.core.android import get_repomix_ignores
 from ai_kit.core.cli_io import emit_output, pick_with_fzf
-from ai_kit.core.config import load_config
+from ai_kit.core.config import load_config, read_current_task
 from ai_kit.core.contracts import (
     PATCH_BLOCK_INSTRUCTIONS,
     PROMPT_OUTPUT_MARKER,
@@ -810,9 +810,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     task_block = ""
-    task_file = repo_root / ".ai" / "current-task.md"
-    if not args.no_task and task_file.is_file():
-        tc = "\n".join(task_file.read_text(encoding="utf-8", errors="ignore").splitlines()[:40]).strip()
+    if not args.no_task:
+        tc = read_current_task(repo_root, max_lines=40)
         if tc:
             task_block = f"### Контекст текущей задачи (.ai/current-task.md)\n{tc}"
 

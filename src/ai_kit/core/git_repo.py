@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import subprocess
 from pathlib import Path, PurePosixPath
+
+DEFAULT_SKIP_DIRS: frozenset[str] = frozenset(
+    {".git", ".venv", "venv", "build", ".gradle", "__pycache__", "node_modules"}
+)
 
 
 def run_git(repo_root: Path, args: list[str], timeout: int = 5) -> str:
@@ -65,6 +70,18 @@ def git_ls_files(repo_root: Path, patterns: list[str] | None = None) -> list[str
     args = ["ls-files", *(patterns or [])]
     out = run_git(repo_root, args, timeout=10)
     return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def walk_repo_files(
+    repo_root: Path,
+    skip_dirs: set[str] | frozenset[str] = DEFAULT_SKIP_DIRS,
+) -> list[str]:
+    items: list[str] = []
+    for root_dir, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = [d for d in sorted(dirnames) if d not in skip_dirs]
+        for fn in sorted(filenames):
+            items.append((Path(root_dir) / fn).relative_to(repo_root).as_posix())
+    return items
 
 
 def format_sha_block(

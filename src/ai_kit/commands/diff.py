@@ -12,7 +12,7 @@ from pathlib import Path
 
 from ai_kit.core.android import ANDROID_DIFF_EXCLUDES, PYTHON_DIFF_EXCLUDES
 from ai_kit.core.cli_io import emit_output
-from ai_kit.core.config import load_config
+from ai_kit.core.config import load_config, read_current_task
 from ai_kit.core.contracts import (
     PATCH_BLOCK_INSTRUCTIONS,
     PROMPT_OUTPUT_MARKER,
@@ -22,6 +22,7 @@ from ai_kit.core.contracts import (
 from ai_kit.core.git_repo import file_sha8, find_module_root, find_repo_root, run_git
 from ai_kit.core.secrets import check_secrets
 from ai_kit.core.stack import StackKind, detect_stack
+from ai_kit.core.toolchains import find_gradle_runner, resolve_venv_bin
 
 STD_COMPOSE_TYPES = frozenset({
     "Modifier", "String", "Int", "Long", "Float", "Double", "Boolean", "Unit", "Any",
@@ -99,11 +100,9 @@ def build_intent_block(
             formatted = " | ".join(commits.splitlines())
             intent_lines.append(f"- **Коммиты ветки ({resolved_base}..HEAD):** {formatted}")
 
-    task_file = repo_root / ".ai" / "current-task.md"
-    if task_file.is_file():
-        txt = "\n".join(task_file.read_text(encoding="utf-8", errors="ignore").splitlines()[:15]).strip()
-        if txt:
-            intent_lines.append(f"- **Текущая задача (.ai/current-task.md):**\n{txt}")
+    txt = read_current_task(repo_root, max_lines=15)
+    if txt:
+        intent_lines.append(f"- **Текущая задача (.ai/current-task.md):**\n{txt}")
 
     return ("### Намерение (Intent)\n" + "\n".join(intent_lines)) if intent_lines else ""
 
@@ -486,9 +485,7 @@ def _run_lint_hints(
     if stack == "generic":
         return ""
     if stack == "python":
-        venv_dir = repo_root / ".venv" / ("Scripts" if sys.platform == "win32" else "bin")
-        ruff_bin = venv_dir / ("ruff.exe" if sys.platform == "win32" else "ruff")
-        ruff_exe = str(ruff_bin) if ruff_bin.is_file() else shutil.which("ruff")
+        ruff_exe = resolve_venv_bin(repo_root, "ruff")
         if not ruff_exe:
             return ""
         py_targets = [
@@ -507,15 +504,14 @@ def _run_lint_hints(
         )
         return "\n".join(res.stdout.splitlines()[-30:]) if res.returncode != 0 else ""
 
-    gradlew = repo_root / ("gradlew.bat" if sys.platform == "win32" else "gradlew")
-    if not gradlew.is_file():
+    runner = find_gradle_runner(
+        repo_root,
+        ["detekt", "ktlintCheck", "--continue"],
+        use_rtk=True,
+    )
+    if runner is None:
         return ""
-    if shutil.which("ai-gradle"):
-        cmd = ["ai-gradle", "detekt", "ktlintCheck", "--continue"]
-    elif shutil.which("rtk"):
-        cmd = ["rtk", str(gradlew), "--console=plain", "detekt", "ktlintCheck", "--continue"]
-    else:
-        cmd = [str(gradlew), "--console=plain", "detekt", "ktlintCheck", "--continue"]
+    _, cmd = runner
 
     res = subprocess.run(
         cmd,

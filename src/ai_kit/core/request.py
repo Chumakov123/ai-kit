@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import os
 import re
-import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,10 +17,13 @@ from ai_kit.core.contracts import (
     is_outgoing_prompt,
     normalize_newlines,
 )
-from ai_kit.core.git_repo import git_ls_files, norm_sha8, safe_resolve_repo_path
+from ai_kit.core.git_repo import git_ls_files, norm_sha8, safe_resolve_repo_path, walk_repo_files
+from ai_kit.core.packer import code_fence as _code_fence
+from ai_kit.core.packer import lang_for_path as _lang_for_path
 from ai_kit.core.secrets import check_secrets
 from ai_kit.core.signatures import extract_signatures
 from ai_kit.core.stack import detect_stack
+from ai_kit.core.toolchains import find_gradle_runner, resolve_venv_bin
 
 REQUEST_LINE_RE = re.compile(r"^(READ|SIG|GLOB|GREP|TEST):\s*(.*?)[ \t]*$")
 RANGE_RE = re.compile(r"^(.*?):(\d+)-(\d+)$")
@@ -144,37 +145,10 @@ def parse_request_ops(text: str) -> list[RequestOp]:
     return ops
 
 
-def _code_fence(content: str, lang: str = "") -> str:
-    max_ticks = max((len(m.group(0)) for m in re.finditer(r"`+", content)), default=0)
-    fence = "`" * max(3, max_ticks + 1)
-    return f"{fence}{lang}\n{content}\n{fence}"
-
-
-def _lang_for_path(path: Path) -> str:
-    return {
-        ".py": "python",
-        ".kt": "kotlin",
-        ".kts": "kotlin",
-        ".java": "java",
-        ".toml": "toml",
-        ".xml": "xml",
-        ".json": "json",
-        ".md": "markdown",
-        ".yml": "yaml",
-        ".yaml": "yaml",
-        ".sh": "bash",
-    }.get(path.suffix.lower(), "")
-
-
 def _list_repo_files(repo_root: Path, ignore_pattern: str) -> list[str]:
     files = git_ls_files(repo_root, ["--cached", "--others", "--exclude-standard"])
     if not files:
-        skip = {".git", ".venv", "venv", "build", ".gradle", "__pycache__", "node_modules"}
-        files = []
-        for root_dir, dirnames, filenames in os.walk(repo_root):
-            dirnames[:] = [d for d in sorted(dirnames) if d not in skip]
-            for fn in sorted(filenames):
-                files.append((Path(root_dir) / fn).relative_to(repo_root).as_posix())
+        files = walk_repo_files(repo_root)
     return [f for f in files if not is_ignored_repo_path(f, ignore_pattern)]
 
 
@@ -359,16 +333,13 @@ def _exec_test(repo_root: Path, op: RequestOp, *, stack: str, allow_test: bool) 
 
     cmd: list[str] | None = None
     if stack == "python":
-        venv_dir = repo_root / ".venv" / ("Scripts" if os.name == "nt" else "bin")
-        pytest_bin = venv_dir / ("pytest.exe" if os.name == "nt" else "pytest")
-        ruff_bin = venv_dir / ("ruff.exe" if os.name == "nt" else "ruff")
-        pytest_exe = str(pytest_bin) if pytest_bin.is_file() else shutil.which("pytest")
-        ruff_exe = str(ruff_bin) if ruff_bin.is_file() else shutil.which("ruff")
         if label.lower() == "ruff":
+            ruff_exe = resolve_venv_bin(repo_root, "ruff")
             if not ruff_exe:
                 return "## TEST: ruff\n`ruff` не найден в окружении."
             cmd = [ruff_exe, "check", "."]
         else:
+            pytest_exe = resolve_venv_bin(repo_root, "pytest")
             if not pytest_exe:
                 return f"## TEST: {label}\n`pytest` не найден в окружении."
             if label.lower() in ("all", "."):
@@ -381,14 +352,15 @@ def _exec_test(repo_root: Path, op: RequestOp, *, stack: str, allow_test: bool) 
                     return f"## TEST: {label}\nТестовый путь не найден в репозитории."
                 cmd = [pytest_exe, "-q", resolved[1].as_posix()]
     elif stack == "android":
-        gradlew = repo_root / ("gradlew.bat" if os.name == "nt" else "gradlew")
-        ai_gradle_exe = shutil.which("ai-gradle")
-        if ai_gradle_exe:
-            base = [ai_gradle_exe, "testDebugUnitTest"]
-        elif gradlew.is_file():
-            base = [str(gradlew), "--console=plain", "testDebugUnitTest"]
-        else:
+        runner = find_gradle_runner(
+            repo_root,
+            ["testDebugUnitTest"],
+            use_rtk=False,
+            require_wrapper=False,
+        )
+        if runner is None:
             return f"## TEST: {label}\nНе найден ai-gradle / gradlew."
+        _, base = runner
         if label.lower() in ("all", "."):
             cmd = base
         elif SAFE_GRADLE_TEST_RE.fullmatch(label):

@@ -57,3 +57,21 @@ def load_config(repo_root: Path | None = None) -> AiKitConfig:
     cfg.ignore_rules = list(dict.fromkeys(cfg.ignore_rules))
     cfg.extra_excludes = list(dict.fromkeys(cfg.extra_excludes))
     return cfg
+
+
+def read_current_task(
+    repo_root: Path,
+    *,
+    max_lines: int | None = None,
+    errors: str = "ignore",
+) -> str:
+    task_file = repo_root / ".ai" / "current-task.md"
+    if not task_file.is_file():
+        return ""
+    try:
+        text = task_file.read_text(encoding="utf-8", errors=errors)
+    except OSError:
+        return ""
+    if max_lines is not None:
+        text = "\n".join(text.splitlines()[:max_lines])
+    return text.strip()

@@ -23,6 +23,16 @@ _LANG_BY_EXT: dict[str, str] = {
 }
 
 
+def lang_for_path(path: Path) -> str:
+    return _LANG_BY_EXT.get(path.suffix.lower(), "")
+
+
+def code_fence(content: str, lang: str = "") -> str:
+    max_ticks = max((len(m.group(0)) for m in re.finditer(r"`+", content)), default=0)
+    fence = "`" * max(3, max_ticks + 1)
+    return f"{fence}{lang}\n{content}\n{fence}"
+
+
 def pack_files_markdown(
     repo_root: Path,
     rel_paths: list[str],
@@ -84,8 +94,6 @@ def pack_files_markdown(
             body = "\n".join(f"{idx:4d}: {ln}" for idx, ln in enumerate(lines, 1))
         else:
             body = raw.rstrip("\n")
-        lang = _LANG_BY_EXT.get(fp.suffix.lower(), "")
-        max_ticks = max((len(m.group(0)) for m in re.finditer(r"`+", body)), default=0)
-        fence = "`" * max(3, max_ticks + 1)
-        sections.append(f"## File: {rel}\n{fence}{lang}\n{body}\n{fence}")
+        lang = lang_for_path(fp)
+        sections.append(f"## File: {rel}\n{code_fence(body, lang)}")
     return "\n\n".join(sections) if len(sections) > 1 else ""

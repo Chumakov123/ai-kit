@@ -30,8 +30,9 @@ from ai_kit.core.contracts import (
     is_request_payload,
     normalize_newlines,
 )
-from ai_kit.core.git_repo import find_repo_root, norm_sha8
+from ai_kit.core.git_repo import find_repo_root, is_inside_undo_dir, norm_sha8
 from ai_kit.core.request import execute_request_text
+from ai_kit.core.toolchains import find_gradle_runner, resolve_venv_bin
 
 DIRECTIVE_LINE_RE = re.compile(r"^(FILE|WRITE|NEW_FILE):\s*(.+?)[ \t]*$")
 HEADING_FILE_RE = re.compile(r"^#{1,4}\s*`?([^\s`]+\.[a-zA-Z0-9]+)`?[ \t]*$")
@@ -372,11 +373,6 @@ def _sha256_8(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()[:8]
 
 
-def _is_inside_undo_dir(rel_norm: Path) -> bool:
-    parts = rel_norm.parts
-    return len(parts) >= 2 and parts[0].casefold() == ".ai" and parts[1].casefold() == "undo"
-
-
 def _is_valid_posix_rel(raw: object) -> PurePosixPath | None:
     if not isinstance(raw, str) or not raw or "\\" in raw or "\x00" in raw:
         return None
@@ -436,7 +432,7 @@ def _create_undo_snapshot(
     try:
         entries: list[dict[str, object]] = []
         for idx, (_, rel_norm, st, out_bytes) in enumerate(pending_writes, 1):
-            if _is_inside_undo_dir(rel_norm):
+            if is_inside_undo_dir(rel_norm):
                 raise OSError(f"путь внутри защищённой директории .ai/undo: {rel_norm.as_posix()}")
 
             blob_rel: str | None = None
@@ -494,7 +490,7 @@ def _validate_undo_target(repo_root_resolved: Path, raw_rel: object) -> tuple[Pa
 
     if rel_norm == Path(".") or (len(rel_norm.parts) == 1 and rel_norm.parts[0].casefold() == ".ai"):
         return None
-    if _is_inside_undo_dir(rel_norm) or _is_inside_undo_dir(Path(*posix_rel.parts)):
+    if is_inside_undo_dir(rel_norm) or is_inside_undo_dir(posix_rel):
         return None
 
     return cur, posix_rel
@@ -774,7 +770,7 @@ def apply_patch_text(
             failed += 1
             continue
 
-        if _is_inside_undo_dir(rel_norm):
+        if is_inside_undo_dir(rel_norm):
             print(
                 f"⚠️  [{i}] Запись в защищённую директорию снапшотов .ai/undo/ запрещена: {op.rel_path}",
                 file=sys.stderr,
@@ -1048,7 +1044,6 @@ def _print_diff_summary(repo_root: Path, file_states: dict[Path, FileState]) -> 
 
 
 def run_verify(repo_root: Path, verify_cmd: str | None) -> int:
-    gradlew = repo_root / ("gradlew.bat" if os.name == "nt" else "gradlew")
     commands: list[tuple[str, list[str]]] = []
 
     if verify_cmd:
@@ -1057,28 +1052,17 @@ def run_verify(repo_root: Path, verify_cmd: str | None) -> int:
         else:
             sh_bin = "bash" if shutil.which("bash") else "sh"
             commands.append((verify_cmd, [sh_bin, "-c", verify_cmd]))
-    elif gradlew.is_file() and shutil.which("ai-gradle"):
-        commands.append((
-            "ai-gradle ktlintCheck detekt --continue",
-            ["ai-gradle", "ktlintCheck", "detekt", "--continue"],
-        ))
-    elif gradlew.is_file():
-        if shutil.which("rtk"):
-            commands.append((
-                "rtk ./gradlew --console=plain ktlintCheck detekt --continue",
-                ["rtk", str(gradlew), "--console=plain", "ktlintCheck", "detekt", "--continue"],
-            ))
-        else:
-            commands.append((
-                "./gradlew --console=plain ktlintCheck detekt --continue",
-                [str(gradlew), "--console=plain", "ktlintCheck", "detekt", "--continue"],
-            ))
+    elif (
+        gradle_runner := find_gradle_runner(
+            repo_root,
+            ["ktlintCheck", "detekt", "--continue"],
+            use_rtk=True,
+        )
+    ) is not None:
+        commands.append(gradle_runner)
     elif (repo_root / "pyproject.toml").is_file():
-        venv_dir = repo_root / ".venv" / ("Scripts" if os.name == "nt" else "bin")
-        pytest_bin = venv_dir / ("pytest.exe" if os.name == "nt" else "pytest")
-        ruff_bin = venv_dir / ("ruff.exe" if os.name == "nt" else "ruff")
-        pytest_exe = str(pytest_bin) if pytest_bin.is_file() else shutil.which("pytest")
-        ruff_exe = str(ruff_bin) if ruff_bin.is_file() else shutil.which("ruff")
+        pytest_exe = resolve_venv_bin(repo_root, "pytest")
+        ruff_exe = resolve_venv_bin(repo_root, "ruff")
         if pytest_exe:
             commands.append(("pytest -q", [pytest_exe, "-q"]))
         if ruff_exe:
