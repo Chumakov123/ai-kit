@@ -41,7 +41,7 @@ PLAN_WRITE_EXAMPLE = "\n".join([
 ])
 
 
-def builtin_prompt(mode: str, stack: StackKind = "android") -> str:
+def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = False) -> str:
     if stack == "python":
         architect = "Ты Senior Python-архитектор (Python 3.11+, CLI, stdlib, pytest, ruff)."
         developer = "Ты Senior Python-разработчик (CLI, stdlib, pytest, ruff)."
@@ -94,13 +94,23 @@ def builtin_prompt(mode: str, stack: StackKind = "android") -> str:
         ])
 
     if mode == "plan":
+        if fast:
+            return "\n".join([
+                f"{architect} Помоги спроектировать изменение/фичу на основе кода ниже.",
+                "",
+                PROMPT_OUTPUT_MARKER,
+                "- КОД И ПАТЧИ НА ЭТОМ ЭТАПЕ НЕ ПИШИ.",
+                "- Не задавай вопросов — прими разумные дефолты для очевидных деталей.",
+                "- Сразу выдай ТОЛЬКО компактное ТЗ и вертикальные шаги реализации внутри ОДНОГО блока ```text в формате:",
+                PLAN_WRITE_EXAMPLE,
+            ])
         return "\n".join([
             f"{architect} Помоги спроектировать изменение/фичу на основе кода ниже.",
             "",
             PROMPT_OUTPUT_MARKER,
             "- КОД И ПАТЧИ НА ЭТОМ ЭТАПЕ НЕ ПИШИ.",
-            "- Сначала перечисли ключевые факты о текущем коде (только то, что реально видно в контексте).",
-            f"- Затем задай до 5 конкретных уточняющих вопросов (архитектура, краевые случаи: {plan_edges}).",
+            "- Кратко перечисли ключевые факты о текущем коде (только то, что видно в контексте).",
+            f"- Предложи разумные дефолты (учитывая: {plan_edges}). Задавай до 3 вопросов ТОЛЬКО при реальной неоднозначности; если всё очевидно — напиши «Если дефолты ок — ответь save».",
             '- Когда пользователь ответит и напишет "save", выдай ТОЛЬКО компактное ТЗ и вертикальные шаги реализации внутри ОДНОГО блока ```text в формате:',
             PLAN_WRITE_EXAMPLE,
         ])
@@ -187,6 +197,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-t", "--task", default="", help="Task/question appended at the end")
     p.add_argument("--compress", action="store_true", help="Force Tree-sitter compression (repomix --compress)")
     p.add_argument("--full", action="store_true", help="Disable compression (full file contents)")
+    p.add_argument(
+        "--fast",
+        action="store_true",
+        help="For plan mode: generate .ai/current-task.md immediately without Q&A",
+    )
     p.add_argument("--no-task", action="store_true", help="Do not attach .ai/current-task.md")
     p.add_argument("--diff", action="store_true", help="Include working tree git diff")
     p.add_argument("--line-numbers", action="store_true", help="Show line numbers in packed files")
@@ -563,7 +578,7 @@ def main(argv: list[str] | None = None) -> int:
         elif user_prompt.is_file():
             prompt = user_prompt.read_text(encoding="utf-8", errors="replace").rstrip("\n")
         else:
-            prompt = builtin_prompt(mode, stack)
+            prompt = builtin_prompt(mode, stack, fast=args.fast)
 
     task_file_block = ""
     task_file = repo_root / ".ai" / "current-task.md"
