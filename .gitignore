@@ -82,3 +82,4 @@ db.sqlite3-journal
 .cache/
 .mongodb/
 repomix-output.*
+.ai/
