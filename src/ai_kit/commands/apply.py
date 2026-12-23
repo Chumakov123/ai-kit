@@ -40,6 +40,12 @@ from ai_kit.core.git_repo import (
 )
 from ai_kit.core.request import execute_request_text
 from ai_kit.core.toolchains import find_gradle_runner, resolve_venv_bin
+from ai_kit.core.verify_output import (
+    check_python_syntax,
+    collect_snapshot_py_files,
+    compact_verify_error,
+    format_search_miss_hint,
+)
 
 DIRECTIVE_LINE_RE = re.compile(r"^(FILE|WRITE|NEW_FILE):\s*(.+?)[ \t]*$")
 HEADING_FILE_RE = re.compile(r"^#{1,4}\s*`?([^\s`]+\.[a-zA-Z0-9]+)`?[ \t]*$")
@@ -966,6 +972,9 @@ def apply_patch_text(
                     continue
                 else:
                     print(f"❌ [{i}] SEARCH-блок не найден в {op.rel_path}", file=sys.stderr)
+                    miss_hint = format_search_miss_hint(content, op.search_block, op.rel_path)
+                    if miss_hint:
+                        print(miss_hint, file=sys.stderr)
                     failed += 1
                     continue
 
@@ -1087,134 +1096,6 @@ def _print_diff_summary(repo_root: Path, file_states: dict[Path, FileState]) -> 
             sys.stdout.write("\n")
 
 
-_PYTEST_BANNER_RE = re.compile(r"^={4,}\s+(.+?)\s+={4,}$")
-_PYTEST_ITEM_RE = re.compile(r"^_{2,}\s+.+?\s+_{2,}$")
-_PYTEST_FINAL_LINE_RE = re.compile(
-    r"^(?:\d+\s+(?:failed|passed|error|errors|skipped|xfailed|xpassed|deselected|warnings?)\b"
-    r"|!+\s*Interrupted:)"
-)
-
-
-def compact_verify_error(
-    stdout: str,
-    *,
-    max_lines_per_test: int = 15,
-    max_total_lines: int = 75,
-    fallback_tail: int = 45,
-) -> str:
-    """Summarize pytest FAILURES/ERRORS + summary keeping the start of each test, or fall back to tail."""
-    lines = normalize_newlines(stdout).splitlines()
-    if not lines:
-        return ""
-
-    sections: list[tuple[str, str, list[str]]] = []
-    cur_title = ""
-    cur_banner = ""
-    cur_body: list[str] = []
-
-    for line in lines:
-        bm = _PYTEST_BANNER_RE.match(line.strip())
-        if bm:
-            if cur_title:
-                sections.append((cur_title, cur_banner, cur_body))
-            cur_title = bm.group(1).strip().lower()
-            cur_banner = line
-            cur_body = []
-        elif cur_title:
-            cur_body.append(line)
-
-    if cur_title:
-        sections.append((cur_title, cur_banner, cur_body))
-
-    if not any(title in ("failures", "errors") for title, _, _ in sections):
-        return "\n".join(lines[-fallback_tail:])
-
-    detail_blocks: list[tuple[str, list[str]]] = []
-    summary_lines: list[str] = []
-    trailing_lines: list[str] = []
-
-    for idx, (title, banner, body) in enumerate(sections):
-        is_last = idx == len(sections) - 1
-        if title in ("failures", "errors"):
-            cur_item: list[str] = []
-            first_item = True
-            for ln in body:
-                if _PYTEST_ITEM_RE.match(ln.strip()):
-                    if cur_item:
-                        detail_blocks.append((banner if first_item else "", cur_item))
-                        first_item = False
-                    cur_item = [ln]
-                else:
-                    cur_item.append(ln)
-            if cur_item:
-                detail_blocks.append((banner if first_item else "", cur_item))
-        elif title == "short test summary info":
-            summary_lines.append(banner)
-            for ln in body:
-                if ln.strip():
-                    summary_lines.append(ln)
-        elif title == "warnings summary":
-            if is_last:
-                for ln in reversed(body):
-                    s = ln.strip()
-                    if not s or s.startswith("-- Docs:"):
-                        break
-                    trailing_lines.append(ln)
-                trailing_lines.reverse()
-        elif is_last:
-            summary_lines.append(banner)
-            for ln in body:
-                if ln.strip():
-                    summary_lines.append(ln)
-
-    summary_lines.extend(trailing_lines)
-    if not summary_lines and detail_blocks:
-        last_item = detail_blocks[-1][1]
-        pulled: list[str] = []
-        while last_item and (not last_item[-1].strip() or _PYTEST_FINAL_LINE_RE.match(last_item[-1].strip())):
-            popped = last_item.pop()
-            if popped.strip():
-                pulled.append(popped)
-        pulled.reverse()
-        summary_lines.extend(pulled)
-
-    if len(summary_lines) > 30:
-        summary_lines = [summary_lines[0], *summary_lines[-29:]]
-
-    budget_for_details = max(20, max_total_lines - len(summary_lines))
-
-    def _clip_item(item_lines: list[str], limit: int) -> list[str]:
-        trimmed = list(item_lines)
-        while trimmed and not trimmed[-1].strip():
-            trimmed.pop()
-        if len(trimmed) <= limit:
-            return trimmed
-        omitted = len(trimmed) - limit
-        return [*trimmed[:limit], f"... (+{omitted} строк)"]
-
-    rendered_details: list[str] = []
-    per_test_limit = max_lines_per_test
-    while True:
-        candidate: list[str] = []
-        omitted_tests = 0
-        for b_idx, (banner, item_lines) in enumerate(detail_blocks):
-            clipped = _clip_item(item_lines, per_test_limit)
-            block = ([banner] if banner else []) + clipped
-            if candidate and len(candidate) + len(block) > budget_for_details:
-                omitted_tests = len(detail_blocks) - b_idx
-                break
-            candidate.extend(block)
-        if omitted_tests == 0 or per_test_limit <= 6:
-            if omitted_tests > 0:
-                candidate.append(f"... (ещё {omitted_tests} тестов не поместились; см. summary ниже)")
-            rendered_details = candidate
-            break
-        per_test_limit = max(6, per_test_limit // 2)
-
-    result_lines = [*rendered_details, *summary_lines]
-    return "\n".join(result_lines) if result_lines else "\n".join(lines[-fallback_tail:])
-
-
 def _snapshot_sha_lines(repo_root: Path, undo_snapshot: Path | None) -> list[str]:
     if undo_snapshot is None:
         return []
@@ -1281,6 +1162,31 @@ def _sync_undo_snapshot_shas(repo_root: Path, snap_dir: Path, targets: list[str]
         pass
 
 
+def _send_verify_feedback(
+    cmd_label: str,
+    returncode: int,
+    short_err: str,
+    repo_root: Path,
+    undo_snapshot: Path | None,
+) -> None:
+    fence = fence_for_text(short_err)
+    sha_lines = _snapshot_sha_lines(repo_root, undo_snapshot)
+    sha_section = (
+        "Актуальные [sha:] затронутых файлов:\n" + "\n".join(sha_lines) + "\n"
+        if sha_lines
+        else ""
+    )
+    feedback = (
+        f"После применения патча проверка `{cmd_label}` упала (exit {returncode}).\n"
+        f"{sha_section}"
+        f"Исправь причину и верни ТОЛЬКО блоки FILE/SEARCH/REPLACE (или WRITE) "
+        f"внутри блока ```text (или ````text, если внутри есть ```):\n"
+        f"{fence}text\n{short_err}\n{fence}\n"
+    )
+    write_clipboard(feedback)
+    print("📋 Сжатый лог ошибки скопирован в буфер — вставьте в чат (Ctrl+V).", file=sys.stderr)
+
+
 def run_verify(
     repo_root: Path,
     verify_cmd: str | None,
@@ -1289,8 +1195,12 @@ def run_verify(
     undo_snapshot: Path | None = None,
 ) -> int:
     commands: list[tuple[str, list[str]]] = []
+    changed_py = collect_snapshot_py_files(repo_root, undo_snapshot)
+    will_run_pytest = False
+    ruff_exe: str | None = None
 
     if verify_cmd:
+        will_run_pytest = "pytest" in verify_cmd.lower()
         if os.name == "nt":
             commands.append((verify_cmd, ["cmd", "/c", verify_cmd]))
         else:
@@ -1307,41 +1217,44 @@ def run_verify(
     elif (repo_root / "pyproject.toml").is_file():
         pytest_exe = resolve_venv_bin(repo_root, "pytest")
         ruff_exe = resolve_venv_bin(repo_root, "ruff")
-        if ruff_exe and allow_autofix:
-            fix_targets: list[str] = ["."]
-            if undo_snapshot is not None:
-                fix_targets = []
-                try:
-                    snap_data = json.loads((undo_snapshot / UNDO_MANIFEST_NAME).read_text(encoding="utf-8"))
-                    for e in snap_data.get("entries", []):
-                        rp = e.get("rel_path") if isinstance(e, dict) else None
-                        if isinstance(rp, str) and rp.endswith(".py") and (repo_root / rp).is_file():
-                            fix_targets.append(rp)
-                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                    fix_targets = ["."]
-            if fix_targets:
-                print(f"🔧 Автоисправление: ruff check --fix {' '.join(fix_targets)}")
-                try:
-                    subprocess.run(
-                        [ruff_exe, "check", "--fix", *fix_targets],
-                        check=False,
-                        cwd=repo_root,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=60,
-                    )
-                except (subprocess.SubprocessError, OSError):
-                    pass
-                if undo_snapshot is not None and fix_targets != ["."]:
-                    _sync_undo_snapshot_shas(repo_root, undo_snapshot, fix_targets)
         if pytest_exe:
+            will_run_pytest = True
             commands.append(("pytest -q --tb=short", [pytest_exe, "-q", "--tb=short"]))
         if ruff_exe:
             commands.append(("ruff check .", [ruff_exe, "check", "."]))
+
+    if will_run_pytest and changed_py:
+        syntax_errors = check_python_syntax(repo_root, changed_py)
+        if syntax_errors:
+            short_err = "\n\n".join(syntax_errors)
+            print("❌ SyntaxError перед запуском pytest:", file=sys.stderr)
+            print(short_err, file=sys.stderr)
+            _send_verify_feedback("ast.parse", 1, short_err, repo_root, undo_snapshot)
+            return 1
+
+    if ruff_exe and allow_autofix:
+        fix_targets: list[str] = ["."]
+        if undo_snapshot is not None:
+            fix_targets = changed_py
+        if fix_targets:
+            print(f"🔧 Автоисправление: ruff check --fix {' '.join(fix_targets)}")
+            try:
+                subprocess.run(
+                    [ruff_exe, "check", "--fix", *fix_targets],
+                    check=False,
+                    cwd=repo_root,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=60,
+                )
+            except (subprocess.SubprocessError, OSError):
+                pass
+            if undo_snapshot is not None and fix_targets != ["."]:
+                _sync_undo_snapshot_shas(repo_root, undo_snapshot, fix_targets)
 
     if not commands:
         print("ℹ️  --verify: команды проверки не найдены (gradlew / pyproject.toml / --verify-cmd).")
@@ -1366,27 +1279,11 @@ def run_verify(
             print(f"❌ Verify не завершился ({cmd_label}): {exc}", file=sys.stderr)
             return 1
         if res.returncode != 0:
-            short_err = compact_verify_error(res.stdout)
+            short_err = compact_verify_error(res.stdout, repo_root=repo_root)
             print(f"❌ Verify упал (exit {res.returncode}):", file=sys.stderr)
             if short_err:
                 print(short_err, file=sys.stderr)
-
-            fence = fence_for_text(short_err)
-            sha_lines = _snapshot_sha_lines(repo_root, undo_snapshot)
-            sha_section = (
-                "Актуальные [sha:] затронутых файлов:\n" + "\n".join(sha_lines) + "\n"
-                if sha_lines
-                else ""
-            )
-            feedback = (
-                f"После применения патча проверка `{cmd_label}` упала (exit {res.returncode}).\n"
-                f"{sha_section}"
-                f"Исправь причину и верни ТОЛЬКО блоки FILE/SEARCH/REPLACE (или WRITE) "
-                f"внутри блока ```text (или ````text, если внутри есть ```):\n"
-                f"{fence}text\n{short_err}\n{fence}\n"
-            )
-            write_clipboard(feedback)
-            print("📋 Сжатый лог ошибки скопирован в буфер — вставьте в чат (Ctrl+V).", file=sys.stderr)
+            _send_verify_feedback(cmd_label, res.returncode, short_err, repo_root, undo_snapshot)
             return res.returncode
 
     print("✅ Verify: OK")
