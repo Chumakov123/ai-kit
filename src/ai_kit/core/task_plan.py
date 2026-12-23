@@ -284,7 +284,7 @@ def _parse_steps(lines: list[str]) -> tuple[TaskStep, ...]:
             )
 
         body_text = "\n".join(body_lines).rstrip()
-        raw_step = "\n".join([first_line, body_text]) if body_text else first_line
+        raw_step = f"{first_line}\n{body_text}" if body_text else first_line
         steps.append(
             TaskStep(
                 index=pos,

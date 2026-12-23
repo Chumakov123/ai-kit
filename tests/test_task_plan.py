@@ -189,7 +189,7 @@ def test_mark_step_done_preserves_crlf_lf_and_mixed_eols(tmp_path: Path) -> None
     assert marked is not None
     assert marked.index == 1
     assert task_file.read_bytes() == (
-        "## Шаги\r\n- [x] Шаг 1: один\r\n- [ ] Шаг 2: два\r\n".encode("utf-8")
+        "## Шаги\r\n- [x] Шаг 1: один\r\n- [ ] Шаг 2: два\r\n".encode()
     )
 
 
@@ -279,7 +279,7 @@ def test_archive_plan_moves_and_avoids_collisions(tmp_path: Path) -> None:
 
 
 def test_symlink_task_file_is_rejected(tmp_path: Path) -> None:
-    target = _write_bytes(tmp_path / "other.md", "- [ ] Шаг 1\n".encode("utf-8"))
+    target = _write_bytes(tmp_path / "other.md", "- [ ] Шаг 1\n".encode())
     link = tmp_path / ".ai" / "current-task.md"
     if not _make_symlink(link, target):
         pytest.skip("symlinks are not supported in this environment")
@@ -413,7 +413,7 @@ def test_read_current_task_completed_plan_does_not_leak_to_ctx_lazy_paths(
     task_file = tmp_path / ".ai" / "current-task.md"
     _write_bytes(
         task_file,
-        "# Задача: Завершено\n- [x] Обновить `src/stale.py`\n".encode("utf-8"),
+        "# Задача: Завершено\n- [x] Обновить `src/stale.py`\n".encode(),
     )
     paths_done, source_done = ctx_mod._infer_lazy_paths(tmp_path, "")
     assert "current-task.md" not in source_done
@@ -421,7 +421,7 @@ def test_read_current_task_completed_plan_does_not_leak_to_ctx_lazy_paths(
 
     _write_bytes(
         task_file,
-        "# Задача: Активно\n- [ ] Обновить `src/stale.py`\n".encode("utf-8"),
+        "# Задача: Активно\n- [ ] Обновить `src/stale.py`\n".encode(),
     )
     paths_active, source_active = ctx_mod._infer_lazy_paths(tmp_path, "")
     assert "current-task.md" in source_active
