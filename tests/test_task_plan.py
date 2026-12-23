@@ -1,0 +1,344 @@
+from __future__ import annotations
+
+import os
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+from ai_kit.core.task_plan import (
+    archive_plan,
+    extract_step_paths,
+    load_task_plan,
+    mark_plan_step_done,
+    mark_step_done,
+    parse_task_plan,
+    render_active_step,
+)
+
+
+def _write_bytes(path: Path, data: bytes) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def _make_symlink(link: Path, target: Path) -> bool:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError):
+        return False
+    return True
+
+
+def test_empty_and_missing_plan_are_quiet(tmp_path: Path) -> None:
+    empty = parse_task_plan("")
+    assert not empty.has_checklist
+    assert not empty.is_completed
+    assert empty.active_step is None
+    assert render_active_step(empty) == ""
+
+    ws = parse_task_plan("   \r\n\t\n")
+    assert not ws.has_checklist
+    assert not ws.is_completed
+    assert render_active_step(ws) == ""
+
+    assert load_task_plan(tmp_path) is None
+    assert mark_plan_step_done(tmp_path) is None
+    assert archive_plan(tmp_path) is None
+
+    _write_bytes(tmp_path / ".ai" / "current-task.md", b"   \n")
+    assert load_task_plan(tmp_path) is None
+
+
+def test_legacy_plan_without_checklist(tmp_path: Path) -> None:
+    text = "# Задача: Старый план\n\n## Цель\nСделать фичу.\n\n1. Первый пункт\n2. Второй пункт\n"
+    plan = parse_task_plan(text)
+    assert not plan.has_checklist
+    assert not plan.is_completed
+    assert plan.total_steps == 0
+    assert plan.active_step is None
+    assert render_active_step(plan) == text.strip()
+    assert mark_step_done(text) == text
+
+    _write_bytes(tmp_path / ".ai" / "current-task.md", text.encode("utf-8"))
+    assert mark_plan_step_done(tmp_path) is None
+
+
+def test_parse_checklist_with_indented_body_and_code_fences() -> None:
+    text = (
+        "# Задача: План\n"
+        "\n"
+        "## Цель\n"
+        "Автоматизировать цикл.\n"
+        "\n"
+        "## Ограничения и edge-cases\n"
+        "- Pure Python stdlib.\n"
+        "- Без новых зависимостей.\n"
+        "\n"
+        "Пример в коде:\n"
+        "```markdown\n"
+        "- [ ] Фейковый шаг внутри блока кода\n"
+        "```\n"
+        "\n"
+        "## Шаги (вертикальные срезы)\n"
+        "- [x] Шаг 1: Подготовка\n"
+        "  - деталь 1\n"
+        "- [ ] Шаг 2: Реализация\n"
+        "  Первая строка тела\n"
+        "\n"
+        "  ```python\n"
+        "  x = 1\n"
+        "  ```\n"
+        "  - [ ] подпункт внутри шага 2\n"
+        "* [X] Шаг 3: Проверка\n"
+        "- [ ] Шаг 4: Финал\n"
+        "\n"
+        "## Примечания\n"
+        "Не должно попасть в тело шага 4.\n"
+    )
+    plan = parse_task_plan(text)
+    assert plan.has_checklist
+    assert not plan.is_completed
+    assert plan.total_steps == 4
+    assert plan.completed_steps == 2
+    assert plan.title == "Задача: План"
+    assert plan.goal == "Автоматизировать цикл."
+    assert "- Pure Python stdlib." in plan.constraints
+    assert "- Без новых зависимостей." in plan.constraints
+
+    active = plan.active_step
+    assert active is not None
+    assert active.index == 2
+    assert active.title == "Шаг 2: Реализация"
+    assert "Первая строка тела" in active.body
+    assert "x = 1" in active.body
+    assert "подпункт внутри шага 2" in active.body
+    assert "Примечания" not in plan.steps[3].body
+
+
+def test_completed_plan_is_ignored_in_render() -> None:
+    text = "## Шаги\n- [x] Шаг 1\n- [X] Шаг 2\n"
+    plan = parse_task_plan(text)
+    assert plan.has_checklist
+    assert plan.is_completed
+    assert plan.active_step is None
+    assert render_active_step(plan) == ""
+
+
+def test_render_active_step_omits_completed_and_future_steps() -> None:
+    text = (
+        "# Задача: Тест\n\n"
+        "## Цель\nКраткая цель.\n\n"
+        "## Ограничения и edge-cases\n- Без внешних CLI.\n\n"
+        "## Шаги\n"
+        "- [x] Шаг 1: Секрет первого шага\n"
+        "- [ ] Шаг 2: Активная работа\n"
+        "  Деталь второго шага\n"
+        "- [ ] Шаг 3: Будущая работа\n"
+    )
+    rendered = render_active_step(parse_task_plan(text))
+    assert "# Задача: Тест" in rendered
+    assert "Краткая цель." in rendered
+    assert "Без внешних CLI." in rendered
+    assert "Шаг 2 из 3" in rendered
+    assert "Шаг 2: Активная работа" in rendered
+    assert "Деталь второго шага" in rendered
+    assert "Секрет первого шага" not in rendered
+    assert "Будущая работа" not in rendered
+
+
+def test_render_active_step_clips_when_limits_provided() -> None:
+    text = (
+        "## Цель\n" + ("строка цели\n" * 10) + "\n"
+        "## Ограничения\n" + ("ограничение\n" * 10) + "\n"
+        "## Шаги\n- [ ] Шаг 1\n"
+    )
+    rendered = render_active_step(
+        parse_task_plan(text),
+        max_goal_chars=30,
+        max_constraints_chars=30,
+    )
+    assert "..." in rendered
+    assert "Шаг 1 из 1" in rendered
+
+
+def test_render_active_step_reports_out_of_order_completion() -> None:
+    text = "## Шаги\n- [ ] Шаг 1\n- [x] Шаг 2\n- [ ] Шаг 3\n"
+    rendered = render_active_step(parse_task_plan(text))
+    assert "Шаг 1 из 3 (выполнено: 1/3)" in rendered
+
+
+def test_mark_step_done_preserves_crlf_lf_and_mixed_eols(tmp_path: Path) -> None:
+    crlf_text = "## Шаги\r\n- [ ] Шаг 1: один\r\n- [ ] Шаг 2: два\r\n"
+    updated_crlf = mark_step_done(crlf_text)
+    assert updated_crlf == "## Шаги\r\n- [x] Шаг 1: один\r\n- [ ] Шаг 2: два\r\n"
+
+    mixed = "## Шаги\r\n- [ ] Шаг 1\n  тело\r\n- [ ] Шаг 2"
+    updated_mixed = mark_step_done(mixed, step_index=2)
+    assert updated_mixed == "## Шаги\r\n- [ ] Шаг 1\n  тело\r\n- [x] Шаг 2"
+
+    # Already checked / out of range -> no-op
+    assert mark_step_done(updated_mixed, step_index=2) == updated_mixed
+    assert mark_step_done(updated_mixed, step_index=99) == updated_mixed
+
+    task_file = _write_bytes(tmp_path / ".ai" / "current-task.md", crlf_text.encode("utf-8"))
+    marked = mark_plan_step_done(tmp_path)
+    assert marked is not None
+    assert marked.index == 1
+    assert task_file.read_bytes() == (
+        "## Шаги\r\n- [x] Шаг 1: один\r\n- [ ] Шаг 2: два\r\n".encode("utf-8")
+    )
+
+
+def test_load_and_mark_handle_invalid_utf8_with_replace(tmp_path: Path) -> None:
+    raw = b"## \xd0\xa8\xd0\xb0\xd0\xb3\xd0\xb8\r\n- [ ] bad \xff byte\r\n"
+    task_file = _write_bytes(tmp_path / ".ai" / "current-task.md", raw)
+    plan = load_task_plan(tmp_path)
+    assert plan is not None
+    assert "\ufffd" in plan.raw_text
+    assert plan.has_checklist
+
+    marked = mark_plan_step_done(tmp_path)
+    assert marked is not None
+    saved = task_file.read_bytes().decode("utf-8")
+    assert "- [x] bad \ufffd byte\r\n" in saved
+
+
+def test_extract_step_paths_existing_missing_and_security(tmp_path: Path) -> None:
+    _write_bytes(tmp_path / "src" / "app.py", b"print('hi')\n")
+    _write_bytes(tmp_path / "tests" / "test_app.py", b"def test_ok(): pass\n")
+    _write_bytes(tmp_path / "README.md", b"# Repo\n")
+    _write_bytes(tmp_path / "docs" / "my notes.md", b"notes\n")
+    _write_bytes(tmp_path / ".env", b"SECRET=1\n")
+    _write_bytes(tmp_path / ".git" / "config", b"[core]\n")
+    _write_bytes(tmp_path / "ignored" / "skip.py", b"# skip\n")
+    (tmp_path / "empty_dir").mkdir()
+
+    outside = tmp_path.parent / f"{tmp_path.name}_outside.py"
+    _write_bytes(outside, b"secret\n")
+    sym_file = tmp_path / "src" / "link.py"
+    has_symlink = _make_symlink(sym_file, outside)
+
+    step_text = (
+        "- [ ] Обновить `src\\app.py:10-20`, `./tests/test_app.py:5`, "
+        "[readme](README.md#top) и `docs/my notes.md`.\n"
+        "  Проверить `pytest -q tests/test_app.py`.\n"
+        "  Создать `src/core/new_mod.py` и `helper.py`.\n"
+        "  Игнорировать: https://example.com/a/b.py, http://x.test/c.py, "
+        "mailto:a@b.com, git@github.com:org/repo.git, "
+        "../outside.py, src/../../etc/passwd, /etc/passwd, C:\\Windows\\win.ini, "
+        ".env, .git/config, ignored/skip.py, src/link.py, empty_dir, "
+        ".ai/archive/<YYYYMMDD-HHMMSS>.md, tests/test_*.py, self.steps, 3.11.\n"
+        "  Повтор `src/app.py` и `src/core/new_mod.py`.\n"
+    )
+    res = extract_step_paths(step_text, tmp_path, ignore_pattern="ignored/**")
+
+    assert res.existing == (
+        "src/app.py",
+        "tests/test_app.py",
+        "README.md",
+        "docs/my notes.md",
+    )
+    assert res.missing == (
+        "src/core/new_mod.py",
+        "helper.py",
+    )
+    if has_symlink:
+        assert "src/link.py" not in res.existing
+        assert "src/link.py" not in res.missing
+    if outside.exists():
+        outside.unlink()
+
+
+def test_archive_plan_moves_and_avoids_collisions(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 23, 11, 26, 0)
+    task_file = tmp_path / ".ai" / "current-task.md"
+
+    first_bytes = b"- [x] \xd0\xa8\xd0\xb0\xd0\xb3 1\r\n"
+    _write_bytes(task_file, first_bytes)
+    arch1 = archive_plan(tmp_path, now=now)
+    assert arch1 == tmp_path / ".ai" / "archive" / "20261223-112600.md"
+    assert arch1.read_bytes() == first_bytes
+    assert not task_file.exists()
+
+    second_bytes = b"- [x] second\n"
+    _write_bytes(task_file, second_bytes)
+    arch2 = archive_plan(tmp_path, now=now)
+    assert arch2 == tmp_path / ".ai" / "archive" / "20261223-112600-2.md"
+    assert arch2.read_bytes() == second_bytes
+    assert arch1.read_bytes() == first_bytes
+
+    third_bytes = b"- [x] third\n"
+    _write_bytes(task_file, third_bytes)
+    arch3 = archive_plan(tmp_path, now=now)
+    assert arch3 == tmp_path / ".ai" / "archive" / "20261223-112600-3.md"
+    assert arch3.read_bytes() == third_bytes
+
+
+def test_symlink_task_file_is_rejected(tmp_path: Path) -> None:
+    target = _write_bytes(tmp_path / "other.md", "- [ ] Шаг 1\n".encode("utf-8"))
+    link = tmp_path / ".ai" / "current-task.md"
+    if not _make_symlink(link, target):
+        pytest.skip("symlinks are not supported in this environment")
+
+    assert load_task_plan(tmp_path) is None
+    assert mark_plan_step_done(tmp_path) is None
+    assert archive_plan(tmp_path) is None
+    assert target.exists()
+
+
+def test_utf8_bom_heading_checkbox_and_preserve(tmp_path: Path) -> None:
+    text = "\ufeff# Задача: BOM\r\n- [ ] Шаг 1\r\n- [ ] Шаг 2\r\n"
+    plan = parse_task_plan(text)
+    assert plan.title == "Задача: BOM"
+    assert plan.total_steps == 2
+
+    bom_first = "\ufeff- [ ] Шаг 1\r\n- [ ] Шаг 2\r\n"
+    parsed_first = parse_task_plan(bom_first)
+    assert parsed_first.has_checklist
+    assert parsed_first.total_steps == 2
+    assert mark_step_done(bom_first) == "\ufeff- [x] Шаг 1\r\n- [ ] Шаг 2\r\n"
+
+    bom_blank = "\ufeff   \r\n"
+    assert not parse_task_plan(bom_blank).has_checklist
+    assert render_active_step(parse_task_plan(bom_blank)) == ""
+    _write_bytes(tmp_path / ".ai" / "current-task.md", bom_blank.encode("utf-8"))
+    assert load_task_plan(tmp_path) is None
+
+
+def test_extract_step_paths_ignores_links_in_backticks_and_oserror(tmp_path: Path) -> None:
+    _write_bytes(tmp_path / "src" / "app.py", b"print('hi')\n")
+    long_token = "a/" + ("x" * 300) + ".py"
+    step_text = (
+        "- [ ] Не трогать `[doc](docs/fake.md)` и обновить `routes/[id](modal)/page.ts`, "
+        f"[app](src/app.py#top), {long_token}.\n"
+    )
+    res = extract_step_paths(step_text, tmp_path)
+    assert res.existing == ("src/app.py",)
+    assert "docs/fake.md" not in res.missing
+    assert "docs/fake.md" not in res.existing
+    assert "routes/[id](modal)/page.ts" in res.missing
+
+
+def test_archive_plan_returns_none_when_open_and_unlink_fail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task_file = _write_bytes(tmp_path / ".ai" / "current-task.md", b"- [x] done\n")
+    real_open = Path.open
+
+    def fake_open(self: Path, mode: str = "r", *args, **kwargs):
+        if mode == "xb":
+            raise PermissionError("denied")
+        return real_open(self, mode, *args, **kwargs)
+
+    def fake_unlink(self: Path, missing_ok: bool = False) -> None:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(Path, "open", fake_open)
+    monkeypatch.setattr(Path, "unlink", fake_unlink)
+
+    assert archive_plan(tmp_path) is None
+    assert task_file.exists()
