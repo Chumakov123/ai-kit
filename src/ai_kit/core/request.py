@@ -44,6 +44,9 @@ SINGLE_LINE_AFTER = 25
 MAX_GLOB_RESULTS = 60
 MAX_GREP_RESULTS = 40
 MAX_GREP_LINE_LEN = 200
+GREP_CONTEXT_MAX_MATCHES = 5
+GREP_CONTEXT_MAX_FILES = 3
+GREP_CONTEXT_RADIUS = 2
 MAX_TEST_OUTPUT_LINES = 45
 
 
@@ -288,6 +291,98 @@ def _exec_glob(repo_root: Path, op: RequestOp, ignore_pattern: str) -> str:
     return f"## GLOB: {op.arg} ({len(hits)} найдено)\n{_code_fence(body, 'text')}{note}"
 
 
+def _merge_line_ranges(line_nos: list[int], total: int, radius: int) -> list[tuple[int, int]]:
+    ranges: list[tuple[int, int]] = []
+    for ln in sorted(set(line_nos)):
+        start = max(1, ln - radius)
+        end = min(total, ln + radius)
+        if start > end:
+            continue
+        if ranges and start <= ranges[-1][1] + 1:
+            ranges[-1] = (ranges[-1][0], max(ranges[-1][1], end))
+        else:
+            ranges.append((start, end))
+    return ranges
+
+
+def _build_grep_context_lines(
+    repo_root: Path,
+    matches_by_file: dict[str, list[int]],
+    raw_by_file: dict[str, list[str]],
+    ignore_pattern: str,
+) -> tuple[list[str], bool, int]:
+    out_lines: list[str] = []
+    used_context = False
+    match_count = 0
+
+    for fpath, line_nos in matches_by_file.items():
+        resolved = safe_resolve_repo_path(repo_root, fpath, reject_symlinks=True)
+        if resolved is None:
+            continue
+        target, posix_rel = resolved
+        rel = posix_rel.as_posix()
+        if is_ignored_repo_path(rel, ignore_pattern):
+            continue
+
+        raw_lines = raw_by_file.get(fpath, [])
+        if not target.is_file():
+            if raw_lines:
+                if out_lines:
+                    out_lines.append("--")
+                out_lines.extend(raw_lines)
+                match_count += len(raw_lines)
+            continue
+
+        try:
+            raw = normalize_newlines(target.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            if raw_lines:
+                if out_lines:
+                    out_lines.append("--")
+                out_lines.extend(raw_lines)
+                match_count += len(raw_lines)
+            continue
+
+        if "\x00" in raw:
+            if raw_lines:
+                if out_lines:
+                    out_lines.append("--")
+                out_lines.extend(raw_lines)
+                match_count += len(raw_lines)
+            continue
+
+        file_lines = raw.splitlines()
+        ranges = _merge_line_ranges(line_nos, len(file_lines), GREP_CONTEXT_RADIUS)
+        if not ranges:
+            if raw_lines:
+                if out_lines:
+                    out_lines.append("--")
+                out_lines.extend(raw_lines)
+                match_count += len(raw_lines)
+            continue
+
+        match_set = set(line_nos)
+        block_lines: list[str] = []
+        for r_idx, (start, end) in enumerate(ranges):
+            if r_idx > 0:
+                block_lines.append("--")
+            for idx in range(start, end + 1):
+                sep = ":" if idx in match_set else "-"
+                entry = f"{rel}{sep}{idx}{sep}{file_lines[idx - 1]}"
+                if len(entry) > MAX_GREP_LINE_LEN:
+                    entry = entry[: MAX_GREP_LINE_LEN - 3] + "..."
+                block_lines.append(entry)
+
+        if block_lines:
+            if out_lines:
+                out_lines.append("--")
+            out_lines.extend(block_lines)
+            used_context = True
+            match_count += len(raw_lines)
+
+    return out_lines, used_context, match_count
+
+
 def _exec_grep(repo_root: Path, op: RequestOp, ignore_pattern: str) -> str:
     cmd = ["git", "-C", str(repo_root), "grep", "--untracked", "-n", "-I", "-E", "-e", op.arg]
     if op.scope:
@@ -329,19 +424,45 @@ def _exec_grep(repo_root: Path, op: RequestOp, ignore_pattern: str) -> str:
         return f"## GREP: {op.arg}\nОшибка шаблона: {err}"
 
     filtered: list[str] = []
+    matches_by_file: dict[str, list[int]] = {}
+    raw_by_file: dict[str, list[str]] = {}
+    parsed_matches = 0
     for raw_line in res.stdout.splitlines():
         if ":" not in raw_line:
             continue
-        fpath = raw_line.split(":", 1)[0]
+        parts = raw_line.split(":", 2)
+        fpath = parts[0]
         if is_ignored_repo_path(fpath, ignore_pattern):
             continue
         if len(raw_line) > MAX_GREP_LINE_LEN:
             raw_line = raw_line[: MAX_GREP_LINE_LEN - 3] + "..."
         filtered.append(raw_line)
+        if len(parts) == 3 and parts[1].isdigit():
+            line_no = int(parts[1])
+            if line_no >= 1:
+                matches_by_file.setdefault(fpath, []).append(line_no)
+                raw_by_file.setdefault(fpath, []).append(raw_line)
+                parsed_matches += 1
 
     label = f"{op.arg} | {op.scope}" if op.scope else op.arg
     if not filtered:
         return f"## GREP: {label}\nСовпадений не найдено."
+
+    if (
+        1 <= len(filtered) <= GREP_CONTEXT_MAX_MATCHES
+        and parsed_matches == len(filtered)
+        and 1 <= len(matches_by_file) <= GREP_CONTEXT_MAX_FILES
+    ):
+        ctx_lines, used_context, match_count = _build_grep_context_lines(
+            repo_root, matches_by_file, raw_by_file, ignore_pattern
+        )
+        if not ctx_lines:
+            return f"## GREP: {label}\nСовпадений не найдено."
+        ctx_note = f", контекст ±{GREP_CONTEXT_RADIUS}" if used_context else ""
+        return (
+            f"## GREP: {label} ({match_count} совпадений{ctx_note})\n"
+            f"{_code_fence(chr(10).join(ctx_lines), 'text')}"
+        )
 
     shown = filtered[:MAX_GREP_RESULTS]
     note = ""

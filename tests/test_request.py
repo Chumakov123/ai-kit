@@ -4,6 +4,8 @@ import subprocess
 import textwrap
 from pathlib import Path
 
+import pytest
+
 from ai_kit.commands.apply import apply_patch_text
 from ai_kit.commands.ctx import _strip_repomix_preamble, builtin_prompt
 from ai_kit.core.android import is_ignored_repo_path, match_repo_glob
@@ -16,7 +18,12 @@ from ai_kit.core.contracts import (
 )
 from ai_kit.core.git_repo import norm_sha8, safe_resolve_repo_path
 from ai_kit.core.packer import pack_files_markdown
-from ai_kit.core.request import execute_request_text, parse_request_ops
+from ai_kit.core.request import (
+    MAX_GREP_LINE_LEN,
+    _build_grep_context_lines,
+    execute_request_text,
+    parse_request_ops,
+)
 
 
 def _init_git_repo(tmp_path: Path) -> Path:
@@ -286,3 +293,116 @@ def test_execute_request_clips_first_block_preserving_4tick_fence(tmp_path: Path
     assert rc == 0
     assert "````markdown\n" in resp
     assert "\n````\n\n> Обрезано по бюджету ~300 токенов." in resp
+
+
+def test_execute_request_grep_context_and_window_merge(tmp_path: Path, monkeypatch) -> None:
+    repo = _init_git_repo(tmp_path)
+    (repo / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    lines = [f"line_{i} = {i}" for i in range(1, 16)]
+    lines[1] = f"ctx_long = '{'z' * 240}'"
+    lines[2] = "target_sym = 3"
+    lines[5] = "target_sym = 6"
+    lines[12] = "target_sym = 13"
+    (repo / "merged.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _commit_all(repo)
+
+    monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
+    rc, resp = execute_request_text("<<<<<<< REQUEST\nGREP: target_sym\n>>>>>>> END\n", repo)
+    assert rc == 0
+    assert "(3 совпадений, контекст ±2)" in resp
+    assert "merged.py-1-line_1 = 1" in resp
+    assert "merged.py:3:target_sym = 3" in resp
+    assert "merged.py-4-line_4 = 4" in resp
+    assert "merged.py-5-line_5 = 5" in resp
+    assert "merged.py:6:target_sym = 6" in resp
+    assert "merged.py-8-line_8 = 8" in resp
+    assert "merged.py-9-" not in resp
+    assert "merged.py-10-" not in resp
+    assert "\n--\nmerged.py-11-line_11 = 11" in resp
+    assert "merged.py:13:target_sym = 13" in resp
+    assert "merged.py-15-line_15 = 15" in resp
+    assert resp.count("merged.py-4-line_4 = 4") == 1
+    ctx_long_line = next(ln for ln in resp.splitlines() if ln.startswith("merged.py-2-"))
+    assert len(ctx_long_line) <= MAX_GREP_LINE_LEN
+    assert ctx_long_line.endswith("...")
+
+
+def test_execute_request_grep_no_context_when_many_matches_or_files(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repo = _init_git_repo(tmp_path)
+    (repo / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    many_lines = []
+    for i in range(6):
+        many_lines.extend([f"before_{i} = {i}", f"hit_many = {i}", f"after_{i} = {i}"])
+    (repo / "many.py").write_text("\n".join(many_lines) + "\n", encoding="utf-8")
+    for i in range(4):
+        (repo / f"f{i}.py").write_text(f"ctx_a = {i}\nhit_files = {i}\nctx_b = {i}\n", encoding="utf-8")
+    _commit_all(repo)
+
+    monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
+    req = textwrap.dedent("""\
+    <<<<<<< REQUEST
+    GREP: hit_many
+    GREP: hit_files
+    >>>>>>> END
+    """)
+    rc, resp = execute_request_text(req, repo)
+    assert rc == 0
+    assert "контекст ±2" not in resp
+    assert "(6 совпадений)" in resp
+    assert "before_0" not in resp
+    assert "after_0" not in resp
+    assert "(4 совпадений)" in resp
+    assert "ctx_a" not in resp
+    assert "ctx_b" not in resp
+
+
+def test_execute_request_grep_context_filters_ignore_secrets_and_symlinks(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    repo = _init_git_repo(repo_dir)
+    (repo / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    (repo / "app.py").write_text(
+        "top = 1\n"
+        'SECRET_NEAR = "AKIA1234567890ABCDEF"\n'
+        "needle_token = 42\n"
+        "bottom = 2\n",
+        encoding="utf-8",
+    )
+    (repo / ".env").write_text("needle_token=hidden\n", encoding="utf-8")
+    _commit_all(repo)
+
+    monkeypatch.setattr("ai_kit.core.secrets.shutil.which", lambda _name: None)
+    req = "<<<<<<< REQUEST\nGREP: needle_token\n>>>>>>> END\n"
+    rc_blocked, resp_blocked = execute_request_text(req, repo, allow_secrets=False)
+    assert rc_blocked == 2
+    assert resp_blocked == ""
+
+    rc_allowed, resp_allowed = execute_request_text(req, repo, allow_secrets=True)
+    assert rc_allowed == 0
+    assert "(1 совпадений, контекст ±2)" in resp_allowed
+    assert "app.py:3:needle_token = 42" in resp_allowed
+    assert "app.py-2-SECRET_NEAR" in resp_allowed
+    assert ".env" not in resp_allowed
+    assert "hidden" not in resp_allowed
+
+    outside = tmp_path / "outside.py"
+    outside.write_text("outside_secret_line = 999\n", encoding="utf-8")
+    link = repo / "link.py"
+    try:
+        link.symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+
+    ctx_lines, used_ctx, count = _build_grep_context_lines(
+        repo,
+        {"link.py": [1]},
+        {"link.py": ["link.py:1:outside_secret_line = 999"]},
+        "",
+    )
+    assert ctx_lines == []
+    assert not used_ctx
+    assert count == 0
