@@ -18,10 +18,12 @@ from ai_kit.core.contracts import (
     WRITE_BLOCK_INSTRUCTIONS,
 )
 from ai_kit.core.git_repo import (
+    find_module_root,
     find_repo_root,
     format_sha_block,
     git_ls_files,
     run_git,
+    safe_resolve_repo_path,
     walk_repo_files,
 )
 from ai_kit.core.packer import pack_files_markdown
@@ -222,6 +224,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="For plan mode: generate .ai/current-task.md immediately without Q&A",
     )
     p.add_argument("--no-task", action="store_true", help="Do not attach .ai/current-task.md")
+    p.add_argument(
+        "--last",
+        action="store_true",
+        help="Select files from the last commit (HEAD) plus paired tests",
+    )
     p.add_argument("--diff", action="store_true", help="Include working tree git diff")
     p.add_argument("--line-numbers", action="store_true", help="Show line numbers in packed files")
     p.add_argument("--doc", action="append", default=[], dest="doc_libs", help="Fetch docs via ctx7 CLI (repeatable)")
@@ -305,57 +312,172 @@ def _strip_repomix_preamble(packed: str, *, compressed: bool = False) -> str:
     return cleaned
 
 
-def _infer_lazy_paths(repo_root: Path, ignore_pattern: str, limit: int = 8) -> tuple[list[str], str]:
+def _add_candidate(
+    resolved_root: Path,
+    raw_rel: str,
+    candidates: list[str],
+    ignore_pattern: str,
+) -> bool:
+    resolved = safe_resolve_repo_path(resolved_root, raw_rel, reject_symlinks=True)
+    if resolved is None:
+        return False
+    target, posix_rel = resolved
+    rel = posix_rel.as_posix()
+    if not target.is_file() or is_ignored_repo_path(rel, ignore_pattern) or rel in candidates:
+        return False
+    candidates.append(rel)
+    return True
+
+
+def _find_paired_tests(
+    repo_root: Path,
+    rel_path: str,
+    ignore_pattern: str = "",
+) -> list[str]:
+    resolved_root = repo_root.resolve()
+    norm = rel_path.replace("\\", "/")
+    p_rel = Path(norm)
+    paired: list[Path] = []
+
+    if norm.endswith(".py"):
+        if (
+            p_rel.name == "__init__.py"
+            or p_rel.name.startswith("test_")
+            or norm.startswith("tests/")
+            or "/tests/" in norm
+        ):
+            return []
+        tests_dir = resolved_root / "tests"
+        if not tests_dir.is_dir() or tests_dir.is_symlink():
+            return []
+        stem = p_rel.stem
+        paired = sorted(tests_dir.glob(f"**/test_{stem}.py"))
+    elif norm.endswith(".kt"):
+        if (
+            norm.startswith(("src/test/", "src/androidTest/"))
+            or "/src/test/" in norm
+            or "/src/androidTest/" in norm
+            or p_rel.stem.endswith(("Test", "Tests"))
+        ):
+            return []
+        stem = p_rel.stem
+        mod_root = find_module_root(resolved_root, norm)
+        paired = list(mod_root.glob(f"src/test/**/{stem}Test*.kt"))
+        if not paired:
+            paired = list(resolved_root.glob(f"**/src/test/**/{stem}Test*.kt"))
+        paired.sort(
+            key=lambda p: (
+                0 if p.name == f"{stem}Test.kt" else (1 if p.name == f"{stem}Tests.kt" else 2),
+                p.as_posix(),
+            )
+        )
+
+    result: list[str] = []
+    for cand in paired:
+        try:
+            raw_rel = cand.relative_to(resolved_root).as_posix()
+        except ValueError:
+            continue
+        resolved = safe_resolve_repo_path(resolved_root, raw_rel, reject_symlinks=True)
+        if resolved is None:
+            continue
+        target, posix_rel = resolved
+        cand_rel = posix_rel.as_posix()
+        if not target.is_file() or is_ignored_repo_path(cand_rel, ignore_pattern):
+            continue
+        if cand_rel not in result:
+            result.append(cand_rel)
+    return result
+
+
+def _infer_lazy_paths(repo_root: Path, ignore_pattern: str, limit: int = 12) -> tuple[list[str], str]:
     resolved_root = repo_root.resolve()
     candidates: list[str] = []
     sources: list[str] = []
 
     task_text = read_current_task(resolved_root)
     if task_text:
+        task_added = False
         for raw_hit in re.findall(r"`([^`\s]+)`", task_text):
             cleaned = raw_hit.strip().split(":", 1)[0].replace("\\", "/")
             if not cleaned or ".." in cleaned.split("/") or cleaned.startswith("/"):
                 continue
-            cand = (resolved_root / cleaned).resolve()
-            if cand.is_relative_to(resolved_root) and cand.is_file():
-                rel = cand.relative_to(resolved_root).as_posix()
-                if not is_ignored_repo_path(rel, ignore_pattern) and rel not in candidates:
-                    candidates.append(rel)
-        if candidates:
+            if _add_candidate(resolved_root, cleaned, candidates, ignore_pattern):
+                task_added = True
+                if len(candidates) >= limit:
+                    break
+        if task_added:
             sources.append("current-task.md")
 
-    dirty_raw = run_git(repo_root, ["diff", "--relative", "--name-only"])
-    cached_raw = run_git(repo_root, ["diff", "--cached", "--relative", "--name-only"])
-    dirty_added = False
-    for raw_f in [*dirty_raw.splitlines(), *cached_raw.splitlines()]:
-        rel = raw_f.strip()
-        if (
-            rel
-            and (resolved_root / rel).is_file()
-            and not is_ignored_repo_path(rel, ignore_pattern)
-            and rel not in candidates
-        ):
-            candidates.append(rel)
-            dirty_added = True
-    if dirty_added:
-        sources.append("git diff")
+    if len(candidates) < limit:
+        dirty_raw = run_git(resolved_root, ["diff", "--relative", "--name-only"])
+        cached_raw = run_git(resolved_root, ["diff", "--cached", "--relative", "--name-only"])
+        dirty_added = False
+        for raw_f in [*dirty_raw.splitlines(), *cached_raw.splitlines()]:
+            if _add_candidate(resolved_root, raw_f, candidates, ignore_pattern):
+                dirty_added = True
+                if len(candidates) >= limit:
+                    break
+        if dirty_added:
+            sources.append("git diff")
 
-    if candidates:
-        return candidates[:limit], "+".join(sources)
+    if len(candidates) < limit:
+        untracked_raw = run_git(
+            resolved_root,
+            ["ls-files", "--others", "--exclude-standard"],
+            timeout=10,
+        )
+        untracked_added = False
+        for raw_f in untracked_raw.splitlines():
+            if _add_candidate(resolved_root, raw_f, candidates, ignore_pattern):
+                untracked_added = True
+                if len(candidates) >= limit:
+                    break
+        if untracked_added:
+            sources.append("untracked")
 
-    recent_raw = run_git(repo_root, ["log", "-n", "10", "--relative", "--name-only", "--pretty=format:"])
-    for raw_f in recent_raw.splitlines():
-        rel = raw_f.strip()
-        if (
-            rel
-            and (resolved_root / rel).is_file()
-            and not is_ignored_repo_path(rel, ignore_pattern)
-            and rel not in candidates
-        ):
-            candidates.append(rel)
+    if not candidates:
+        recent_raw = run_git(
+            resolved_root,
+            ["log", "-n", "10", "--relative", "--name-only", "--pretty=format:"],
+        )
+        for raw_f in recent_raw.splitlines():
+            if _add_candidate(resolved_root, raw_f, candidates, ignore_pattern) and len(candidates) >= limit:
+                break
+        if candidates:
+            sources.append("git log")
+
+    if candidates and len(candidates) < limit:
+        primary = list(candidates)
+        for rel in primary:
+            for test_rel in _find_paired_tests(resolved_root, rel, ignore_pattern):
+                if test_rel not in candidates:
+                    candidates.append(test_rel)
+                    if len(candidates) >= limit:
+                        break
             if len(candidates) >= limit:
                 break
-    return candidates, "git log" if candidates else ""
+
+    return candidates[:limit], "+".join(sources)
+
+
+def _collect_last_commit_paths(repo_root: Path, ignore_pattern: str) -> list[str]:
+    resolved_root = repo_root.resolve()
+    raw = run_git(
+        resolved_root,
+        ["log", "-n", "1", "-m", "--first-parent", "--relative", "--name-only", "--pretty=format:", "HEAD"],
+        timeout=10,
+    )
+    if not raw:
+        return []
+    files: list[str] = []
+    for line in raw.splitlines():
+        _add_candidate(resolved_root, line, files, ignore_pattern)
+    for rel in list(files):
+        for test_rel in _find_paired_tests(resolved_root, rel, ignore_pattern):
+            if test_rel not in files:
+                files.append(test_rel)
+    return files
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -417,7 +539,24 @@ def main(argv: list[str] | None = None) -> int:
     use_stdin_mode = False
     stdin_file_list: list[str] = []
 
-    if not paths:
+    if args.last:
+        if not git_root:
+            print("❌ Флаг --last требует git-репозиторий.", file=sys.stderr)
+            return 1
+        if paths:
+            print("❌ Нельзя использовать --last вместе с явными путями.", file=sys.stderr)
+            return 2
+        last_files = _collect_last_commit_paths(repo_root, ignore_pattern)
+        if not last_files:
+            print("❌ В последнем коммите (HEAD) не найдено подходящих файлов.", file=sys.stderr)
+            return 1
+        print(
+            f"ℹ️  Файлы последнего коммита (HEAD): {', '.join(last_files)}",
+            file=sys.stderr,
+        )
+        stdin_file_list = last_files
+        use_stdin_mode = True
+    elif not paths:
         if not sys.stdin.isatty():
             cwd = Path.cwd()
             resolved_root = repo_root.resolve()
@@ -460,7 +599,7 @@ def main(argv: list[str] | None = None) -> int:
             lazy_files, lazy_src = (
                 _infer_lazy_paths(repo_root, ignore_pattern) if git_root else ([], "")
             )
-            if lazy_files and lazy_src in ("current-task.md", "git diff", "current-task.md+git diff"):
+            if lazy_files and lazy_src and lazy_src != "git log":
                 print(
                     f"ℹ️  Автовыбор файлов ({lazy_src}): {', '.join(lazy_files)}",
                     file=sys.stderr,
@@ -733,7 +872,9 @@ def main(argv: list[str] | None = None) -> int:
     output = "\n\n".join(sections)
 
     flags = [mode, "compress" if do_compress else "full"]
-    if use_stdin_mode:
+    if args.last:
+        flags.append("last")
+    elif use_stdin_mode:
         flags.append("stdin/fzf")
     if args.doc_libs:
         flags.append("docs")

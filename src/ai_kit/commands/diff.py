@@ -10,7 +10,11 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from ai_kit.core.android import ANDROID_DIFF_EXCLUDES, PYTHON_DIFF_EXCLUDES
+from ai_kit.core.android import (
+    ANDROID_DIFF_EXCLUDES,
+    PYTHON_DIFF_EXCLUDES,
+    is_ignored_repo_path,
+)
 from ai_kit.core.cli_io import emit_output
 from ai_kit.core.config import load_config, read_current_task
 from ai_kit.core.contracts import (
@@ -20,7 +24,13 @@ from ai_kit.core.contracts import (
     WRITE_BLOCK_INSTRUCTIONS,
     fence_for_text,
 )
-from ai_kit.core.git_repo import file_sha8, find_module_root, find_repo_root, run_git
+from ai_kit.core.git_repo import (
+    file_sha8,
+    find_module_root,
+    find_repo_root,
+    run_git,
+    safe_resolve_repo_path,
+)
 from ai_kit.core.secrets import check_secrets
 from ai_kit.core.stack import StackKind, detect_stack
 from ai_kit.core.toolchains import find_gradle_runner, resolve_venv_bin
@@ -294,24 +304,29 @@ def _enrich_android(
                 + f"\n{fence}"
             )
 
+    resolved_root = repo_root.resolve()
     test_notes: list[str] = []
     for f in changed_files:
-        if "/src/main/" in f and f.endswith(".kt"):
+        if (f.startswith("src/main/") or "/src/main/" in f) and f.endswith(".kt"):
             stem = Path(f).stem
-            mod_root = find_module_root(repo_root, f)
-            candidates = (
-                list(mod_root.glob(f"src/test/**/{stem}Test.kt"))
-                + list(mod_root.glob(f"src/test/**/{stem}Tests.kt"))
-            )
+            mod_root = find_module_root(resolved_root, f)
+            candidates = [
+                p for p in mod_root.glob(f"src/test/**/{stem}Test*.kt") if p.is_file() and not p.is_symlink()
+            ]
             if not candidates:
-                candidates = (
-                    list(repo_root.glob(f"**/src/test/**/{stem}Test.kt"))
-                    + list(repo_root.glob(f"**/src/test/**/{stem}Tests.kt"))
+                candidates = [
+                    p for p in resolved_root.glob(f"**/src/test/**/{stem}Test*.kt") if p.is_file() and not p.is_symlink()
+                ]
+            candidates.sort(
+                key=lambda p: (
+                    0 if p.name == f"{stem}Test.kt" else (1 if p.name == f"{stem}Tests.kt" else 2),
+                    p.as_posix(),
                 )
+            )
             if not candidates:
                 test_notes.append(f"- `{f}`: нет `{stem}Test.kt`")
             else:
-                rel_t = candidates[0].relative_to(repo_root).as_posix()
+                rel_t = candidates[0].relative_to(resolved_root).as_posix()
                 status = "обновлён в diff" if rel_t in changed_set else "НЕ затронут в diff"
                 test_notes.append(f"- `{f}` -> `{rel_t}` ({status})")
     if test_notes:
@@ -406,19 +421,46 @@ def _enrich_python(
     if slim:
         return parts
 
+    resolved_root = repo_root.resolve()
+    tests_dir = resolved_root / "tests"
+    safe_tests_dir = tests_dir.is_dir() and not tests_dir.is_symlink()
     test_notes: list[str] = []
     for f in changed_files:
         if f.endswith(".py") and not f.startswith("tests/") and Path(f).name != "__init__.py":
             stem = Path(f).stem
-            candidates = list(repo_root.glob(f"tests/**/test_{stem}.py"))
+            candidates = (
+                [
+                    p for p in sorted(tests_dir.glob(f"**/test_{stem}.py")) if p.is_file() and not p.is_symlink()
+                ]
+                if safe_tests_dir
+                else []
+            )
             if not candidates:
                 test_notes.append(f"- `{f}`: нет `test_{stem}.py`")
             else:
-                rel_t = candidates[0].relative_to(repo_root).as_posix()
+                rel_t = candidates[0].relative_to(resolved_root).as_posix()
                 status = "обновлён в diff" if rel_t in changed_set else "НЕ затронут в diff"
                 test_notes.append(f"- `{f}` -> `{rel_t}` ({status})")
     if test_notes:
         parts.append("**Тесты:**\n" + "\n".join(test_notes[:8]))
+
+    if safe_tests_dir:
+        test_files: list[str] = []
+        for p in sorted(tests_dir.rglob("*.py")):
+            if not p.is_file() or p.is_symlink() or p.name == "__init__.py" or "__pycache__" in p.parts:
+                continue
+            try:
+                raw_rel = p.relative_to(resolved_root).as_posix()
+            except ValueError:
+                continue
+            if safe_resolve_repo_path(resolved_root, raw_rel, reject_symlinks=True) is None:
+                continue
+            if not is_ignored_repo_path(raw_rel):
+                test_files.append(raw_rel)
+        if test_files:
+            shown = test_files[:30]
+            suffix = f" (+{len(test_files) - 30})" if len(test_files) > 30 else ""
+            parts.append("**Список `tests/`:** " + ", ".join(f"`{tf}`" for tf in shown) + suffix)
 
     if mode == "review" and not no_callers:
         sig_names: list[str] = []

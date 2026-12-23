@@ -3,7 +3,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from ai_kit.commands.ctx import _extract_logs_count, builtin_prompt, main
+from ai_kit.commands.ctx import _extract_logs_count, _infer_lazy_paths, builtin_prompt, main
 
 
 def _init_git(repo: Path) -> None:
@@ -141,3 +141,150 @@ def test_ctx_external_dir_and_audit_sha(tmp_path: Path, monkeypatch, capsys):
     assert main(["--stdout", "audit", "inside.py"]) == 0
     audit_out = capsys.readouterr().out
     assert "### Контрольные SHA" in audit_out
+
+
+def test_infer_lazy_paths_untracked_paired_tests_and_no_crowding_out(tmp_path: Path):
+    _init_git(tmp_path)
+    (tmp_path / "pyproject.toml").write_text('[project]\nrequires-python=">=3.11"\n', encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "mod_a.py").write_text("a = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_mod_a.py").write_text("def test_a(): pass\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_new_mod.py").write_text("def test_n(): pass\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], check=True, cwd=tmp_path, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], check=True, cwd=tmp_path, capture_output=True)
+
+    # Dirty tracked + untracked + ignored secret file
+    (tmp_path / "mod_a.py").write_text("a = 2\n", encoding="utf-8")
+    (tmp_path / "new_mod.py").write_text("n = 1\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("SECRET=1\n", encoding="utf-8")
+
+    files, src = _infer_lazy_paths(tmp_path, "")
+    assert "git diff" in src
+    assert "untracked" in src
+    assert files == ["mod_a.py", "new_mod.py", "tests/test_mod_a.py", "tests/test_new_mod.py"]
+
+    # Primary candidates must not be crowded out by paired tests (limit=12)
+    for i in range(10):
+        (tmp_path / f"bulk_{i}.py").write_text(f"v = {i}\n", encoding="utf-8")
+        (tmp_path / "tests" / f"test_bulk_{i}.py").write_text("def test_b(): pass\n", encoding="utf-8")
+
+    files_bulk, _ = _infer_lazy_paths(tmp_path, "")
+    assert len(files_bulk) == 12
+    for i in range(10):
+        assert f"bulk_{i}.py" in files_bulk
+    assert len(set(files_bulk)) == len(files_bulk)
+
+
+def test_infer_lazy_paths_android_and_empty_repo(tmp_path: Path):
+    empty_repo = tmp_path / "empty"
+    empty_repo.mkdir()
+    _init_git(empty_repo)
+    (empty_repo / "solo.py").write_text("x = 1\n", encoding="utf-8")
+    files_empty, src_empty = _infer_lazy_paths(empty_repo, "")
+    assert files_empty == ["solo.py"]
+    assert src_empty == "untracked"
+
+    and_repo = tmp_path / "android"
+    and_repo.mkdir()
+    _init_git(and_repo)
+    (and_repo / "app" / "src" / "main" / "kotlin").mkdir(parents=True)
+    (and_repo / "app" / "src" / "test" / "kotlin").mkdir(parents=True)
+    (and_repo / "app" / "build.gradle.kts").write_text("plugins {}\n", encoding="utf-8")
+    (and_repo / "app" / "src" / "main" / "kotlin" / "LoginVm.kt").write_text("class LoginVm\n", encoding="utf-8")
+    (and_repo / "app" / "src" / "test" / "kotlin" / "LoginVmTestCases.kt").write_text(
+        "class LoginVmTestCases\n", encoding="utf-8"
+    )
+    files_and, _ = _infer_lazy_paths(and_repo, "")
+    assert "app/src/main/kotlin/LoginVm.kt" in files_and
+    assert "app/src/test/kotlin/LoginVmTestCases.kt" in files_and
+
+
+def test_ctx_last_commit_strict_with_paired_tests(tmp_path: Path, monkeypatch, capsys):
+    _init_git(tmp_path)
+    (tmp_path / "pyproject.toml").write_text('[project]\nrequires-python=">=3.11"\n', encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "old.py").write_text("old = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_app.py").write_text("def test_app(): pass\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], check=True, cwd=tmp_path, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "first"], check=True, cwd=tmp_path, capture_output=True)
+
+    (tmp_path / "app.py").write_text("app = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], check=True, cwd=tmp_path, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "second"], check=True, cwd=tmp_path, capture_output=True)
+
+    # Dirty and untracked files must NOT be picked by --last
+    (tmp_path / "old.py").write_text("old = 2\n", encoding="utf-8")
+    (tmp_path / "extra.py").write_text("extra = 1\n", encoding="utf-8")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("ai_kit.commands.ctx.shutil.which", lambda name: "/usr/bin/repomix" if name == "repomix" else None)
+
+    real_run = subprocess.run
+    repomix_inputs: list[str] = []
+
+    def fake_run(cmd, **kwargs):
+        if cmd and cmd[0] == "/usr/bin/repomix":
+            repomix_inputs.append(str(kwargs.get("input", "")))
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=0,
+                stdout="# Files\n## File: app.py\napp = 1\n",
+                stderr="",
+            )
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr("ai_kit.commands.ctx.subprocess.run", fake_run)
+
+    assert main(["--stdout", "code", "--last"]) == 0
+    out = capsys.readouterr().out
+    assert "### Контрольные SHA" in out
+    picked = repomix_inputs[0].splitlines()
+    assert picked == ["app.py", "tests/test_app.py"]
+    assert main(["--stdout", "code", "--last", "app.py"]) == 2
+
+    empty_repo = tmp_path / "no_commits"
+    empty_repo.mkdir()
+    _init_git(empty_repo)
+    monkeypatch.chdir(empty_repo)
+    assert main(["--stdout", "code", "--last"]) == 1
+
+
+def test_ctx_last_commit_handles_merge_commit(tmp_path: Path, monkeypatch):
+    _init_git(tmp_path)
+    (tmp_path / "pyproject.toml").write_text('[project]\nrequires-python=">=3.11"\n', encoding="utf-8")
+    (tmp_path / "base.py").write_text("base = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], check=True, cwd=tmp_path, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], check=True, cwd=tmp_path, capture_output=True)
+
+    subprocess.run(["git", "checkout", "-b", "feat"], check=True, cwd=tmp_path, capture_output=True)
+    (tmp_path / "merged.py").write_text("m = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "merged.py"], check=True, cwd=tmp_path, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "feat"], check=True, cwd=tmp_path, capture_output=True)
+
+    subprocess.run(["git", "checkout", "-"], check=True, cwd=tmp_path, capture_output=True)
+    (tmp_path / "base.py").write_text("base = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "base.py"], check=True, cwd=tmp_path, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "main change"], check=True, cwd=tmp_path, capture_output=True)
+    subprocess.run(["git", "merge", "--no-ff", "feat", "-m", "merge feat"], check=True, cwd=tmp_path, capture_output=True)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("ai_kit.commands.ctx.shutil.which", lambda name: "/usr/bin/repomix" if name == "repomix" else None)
+
+    real_run = subprocess.run
+    repomix_inputs: list[str] = []
+
+    def fake_run(cmd, **kwargs):
+        if cmd and cmd[0] == "/usr/bin/repomix":
+            repomix_inputs.append(str(kwargs.get("input", "")))
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=0,
+                stdout="# Files\n## File: merged.py\nm = 1\n",
+                stderr="",
+            )
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr("ai_kit.commands.ctx.subprocess.run", fake_run)
+
+    assert main(["--stdout", "code", "--last"]) == 0
+    assert repomix_inputs[0].splitlines() == ["merged.py"]

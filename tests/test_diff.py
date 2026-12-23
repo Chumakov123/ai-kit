@@ -4,6 +4,7 @@ import subprocess
 from pathlib import Path
 
 from ai_kit.commands.diff import (
+    build_enrichment_block,
     build_intent_block,
     extract_composable_param_types,
     main,
@@ -73,3 +74,66 @@ def test_diff_main_blocks_secrets_in_git_repo(tmp_path: Path, monkeypatch):
 
     assert main(["--stdout"]) == 2
     assert main(["--stdout", "--allow-secrets"]) == 0
+
+
+def test_build_enrichment_block_python_paired_tests_and_tests_list(tmp_path: Path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "alpha.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "src" / "beta.py").write_text("y = 2\n", encoding="utf-8")
+    (tmp_path / "tests" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "tests" / "test_alpha.py").write_text("def test_a(): pass\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_helpers.py").write_text("def test_h(): pass\n", encoding="utf-8")
+
+    block = build_enrichment_block(
+        tmp_path,
+        "+def fn():\n+    return 1\n",
+        ["src/alpha.py", "src/beta.py"],
+        stack="python",
+        slim=False,
+        no_callers=True,
+        mode="review",
+        lint_cli_out="",
+    )
+    assert "`src/alpha.py` -> `tests/test_alpha.py` (НЕ затронут в diff)" in block
+    assert "`src/beta.py`: нет `test_beta.py`" in block
+    assert "**Список `tests/`:**" in block
+    assert "`tests/test_alpha.py`" in block
+    assert "`tests/test_helpers.py`" in block
+    assert "__init__.py" not in block
+
+    no_tests_dir = tmp_path / "no_tests"
+    no_tests_dir.mkdir()
+    block_no_tests = build_enrichment_block(
+        no_tests_dir,
+        "+x = 1\n",
+        ["alpha.py"],
+        stack="python",
+        slim=False,
+        no_callers=True,
+        mode="review",
+        lint_cli_out="",
+    )
+    assert "Список `tests/`" not in block_no_tests
+
+
+def test_build_enrichment_block_android_paired_tests_pattern(tmp_path: Path):
+    (tmp_path / "app" / "src" / "main" / "kotlin").mkdir(parents=True)
+    (tmp_path / "app" / "src" / "test" / "kotlin").mkdir(parents=True)
+    (tmp_path / "app" / "build.gradle.kts").write_text("android { compileSdk = 35 }\n", encoding="utf-8")
+    (tmp_path / "app" / "src" / "main" / "kotlin" / "LoginVm.kt").write_text("class LoginVm\n", encoding="utf-8")
+    (tmp_path / "app" / "src" / "test" / "kotlin" / "LoginVmTestCases.kt").write_text(
+        "class LoginVmTestCases\n", encoding="utf-8"
+    )
+
+    block = build_enrichment_block(
+        tmp_path,
+        "+fun submit() {}\n",
+        ["app/src/main/kotlin/LoginVm.kt"],
+        stack="android",
+        slim=False,
+        no_callers=True,
+        mode="review",
+        lint_cli_out="",
+    )
+    assert "`app/src/main/kotlin/LoginVm.kt` -> `app/src/test/kotlin/LoginVmTestCases.kt` (НЕ затронут в diff)" in block
