@@ -298,29 +298,29 @@ def test_execute_request_clips_first_block_preserving_4tick_fence(tmp_path: Path
 def test_execute_request_grep_context_and_window_merge(tmp_path: Path, monkeypatch) -> None:
     repo = _init_git_repo(tmp_path)
     (repo / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
-    lines = [f"line_{i} = {i}" for i in range(1, 16)]
+    lines = [f"line_{i} = {i}" for i in range(1, 26)]
     lines[1] = f"ctx_long = '{'z' * 240}'"
     lines[2] = "target_sym = 3"
     lines[5] = "target_sym = 6"
-    lines[12] = "target_sym = 13"
+    lines[21] = "target_sym = 22"
     (repo / "merged.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
     _commit_all(repo)
 
     monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
     rc, resp = execute_request_text("<<<<<<< REQUEST\nGREP: target_sym\n>>>>>>> END\n", repo)
     assert rc == 0
-    assert "(3 совпадений, контекст ±2)" in resp
+    assert "(3 совпадений, контекст ±6)" in resp
     assert "merged.py-1-line_1 = 1" in resp
     assert "merged.py:3:target_sym = 3" in resp
     assert "merged.py-4-line_4 = 4" in resp
     assert "merged.py-5-line_5 = 5" in resp
     assert "merged.py:6:target_sym = 6" in resp
-    assert "merged.py-8-line_8 = 8" in resp
-    assert "merged.py-9-" not in resp
-    assert "merged.py-10-" not in resp
-    assert "\n--\nmerged.py-11-line_11 = 11" in resp
-    assert "merged.py:13:target_sym = 13" in resp
-    assert "merged.py-15-line_15 = 15" in resp
+    assert "merged.py-12-line_12 = 12" in resp
+    assert "merged.py-13-" not in resp
+    assert "merged.py-15-" not in resp
+    assert "\n--\nmerged.py-16-line_16 = 16" in resp
+    assert "merged.py:22:target_sym = 22" in resp
+    assert "merged.py-25-line_25 = 25" in resp
     assert resp.count("merged.py-4-line_4 = 4") == 1
     ctx_long_line = next(ln for ln in resp.splitlines() if ln.startswith("merged.py-2-"))
     assert len(ctx_long_line) <= MAX_GREP_LINE_LEN
@@ -333,10 +333,10 @@ def test_execute_request_grep_no_context_when_many_matches_or_files(
     repo = _init_git_repo(tmp_path)
     (repo / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
     many_lines = []
-    for i in range(6):
+    for i in range(22):
         many_lines.extend([f"before_{i} = {i}", f"hit_many = {i}", f"after_{i} = {i}"])
     (repo / "many.py").write_text("\n".join(many_lines) + "\n", encoding="utf-8")
-    for i in range(4):
+    for i in range(11):
         (repo / f"f{i}.py").write_text(f"ctx_a = {i}\nhit_files = {i}\nctx_b = {i}\n", encoding="utf-8")
     _commit_all(repo)
 
@@ -349,11 +349,11 @@ def test_execute_request_grep_no_context_when_many_matches_or_files(
     """)
     rc, resp = execute_request_text(req, repo)
     assert rc == 0
-    assert "контекст ±2" not in resp
-    assert "(6 совпадений)" in resp
+    assert "контекст ±" not in resp
+    assert "(22 совпадений)" in resp
     assert "before_0" not in resp
     assert "after_0" not in resp
-    assert "(4 совпадений)" in resp
+    assert "(11 совпадений)" in resp
     assert "ctx_a" not in resp
     assert "ctx_b" not in resp
 
@@ -383,7 +383,7 @@ def test_execute_request_grep_context_filters_ignore_secrets_and_symlinks(
 
     rc_allowed, resp_allowed = execute_request_text(req, repo, allow_secrets=True)
     assert rc_allowed == 0
-    assert "(1 совпадений, контекст ±2)" in resp_allowed
+    assert "(1 совпадений, контекст ±6)" in resp_allowed
     assert "app.py:3:needle_token = 42" in resp_allowed
     assert "app.py-2-SECRET_NEAR" in resp_allowed
     assert ".env" not in resp_allowed

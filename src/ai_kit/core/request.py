@@ -30,6 +30,7 @@ from ai_kit.core.secrets import check_secrets
 from ai_kit.core.signatures import extract_signatures
 from ai_kit.core.stack import detect_stack
 from ai_kit.core.toolchains import find_gradle_runner, resolve_venv_bin
+from ai_kit.core.verify_output import compact_verify_error
 
 REQUEST_LINE_RE = re.compile(r"^(READ|SIG|GLOB|GREP|TEST):\s*(.*?)[ \t]*$")
 RANGE_RE = re.compile(r"^(.*?):(\d+)-(\d+)$")
@@ -44,10 +45,16 @@ SINGLE_LINE_AFTER = 25
 MAX_GLOB_RESULTS = 60
 MAX_GREP_RESULTS = 40
 MAX_GREP_LINE_LEN = 200
-GREP_CONTEXT_MAX_MATCHES = 5
-GREP_CONTEXT_MAX_FILES = 3
-GREP_CONTEXT_RADIUS = 2
+GREP_CONTEXT_MAX_MATCHES = 20
+GREP_CONTEXT_MAX_FILES = 10
+GREP_CONTEXT_RADIUS = 6
+GREP_CONTEXT_RADII = (6, 5, 4, 2)
+GREP_CONTEXT_MAX_LINES = 140
+GREP_CONTEXT_MAX_CHARS = 9000
+MAX_GREP_IMPORT_LINES = 20
 MAX_TEST_OUTPUT_LINES = 45
+
+_TRIVIAL_IMPORT_RE = re.compile(r"^\s*(?:import\s+\S|from\s+\S+\s+import\b)")
 
 
 @dataclass(slots=True)
@@ -198,16 +205,15 @@ def _exec_read(repo_root: Path, op: RequestOp, ignore_pattern: str) -> str:
     lang = _lang_for_path(target)
     if op.start_line is not None and op.end_line is not None:
         if op.start_line > total:
-            return f"## File: {rel} [sha:{sha8}] (строка {op.start_line} вне диапазона, всего {total} строк)"
+            return (
+                f"## File: {rel} [sha:{sha8}] "
+                f"(строка {op.start_line} вне диапазона, всего {total} строк)"
+            )
         start = op.start_line
         req_end = min(op.end_line, total)
         numbered, end = _slice_numbered(start, req_end)
         header = f"## File: {rel} [sha:{sha8}] (строки {start}-{end} из {total})"
-        extra = ""
-        if end < total:
-            next_end = min(total, end + AUTO_WINDOW_LINES)
-            extra = f"\n\n> Продолжение: `READ: {rel}:{end + 1}-{next_end}`"
-        return f"{header}\n{_code_fence(numbered, lang)}{extra}"
+        return f"{header}\n{_code_fence(numbered, lang)}"
 
     if total > AUTO_WINDOW_THRESHOLD or len(raw) > MAX_READ_CHARS:
         limit_end = min(total, AUTO_WINDOW_LINES)
@@ -291,13 +297,33 @@ def _exec_glob(repo_root: Path, op: RequestOp, ignore_pattern: str) -> str:
     return f"## GLOB: {op.arg} ({len(hits)} найдено)\n{_code_fence(body, 'text')}{note}"
 
 
-def _merge_line_ranges(line_nos: list[int], total: int, radius: int) -> list[tuple[int, int]]:
-    ranges: list[tuple[int, int]] = []
+def _is_trivial_import_line(line_text: str) -> bool:
+    return bool(_TRIVIAL_IMPORT_RE.match(line_text))
+
+
+def _merge_line_ranges(
+    line_nos: list[int],
+    total: int,
+    radius: int,
+    *,
+    import_line_nos: set[int] | None = None,
+) -> list[tuple[int, int]]:
+    imports = import_line_nos or set()
+    raw_ranges: list[tuple[int, int]] = []
     for ln in sorted(set(line_nos)):
-        start = max(1, ln - radius)
-        end = min(total, ln + radius)
-        if start > end:
+        if ln < 1 or ln > total:
             continue
+        if ln in imports:
+            raw_ranges.append((ln, ln))
+        else:
+            start = max(1, ln - radius)
+            end = min(total, ln + radius)
+            if start <= end:
+                raw_ranges.append((start, end))
+
+    raw_ranges.sort()
+    ranges: list[tuple[int, int]] = []
+    for start, end in raw_ranges:
         if ranges and start <= ranges[-1][1] + 1:
             ranges[-1] = (ranges[-1][0], max(ranges[-1][1], end))
         else:
@@ -310,10 +336,16 @@ def _build_grep_context_lines(
     matches_by_file: dict[str, list[int]],
     raw_by_file: dict[str, list[str]],
     ignore_pattern: str,
+    *,
+    radius: int = GREP_CONTEXT_RADIUS,
+    import_lines_by_file: dict[str, set[int]] | None = None,
+    max_import_only_lines: int | None = None,
 ) -> tuple[list[str], bool, int]:
     out_lines: list[str] = []
     used_context = False
     match_count = 0
+    import_only_shown = 0
+    omitted_imports = 0
 
     for fpath, line_nos in matches_by_file.items():
         resolved = safe_resolve_repo_path(repo_root, fpath, reject_symlinks=True)
@@ -352,7 +384,35 @@ def _build_grep_context_lines(
             continue
 
         file_lines = raw.splitlines()
-        ranges = _merge_line_ranges(line_nos, len(file_lines), GREP_CONTEXT_RADIUS)
+        if import_lines_by_file is not None:
+            file_imports = set(import_lines_by_file.get(fpath, ()))
+        else:
+            file_imports = {
+                ln
+                for ln in line_nos
+                if 1 <= ln <= len(file_lines) and _is_trivial_import_line(file_lines[ln - 1])
+            }
+
+        is_import_only = bool(line_nos) and all(ln in file_imports for ln in line_nos)
+        effective_line_nos = line_nos
+        if is_import_only and max_import_only_lines is not None:
+            unique_sorted = sorted(set(line_nos))
+            remaining_imp = max_import_only_lines - import_only_shown
+            if remaining_imp <= 0:
+                omitted_imports += len(raw_lines)
+                match_count += len(raw_lines)
+                continue
+            if len(unique_sorted) > remaining_imp:
+                effective_line_nos = unique_sorted[:remaining_imp]
+                omitted_imports += len(unique_sorted) - remaining_imp
+            import_only_shown += len(effective_line_nos)
+
+        ranges = _merge_line_ranges(
+            effective_line_nos,
+            len(file_lines),
+            radius,
+            import_line_nos=file_imports,
+        )
         if not ranges:
             if raw_lines:
                 if out_lines:
@@ -361,7 +421,7 @@ def _build_grep_context_lines(
                 match_count += len(raw_lines)
             continue
 
-        match_set = set(line_nos)
+        match_set = set(effective_line_nos)
         block_lines: list[str] = []
         for r_idx, (start, end) in enumerate(ranges):
             if r_idx > 0:
@@ -377,13 +437,23 @@ def _build_grep_context_lines(
             if out_lines:
                 out_lines.append("--")
             out_lines.extend(block_lines)
-            used_context = True
+            if not is_import_only:
+                used_context = True
             match_count += len(raw_lines)
+
+    if omitted_imports > 0:
+        out_lines.append(f"... (+{omitted_imports} строк импорта скрыто)")
 
     return out_lines, used_context, match_count
 
 
-def _exec_grep(repo_root: Path, op: RequestOp, ignore_pattern: str) -> str:
+def _exec_grep(
+    repo_root: Path,
+    op: RequestOp,
+    ignore_pattern: str,
+    *,
+    token_budget: int | None = None,
+) -> str:
     cmd = ["git", "-C", str(repo_root), "grep", "--untracked", "-n", "-I", "-E", "-e", op.arg]
     if op.scope:
         scope_norm = op.scope.replace("\\", "/").strip()
@@ -426,7 +496,12 @@ def _exec_grep(repo_root: Path, op: RequestOp, ignore_pattern: str) -> str:
     filtered: list[str] = []
     matches_by_file: dict[str, list[int]] = {}
     raw_by_file: dict[str, list[str]] = {}
+    import_lines_by_file: dict[str, set[int]] = {}
+    non_import_files: set[str] = set()
+    non_import_matches = 0
     parsed_matches = 0
+    resolved_cache: dict[str, bool] = {}
+
     for raw_line in res.stdout.splitlines():
         if ":" not in raw_line:
             continue
@@ -434,6 +509,15 @@ def _exec_grep(repo_root: Path, op: RequestOp, ignore_pattern: str) -> str:
         fpath = parts[0]
         if is_ignored_repo_path(fpath, ignore_pattern):
             continue
+        if fpath not in resolved_cache:
+            resolved = safe_resolve_repo_path(repo_root, fpath, reject_symlinks=True)
+            resolved_cache[fpath] = resolved is not None and not is_ignored_repo_path(
+                resolved[1].as_posix(), ignore_pattern
+            )
+        if not resolved_cache[fpath]:
+            continue
+
+        line_text = parts[2] if len(parts) == 3 else ""
         if len(raw_line) > MAX_GREP_LINE_LEN:
             raw_line = raw_line[: MAX_GREP_LINE_LEN - 3] + "..."
         filtered.append(raw_line)
@@ -443,26 +527,57 @@ def _exec_grep(repo_root: Path, op: RequestOp, ignore_pattern: str) -> str:
                 matches_by_file.setdefault(fpath, []).append(line_no)
                 raw_by_file.setdefault(fpath, []).append(raw_line)
                 parsed_matches += 1
+                if _is_trivial_import_line(line_text):
+                    import_lines_by_file.setdefault(fpath, set()).add(line_no)
+                else:
+                    non_import_files.add(fpath)
+                    non_import_matches += 1
 
     label = f"{op.arg} | {op.scope}" if op.scope else op.arg
     if not filtered:
         return f"## GREP: {label}\nСовпадений не найдено."
 
     if (
-        1 <= len(filtered) <= GREP_CONTEXT_MAX_MATCHES
+        1 <= non_import_matches <= GREP_CONTEXT_MAX_MATCHES
+        and 1 <= len(non_import_files) <= GREP_CONTEXT_MAX_FILES
         and parsed_matches == len(filtered)
-        and 1 <= len(matches_by_file) <= GREP_CONTEXT_MAX_FILES
     ):
-        ctx_lines, used_context, match_count = _build_grep_context_lines(
-            repo_root, matches_by_file, raw_by_file, ignore_pattern
-        )
-        if not ctx_lines:
-            return f"## GREP: {label}\nСовпадений не найдено."
-        ctx_note = f", контекст ±{GREP_CONTEXT_RADIUS}" if used_context else ""
-        return (
-            f"## GREP: {label} ({match_count} совпадений{ctx_note})\n"
-            f"{_code_fence(chr(10).join(ctx_lines), 'text')}"
-        )
+        max_chars = GREP_CONTEXT_MAX_CHARS
+        if token_budget is not None:
+            max_chars = min(GREP_CONTEXT_MAX_CHARS, max(600, token_budget * 3))
+        max_lines = min(GREP_CONTEXT_MAX_LINES, max(20, max_chars // 45))
+
+        chosen_lines: list[str] | None = None
+        chosen_used_ctx = False
+        chosen_count = 0
+        chosen_radius = GREP_CONTEXT_RADIUS
+
+        for cand_radius in GREP_CONTEXT_RADII:
+            ctx_lines, used_ctx, match_count = _build_grep_context_lines(
+                repo_root,
+                matches_by_file,
+                raw_by_file,
+                ignore_pattern,
+                radius=cand_radius,
+                import_lines_by_file=import_lines_by_file,
+                max_import_only_lines=MAX_GREP_IMPORT_LINES,
+            )
+            if not ctx_lines:
+                return f"## GREP: {label}\nСовпадений не найдено."
+            ctx_chars = sum(len(ln) + 1 for ln in ctx_lines)
+            if len(ctx_lines) <= max_lines and ctx_chars <= max_chars:
+                chosen_lines = ctx_lines
+                chosen_used_ctx = used_ctx
+                chosen_count = match_count
+                chosen_radius = cand_radius
+                break
+
+        if chosen_lines is not None:
+            ctx_note = f", контекст ±{chosen_radius}" if chosen_used_ctx else ""
+            return (
+                f"## GREP: {label} ({chosen_count} совпадений{ctx_note})\n"
+                f"{_code_fence(chr(10).join(chosen_lines), 'text')}"
+            )
 
     shown = filtered[:MAX_GREP_RESULTS]
     note = ""
@@ -471,7 +586,8 @@ def _exec_grep(repo_root: Path, op: RequestOp, ignore_pattern: str) -> str:
             f"\n> Показано {MAX_GREP_RESULTS} из {len(filtered)} совпадений. "
             f"Сузьте: `GREP: {op.arg} | путь/к/папке`."
         )
-    return f"## GREP: {label} ({len(filtered)} совпадений)\n{_code_fence(chr(10).join(shown), 'text')}{note}"
+    body = chr(10).join(shown)
+    return f"## GREP: {label} ({len(filtered)} совпадений)\n{_code_fence(body, 'text')}{note}"
 
 
 def _exec_test(repo_root: Path, op: RequestOp, *, stack: str, allow_test: bool) -> str:
@@ -537,9 +653,17 @@ def _exec_test(repo_root: Path, op: RequestOp, *, stack: str, allow_test: bool) 
     except (subprocess.SubprocessError, OSError) as exc:
         return f"## TEST: {label}\nОшибка запуска: {exc}"
 
-    tail = "\n".join(res.stdout.splitlines()[-MAX_TEST_OUTPUT_LINES:]).strip()
-    status = "OK" if res.returncode == 0 else f"FAILED (exit {res.returncode})"
-    body = tail or "(вывод пуст)"
+    if res.returncode == 0:
+        body = "\n".join(res.stdout.splitlines()[-MAX_TEST_OUTPUT_LINES:]).strip()
+        status = "OK"
+    else:
+        body = compact_verify_error(
+            res.stdout,
+            fallback_tail=MAX_TEST_OUTPUT_LINES,
+            repo_root=repo_root,
+        ).strip()
+        status = f"FAILED (exit {res.returncode})"
+    body = body or "(вывод пуст)"
     return f"## TEST: {label} — {status}\n{_code_fence(body, 'text')}"
 
 
@@ -577,7 +701,13 @@ def execute_request_text(
         elif op.kind == "GLOB":
             block = _exec_glob(repo_root, op, ignore_pattern)
         elif op.kind == "GREP":
-            block = _exec_grep(repo_root, op, ignore_pattern)
+            remaining_tokens = max(0, max_tokens - used_tokens)
+            block = _exec_grep(
+                repo_root,
+                op,
+                ignore_pattern,
+                token_budget=remaining_tokens,
+            )
         elif op.kind == "TEST":
             block = _exec_test(repo_root, op, stack=stack, allow_test=allow_test)
         else:
