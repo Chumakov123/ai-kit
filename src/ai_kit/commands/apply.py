@@ -39,6 +39,12 @@ from ai_kit.core.git_repo import (
     safe_resolve_repo_path,
 )
 from ai_kit.core.request import execute_request_text
+from ai_kit.core.task_plan import (
+    TASK_FILE_REL,
+    archive_plan,
+    load_task_plan,
+    mark_plan_step_done,
+)
 from ai_kit.core.toolchains import find_gradle_runner, resolve_venv_bin
 from ai_kit.core.verify_output import (
     check_python_syntax,
@@ -1379,6 +1385,97 @@ def _run_auto_diff(repo_root: Path, mode: str) -> int:
     return rc
 
 
+def _patch_touches_task_file(patch_text: str, repo_root: Path) -> bool:
+    repo_root_resolved = repo_root.resolve()
+    for op in parse_patch_ops(patch_text):
+        if op.op_type not in ("PATCH", "WRITE") or not op.rel_path:
+            continue
+        resolved = safe_resolve_repo_path(
+            repo_root_resolved, op.rel_path, reject_symlinks=True
+        )
+        if resolved is None:
+            continue
+        rel_posix = resolved[1].as_posix()
+        if os.name == "nt":
+            if rel_posix.casefold() == TASK_FILE_REL:
+                return True
+        elif rel_posix == TASK_FILE_REL:
+            return True
+    return False
+
+
+def _maybe_handle_step_done(
+    repo_root: Path,
+    patch_text: str,
+    *,
+    done: bool = False,
+    no_done: bool = False,
+) -> None:
+    if no_done:
+        return
+    if _patch_touches_task_file(patch_text, repo_root):
+        return
+
+    plan = load_task_plan(repo_root)
+    if plan is None or not plan.has_checklist:
+        return
+    active = plan.active_step
+    if active is None:
+        return
+
+    if not done:
+        if not (sys.stdin and sys.stdin.isatty()):
+            print(
+                f"ℹ️  Чтобы отметить шаг {active.index}/{plan.total_steps} выполненным, "
+                "передайте --done.",
+                file=sys.stderr,
+            )
+            return
+        try:
+            answer = input(
+                f"Отметить шаг {active.index}/{plan.total_steps} выполненным? [Y/n] "
+            )
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if answer.strip().lower() not in ("", "y", "yes", "д", "да"):
+            return
+
+    done_step = mark_plan_step_done(repo_root, active.index)
+    if done_step is None:
+        return
+
+    print(f"✅ Шаг {done_step.index}/{plan.total_steps} отмечен выполненным: {done_step.title}")
+
+    updated_plan = load_task_plan(repo_root)
+    if updated_plan is not None and updated_plan.is_completed:
+        archived = archive_plan(repo_root)
+        if archived is not None:
+            try:
+                archived_label = (
+                    archived.resolve().relative_to(repo_root.resolve()).as_posix()
+                )
+            except ValueError:
+                archived_label = str(archived)
+            print(f"📦 Все шаги выполнены — план архивирован в {archived_label}.")
+        else:
+            print(
+                "⚠️  Все шаги выполнены, но не удалось архивировать .ai/current-task.md.",
+                file=sys.stderr,
+            )
+        print("💡 План завершён. Рекомендуется начать новый чат для следующей задачи.")
+        return
+
+    next_step = updated_plan.active_step if updated_plan is not None else None
+    if updated_plan is not None and next_step is not None:
+        print(
+            f"💡 Рекомендуется начать новый чат для следующего шага "
+            f"({next_step.index}/{updated_plan.total_steps}: {next_step.title})."
+        )
+    else:
+        print("💡 Рекомендуется начать новый чат для следующего шага.")
+
+
 def _watch_loop(
     repo_root: Path,
     args: argparse.Namespace,
@@ -1456,6 +1553,12 @@ def _watch_loop(
                                 if auto_diff_mode:
                                     diff_rc = _run_auto_diff(repo_root, auto_diff_mode)
                                     last_hash = _hash_text(read_clipboard())
+                                    _maybe_handle_step_done(
+                                        repo_root,
+                                        clip,
+                                        done=args.done,
+                                        no_done=args.no_done,
+                                    )
                                     if diff_rc == 0:
                                         notify_user(
                                             "ai-apply ✅",
@@ -1467,6 +1570,12 @@ def _watch_loop(
                                             f"Проверено, но ai-diff завершился ({diff_rc})",
                                         )
                                 else:
+                                    _maybe_handle_step_done(
+                                        repo_root,
+                                        clip,
+                                        done=args.done,
+                                        no_done=args.no_done,
+                                    )
                                     notify_user("ai-apply ✅", f"Фиксы применены и проверены ({repo_root.name})")
                             else:
                                 last_hash = _hash_text(read_clipboard())
@@ -1506,6 +1615,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-diff",
         action="store_true",
         help="Disable auto-diff even if auto_diff is enabled in config",
+    )
+    p.add_argument(
+        "--done",
+        action="store_true",
+        help="Mark active checklist step in .ai/current-task.md as done after green --verify",
+    )
+    p.add_argument(
+        "--no-done",
+        action="store_true",
+        help="Do not mark or prompt to mark active checklist step as done",
     )
     return p
 
@@ -1582,8 +1701,15 @@ def main(argv: list[str] | None = None) -> int:
             verify_cmd,
             undo_snapshot=snap_out[0] if snap_out else None,
         )
-        if rc == 0 and auto_diff_mode:
-            _run_auto_diff(repo_root, auto_diff_mode)
+        if rc == 0:
+            if auto_diff_mode:
+                _run_auto_diff(repo_root, auto_diff_mode)
+            _maybe_handle_step_done(
+                repo_root,
+                payload,
+                done=args.done,
+                no_done=args.no_done,
+            )
     return rc
 
 
