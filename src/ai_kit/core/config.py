@@ -74,6 +74,7 @@ def read_current_task(
     *,
     max_lines: int | None = None,
     errors: str = "ignore",
+    include_completed: bool = False,
 ) -> str:
     task_file = repo_root / ".ai" / "current-task.md"
     if not task_file.is_file():
@@ -82,6 +83,13 @@ def read_current_task(
         text = task_file.read_text(encoding="utf-8", errors=errors)
     except OSError:
         return ""
+    if not text.lstrip("\ufeff").strip():
+        return ""
+    if not include_completed:
+        from ai_kit.core.task_plan import parse_task_plan
+
+        if parse_task_plan(text).is_completed:
+            return ""
     if max_lines is not None:
         text = "\n".join(text.splitlines()[:max_lines])
     return text.strip()

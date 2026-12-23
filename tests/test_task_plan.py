@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from ai_kit.core.config import read_current_task
 from ai_kit.core.task_plan import (
     archive_plan,
     extract_step_paths,
@@ -342,3 +343,86 @@ def test_archive_plan_returns_none_when_open_and_unlink_fail(
 
     assert archive_plan(tmp_path) is None
     assert task_file.exists()
+
+
+def test_read_current_task_ignores_completed_plan(tmp_path: Path) -> None:
+    task_file = tmp_path / ".ai" / "current-task.md"
+    assert read_current_task(tmp_path) == ""
+
+    _write_bytes(task_file, "\ufeff   \r\n".encode("utf-8"))
+    assert read_current_task(tmp_path) == ""
+
+    completed = (
+        "# Задача: Готово\n"
+        "\n"
+        "## Цель\n"
+        "Все шаги выполнены.\n"
+        "\n"
+        "```markdown\n"
+        "- [ ] Фейковый шаг в коде\n"
+        "```\n"
+        "\n"
+        "## Шаги\n"
+        "- [x] Шаг 1\n"
+        "- [X] Шаг 2\n"
+    )
+    _write_bytes(task_file, completed.encode("utf-8"))
+    # Default ignores completed plan even when max_lines hides the checkboxes
+    # (matches consumers: ctx.py, diff.py with max_lines=15, test.py with max_lines=40).
+    assert read_current_task(tmp_path) == ""
+    assert read_current_task(tmp_path, max_lines=2) == ""
+    assert read_current_task(tmp_path, max_lines=15) == ""
+    assert read_current_task(tmp_path, max_lines=40) == ""
+    assert read_current_task(tmp_path, errors="replace") == ""
+    assert read_current_task(tmp_path, include_completed=True) == completed.strip()
+    assert read_current_task(tmp_path, max_lines=3, include_completed=True) == (
+        "# Задача: Готово\n\n## Цель"
+    )
+
+    _write_bytes(task_file, "\ufeff- [x] Шаг 1\r\n".encode("utf-8"))
+    assert read_current_task(tmp_path) == ""
+    assert "- [x] Шаг 1" in read_current_task(tmp_path, include_completed=True)
+
+    active = "# Задача: В работе\n- [x] Шаг 1\n- [ ] Шаг 2\n"
+    _write_bytes(task_file, active.encode("utf-8"))
+    assert read_current_task(tmp_path) == active.strip()
+    assert read_current_task(tmp_path, max_lines=2) == "# Задача: В работе\n- [x] Шаг 1"
+
+    legacy = "# Задача: Старый формат\n1. Первый пункт\n2. Второй пункт\n"
+    _write_bytes(task_file, legacy.encode("utf-8"))
+    assert read_current_task(tmp_path) == legacy.strip()
+
+    _write_bytes(task_file, b"- [x] bad \xff byte\n")
+    assert read_current_task(tmp_path, errors="ignore") == ""
+    assert read_current_task(tmp_path, errors="replace") == ""
+
+    _write_bytes(task_file, b"- [ ] bad \xff byte\n")
+    assert read_current_task(tmp_path, errors="ignore") == "- [ ] bad  byte"
+    assert read_current_task(tmp_path, errors="replace") == "- [ ] bad \ufffd byte"
+
+
+def test_read_current_task_completed_plan_does_not_leak_to_ctx_lazy_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ai_kit.commands import ctx as ctx_mod
+
+    monkeypatch.setattr(ctx_mod, "run_git", lambda *args, **kwargs: "")
+    _write_bytes(tmp_path / "src" / "stale.py", b"x = 1\n")
+
+    task_file = tmp_path / ".ai" / "current-task.md"
+    _write_bytes(
+        task_file,
+        "# Задача: Завершено\n- [x] Обновить `src/stale.py`\n".encode("utf-8"),
+    )
+    paths_done, source_done = ctx_mod._infer_lazy_paths(tmp_path, "")
+    assert "current-task.md" not in source_done
+    assert "src/stale.py" not in paths_done
+
+    _write_bytes(
+        task_file,
+        "# Задача: Активно\n- [ ] Обновить `src/stale.py`\n".encode("utf-8"),
+    )
+    paths_active, source_active = ctx_mod._infer_lazy_paths(tmp_path, "")
+    assert "current-task.md" in source_active
+    assert "src/stale.py" in paths_active
