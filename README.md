@@ -10,12 +10,12 @@
 
 | Команда | Назначение |
 | --- | --- |
-| `ai-ctx` | Упаковка контекста репозитория через `repomix` (или встроенный markdown-форматер) с промптами под стек (`map`, `plan`, `code`, `test`, `audit`), `[sha:]` файлов и доками через `ctx7`. |
-| `ai-diff` | Подготовка `git diff` для код-ревью, агента (`--agent`) или генерации Conventional Commit (`-c`) с обогащением: callers, тесты, SDK/Python-версия, `Intent` из ветки и `.ai/current-task.md`. |
-| `ai-fix` | Разбор стектрейсов Android (`logcat`, JVM, ANR, `kotlinc`, `detekt`) и Python (`Traceback`, `pytest`, `ruff`, `mypy`): вырезает системные фреймы, сортирует файлы по root cause и упаковывает подозреваемых. |
-| `ai-test` | Подготовка контекста для генерации unit-тестов: находит целевой исходник, существующий тест или эталон стиля, хелперы (`MainDispatcherRule` / `conftest.py`), стек и AST-сигнатуры прямых зависимостей. |
-| `ai-apply` | Атомарное применение патчей `FILE: ... SEARCH/REPLACE` и `WRITE:` из буфера обмена или `stdin`. Поддерживает `--watch`, проверку `[sha:]`, 3 уровня матчинга (включая indent-agnostic) и `--verify`. |
-| `ai-gradle` | Обёртка над `./gradlew`: скрывает шум, дедуплицирует ошибки `kotlinc`/`Dagger`/`detekt`, парсит свежие JUnit XML и ужимает стектрейсы до проектных фреймов. |
+| `ai-ctx` | Упаковка контекста (`repomix` или встроенный markdown-форматер) с промптами (`map`, `plan`, `code`, `test`, `audit`), ленивым автовыбором файлов и автофокусом по `.ai/current-task.md`, `[sha:]` файлов и доками через `ctx7`. |
+| `ai-diff` | Подготовка `git diff` (включая untracked-файлы через `-N`) для ревью, агента (`--agent`) или Conventional Commit (`-c`) с обогащением: callers, тесты, SDK/Python-версия, `Intent` из ветки и `.ai/current-task.md`. |
+| `ai-fix` | Разбор стектрейсов Android (`logcat`, JVM, ANR, `kotlinc`, `ktlint`/`detekt`) и Python (`Traceback`, `pytest`, `ruff`, `mypy`): вырезает системные фреймы, сортирует подозреваемых по root cause и автоматически проверяет `adb logcat`, если буфер пуст. |
+| `ai-test` | Контекст для генерации unit-тестов: сам выбирает изменённый в `git diff` файл (или находит по имени класса/модуля/теста), эталон стиля (`--sample`), хелперы (`conftest.py` / `*DispatcherRule*`) и AST/Kotlin-сигнатуры зависимостей. |
+| `ai-apply` | Атомарный приёмник патчей (`FILE: ... SEARCH/REPLACE`, `WRITE:`, `NEW_FILE:`) и автоисполнитель `REQUEST`-запросов (`READ`, `SIG`, `GLOB`, `GREP`, `TEST`). Поддерживает `--watch`, `--undo`, `--verify`, авто-diff и прогресс `.ai/current-task.md`. |
+| `ai-gradle` | Обёртка над `./gradlew` / `gradle` (с автоопределением `JAVA_HOME`): скрывает шум, дедуплицирует ошибки `kotlinc`/`Dagger`/`detekt`, парсит свежие JUnit XML и ужимает стектрейсы до проектных фреймов. |
 
 ---
 
@@ -25,8 +25,8 @@
 - **Git**
 
 Опциональные внешние утилиты (подхватываются автоматически):
-- [`repomix`](https://github.com/yamadashy/repomix) (`npm install -g repomix`) — для `--compress`, `--tree`, `--diff`, `--logs` в `ai-ctx`
-- [`fzf`](https://github.com/junegunn/fzf) — интерактивный выбор файлов, если пути не переданы
+- [`repomix`](https://github.com/yamadashy/repomix) (`npm install -g repomix`) — для `--compress`, `--tree`, `--diff`, `--logs` в `ai-ctx` (без него используется встроенный markdown-форматер)
+- [`fzf`](https://github.com/junegunn/fzf) — интерактивный выбор файлов, если пути не переданы и нет явных кандидатов
 - `betterleaks` или `gitleaks` — усиленная проверка секретов (при отсутствии работает встроенный regex-сканер)
 - `ctx7` — подтягивание актуальной документации библиотек через `ai-ctx --doc`
 - `ast-grep` (`sg`) — точный поиск Compose State-типов в `ai-diff`
@@ -45,81 +45,122 @@ pip install -e ".[dev]"
 
 ---
 
-## Быстрый старт (типовой цикл фичи)
+## Ленивый цикл разработки (минимум ручного ввода)
 
-### 1. Фоновый приёмник патчей
+Основной сценарий работы построен вокруг **одного фонового терминала** и коротких команд без перечисления путей и флагов.
 
-Запустите в отдельном терминале в корне целевого репозитория:
+### 0. Фоновый диспетчер (`ai-apply --watch --verify`)
+
+Запустите один раз в отдельном терминале в корне репозитория:
 
 ```bash
 ai-apply --watch --verify
 ```
 
-Теперь любой валидный блок `FILE:/SEARCH/REPLACE` или `WRITE:`, скопированный из чата с AI, применится автоматически с цветным diff и проверкой (`ai-gradle`/`gradlew` для Android или `pytest` + `ruff` для Python). Если проверка упадёт, `ai-apply` сам положит сжатый лог ошибки в буфер обмена.
+Что происходит автоматически, как только вы нажимаете **Copy** в чате с AI:
 
-### 2. Исследование и планирование (`ai-ctx`)
+1. **Если AI прислал `<<<<<<< REQUEST` (`READ`, `SIG`, `GLOB`, `GREP`, `TEST`)** — `ai-apply` сам выполняет запрос локально, проверяет на секреты и кладёт готовый ответ обратно в буфер. Вы просто нажимаете `Ctrl+V` в чат. *(Запуск `TEST:` разрешается флагом `--allow-test`.)*
+2. **Если AI прислал `FILE:` / `WRITE:`** — `ai-apply` атомарно применяет правки (поддерживая точный, trimmed-EOL и indent-agnostic матчинг) и запускает `--verify`:
+   - для Python предварительно проверяет синтаксис (`ast.parse`) и автоматически чинит форматирование/импорты через `ruff check --fix` в изменённых файлах, затем гоняет `pytest -q --tb=short` и `ruff check .`;
+   - для Android запускает `ai-gradle` / `gradlew` (`ktlintCheck detekt --continue`);
+   - или выполняет кастомный `verify_cmd` из конфига / `--verify-cmd`.
+3. **Если проверка упала** — полный лог сохраняется в `.ai/last-test.log`, а в буфер обмена сразу копируется сжатый отчёт (упавшие тесты, локальные фреймы, фрагменты исходников и свежие `[sha:]`). Достаточно нажать `Ctrl+V` в чат.
+4. **Если проверка зелёная**:
+   - при включённом `--diff` (или `auto_diff` в конфиге) в буфер сразу кладётся `ai-diff --untracked`;
+   - если в `.ai/current-task.md` есть активный шаг чеклиста (`- [ ]`), `ai-apply` предложит отметить его `[x]` (или сделает это без вопроса с `--done`), а после завершения всех шагов автоматически заархивирует план в `.ai/archive/`.
+
+Откатить последний применённый патч (LIFO, хранится до 20 снапшотов в `.ai/undo/`):
 
 ```bash
-# Сжатая Tree-sitter карта модуля (без правок кода)
-ai-ctx map app/src/main/kotlin/com/example/auth/
-
-# Проектирование фичи -> после "save" в чате AI вернёт WRITE: .ai/current-task.md
-ai-ctx plan app/src/main/kotlin/com/example/auth/ -t "Добавить биометрию при входе"
-
-# Реализация с полными файлами, контрольными [sha:] и .ai/current-task.md
-ai-ctx code app/src/main/kotlin/com/example/auth/LoginViewModel.kt
+ai-apply --undo
 ```
+
+### 1. План задачи за один запрос (`ai-ctx plan`)
+
+```bash
+# Вариант с уточнением требований и последующим WRITE: .ai/current-task.md
+ai-ctx plan src/ -t "Добавить кэширование ответов"
+
+# Сразу сгенерировать .ai/current-task.md без Q&A-раунда
+ai-ctx plan --fast src/ -t "Добавить кэширование ответов"
+```
+
+Скопируйте ответ AI — `ai-apply --watch` сам создаст `.ai/current-task.md`.
+Для первичной разведки без правок кода используйте `ai-ctx map` (или `ai-ctx map src/`).
+
+### 2. Реализация шага без указания файлов (`ai-ctx code`)
+
+Когда есть `.ai/current-task.md`, просто выполните:
+
+```bash
+ai-ctx code
+```
+
+`ai-ctx` без единого пути сам:
+- возьмёт **только активный шаг** `[ ]`, цель и ограничения из `.ai/current-task.md`;
+- извлечёт упоминаемые в шаге существующие файлы и подтянет к ним парные тесты;
+- приложит сигнатуры 1-hop зависимостей и определения символов в обратных кавычках (`` `Foo` ``);
+- перечислит новые файлы шага для `WRITE:` и добавит контрольные `[sha:]` и метаданные стека (`minSdk`/`kotlin` или `requires-python`/`ruff`).
+
+Если `.ai/current-task.md` отсутствует (или передан `--no-task`), ленивый режим без аргументов сам подберёт файлы по цепочке: `git diff` (изменённые/staged) -> untracked -> `fzf` (в интерактивном терминале) -> недавний `git log`.
 
 Полезные флаги `ai-ctx`:
-- `--tree <путь>` — показать дерево токенов перед упаковкой
-- `--compress` / `--full` — принудительно включить/выключить Tree-sitter сжатие
-- `--doc <library>` — приложить документацию через `ctx7`
-- `--diff` / `--logs [N]` — включить текущий diff или последние `N` коммитов
+- `--last` — взять файлы из последнего коммита (`HEAD`) вместе с парными тестами (удобно для `ai-ctx audit --last`)
+- `--fast` — для `plan`: создать `.ai/current-task.md` сразу без вопросов
+- `--compress` / `--full` — принудительно включить или выключить Tree-sitter сжатие (`map` и `plan` сжимаются по умолчанию)
+- `--doc <library>` (и `--doc-query "..."`) — подтянуть документацию через `ctx7`
+- `--diff` / `--logs [N]` / `--line-numbers` — приложить текущий diff, последние `N` коммитов или номера строк
+- `--tree [путь]` — показать дерево токенов (`repomix`) и выйти
+- `--no-task` / `--no-prompt` — отключить подклейку `.ai/current-task.md` или системного промпта
 - `--init-prompts` — выгрузить встроенные промпты в `~/.ai/prompts/` для кастомизации
 
-### 3. Генерация тестов (`ai-test`)
+### 3. Тесты одной командой (`ai-test`)
 
 ```bash
-# Автовыбор изменённого в git diff файла
+# Без аргументов: сам выберет изменённый в git diff исходник (или откроет fzf)
 ai-test
 
-# По имени класса, модуля или даже имени теста
+# Или по короткому имени класса, модуля или теста
 ai-test LoginViewModel
+ai-test apply
 ai-test test_apply --dry-list
-ai-test secrets --sample tests/test_cli_io.py
 ```
+
+Полезные флаги `ai-test`: `-f`/`--focus "..."` (дополнительный фокус сценариев), `--sample <тест>` (явный эталон стиля), `--android-test` (`src/androidTest/`), `--no-deps` / `--max-deps N`, `--no-task`.
 
 ### 4. Разбор крашей и ошибок сборки (`ai-fix`)
 
 ```bash
-# Из буфера обмена (или автоматически из adb logcat, если буфер пуст)
+# Из буфера обмена (если в буфере пусто или свой промпт — сам проверит adb logcat)
 ai-fix
 
-# Напрямую с подключённого Android-устройства
+# Напрямую с Android-устройства, из пайпа или из файла
 ai-fix --logcat
-
-# Из пайпа или файла
 pytest -q 2>&1 | ai-fix
 ./gradlew testDebugUnitTest 2>&1 | ai-fix
 ai-fix crash.log --trace-only
 ```
+
+Полезные флаги `ai-fix`: `-s <serial>` (ADB-устройство), `--all` (все краши вместо последнего), `--pkg <prefix>` (добавить пакет проекта), `--max-files N`, `--no-git`.
 
 ### 5. Сборка и тесты Android без шума (`ai-gradle`)
 
 ```bash
 ai-gradle :app:testDebugUnitTest
 ai-gradle ktlintCheck detekt --continue
+ai-gradle --warnings --max-lines 200 assembleDebug
 ai-gradle --raw assembleDebug   # оригинальный вывод без фильтрации
 ```
 
 ### 6. Код-ревью и коммит (`ai-diff`)
 
 ```bash
-# Ревью текущих изменений с обогащением контекста и подсказками линтера
-ai-diff --lint -i "Оптимизация рекомпозиций в профиле"
+# Ревью текущих изменений + untracked-файлы (без git add)
+ai-diff -N --lint -i "Оптимизация рекомпозиций в профиле"
 
-# Только staged / компактный режим / якорь для AI-агента
+# Только staged / компактный / минимальный / для агента
 ai-diff -s --compact
+ai-diff --slim
 ai-diff --agent
 
 # Генерация Conventional Commit message по staged-изменениям
@@ -127,9 +168,11 @@ git add -p
 ai-diff -c
 ```
 
+Другие полезные флаги `ai-diff`: `-w`/`--whole-fn` (полный контекст функции `-W`), `--no-callers`, `--no-enrich`, `-b`/`--base <branch>` (базовая ветка для `Intent`).
+
 ---
 
-## Конфигурация
+## Конфигурация и служебные файлы
 
 Настройки читаются из `~/.config/ai-kit/config.toml` и переопределяются проектным `.ai/config.toml`:
 
@@ -139,23 +182,28 @@ max_tokens_ctx = 28000
 extra_packages = ["com.example.shared"]
 extra_excludes = ["generated/**", "*.snapshot"]
 verify_cmd = "pytest -q && ruff check ."
+auto_diff = "review" # "review" | "commit" | "agent" | "off" (или true/false)
 ```
 
 Переопределение системных промптов для `ai-ctx`:
 - на уровне проекта: `.ai/prompts/{map,plan,code,test,audit}.md`
 - глобально: `~/.ai/prompts/{map,plan,code,test,audit}.md`
 
-Текущая задача (подхватывается `ai-ctx`, `ai-diff`, `ai-test`):
-- `.ai/current-task.md`
+Рабочие файлы состояния внутри `.ai/`:
+- `.ai/current-task.md` — активный план/чек-лист задачи (подхватывается `ai-ctx`, `ai-diff`, `ai-test`, `ai-apply`)
+- `.ai/archive/` — автоматически архивированные выполненные планы
+- `.ai/undo/` — LIFO-снапшоты для `ai-apply --undo`
+- `.ai/last-test.log` — полный лог последнего упавшего `--verify` или `TEST:`
 
 ---
 
 ## Безопасность и управление выводом
 
-- **Проверка секретов:** `ai-ctx`, `ai-diff`, `ai-fix` и `ai-test` сканируют итоговый вывод (`betterleaks` -> `gitleaks` -> встроенный regex для AWS/GCP/GitHub/LLM/Slack/JWT/Private Key) и блокируют копирование с кодом возврата `2`. Для осознанного обхода используйте `--allow-secrets`.
+- **Проверка секретов:** `ai-ctx`, `ai-diff`, `ai-fix`, `ai-test` и `REQUEST`-обработчик `ai-apply` сканируют итоговый текст (`betterleaks` -> `gitleaks` -> встроенный regex для AWS/GCP/GitHub/LLM/Slack/JWT/Private Key) и блокируют вывод с кодом `2` (обход: `--allow-secrets`).
 - **Защита от перезаписи:** `WRITE:` в `ai-apply` запрещает перезаписывать существующие файлы вне `.ai/` без флага `--force-write`.
 - **Контроль дрейфа:** заголовок `FILE: path [sha:xxxxxxxx]` гарантирует, что файл на диске не изменился с момента генерации промпта (обход: `--ignore-sha`).
-- **Атомарность:** при ошибке хотя бы одного блока `ai-apply` не меняет ни один файл (частичное применение: `--partial`, предпросмотр: `--dry-run`).
+- **Атомарность и защита от смешанных ответов:** при ошибке хотя бы одного блока `ai-apply` не меняет ни один файл (частичное применение: `--partial`, предпросмотр: `--dry-run`); ответы, где одновременно есть `REQUEST` и `FILE:`/`WRITE:`, отклоняются целиком.
+- **Безопасность `REQUEST`:** чтение и поиск ограничены корнем репозитория без симлинков, а директива `TEST:` выключена по умолчанию и требует явного `--allow-test`.
 - **Авто-stdout:** при перенаправлении вывода (`| ...`) или переменной окружения `AI_AGENT=1` команды автоматически пишут в `stdout` вместо буфера обмена (принудительно: `--stdout`).
 
 ---
