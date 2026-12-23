@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 from ai_kit.core.android import get_repomix_ignores, is_ignored_repo_path
@@ -26,9 +28,16 @@ from ai_kit.core.git_repo import (
     safe_resolve_repo_path,
     walk_repo_files,
 )
-from ai_kit.core.packer import pack_files_markdown
+from ai_kit.core.packer import code_fence, lang_for_path, pack_files_markdown
 from ai_kit.core.secrets import check_secrets
+from ai_kit.core.signatures import extract_signatures
 from ai_kit.core.stack import StackKind, detect_stack
+from ai_kit.core.task_plan import (
+    TaskPlan,
+    extract_step_paths,
+    load_task_plan,
+    render_active_step,
+)
 
 MODES = ("map", "plan", "code", "test", "audit")
 FZF_PREVIEW = 'bat --style=numbers --color=always --line-range :120 {} 2>/dev/null || sed -n "1,120p" {}'
@@ -396,26 +405,648 @@ def _find_paired_tests(
     return result
 
 
-def _infer_lazy_paths(repo_root: Path, ignore_pattern: str, limit: int = 12) -> tuple[list[str], str]:
+_MAX_SCAN_FILE_BYTES = 512_000
+_CODE_SUFFIXES = frozenset({".py", ".kt", ".kts", ".java"})
+_BACKTICK_SPAN_RE = re.compile(r"`([^`\r\n]+)`")
+_FENCED_BLOCK_RE = re.compile(r"(?ms)^[ \t]*(`{3,}|~{3,}).*?^[ \t]*\1[ \t]*$")
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{2,}$")
+_DOTTED_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$")
+_NON_SYMBOL_EXTS = frozenset({
+    ".cfg",
+    ".css",
+    ".csv",
+    ".go",
+    ".gradle",
+    ".html",
+    ".ini",
+    ".java",
+    ".js",
+    ".json",
+    ".jsx",
+    ".kt",
+    ".kts",
+    ".log",
+    ".md",
+    ".properties",
+    ".py",
+    ".pyi",
+    ".rs",
+    ".rst",
+    ".sh",
+    ".sql",
+    ".toml",
+    ".ts",
+    ".tsx",
+    ".txt",
+    ".xml",
+    ".yaml",
+    ".yml",
+})
+_IDENT_STOPWORDS = frozenset({
+    "android",
+    "audit",
+    "code",
+    "content",
+    "crlf",
+    "end",
+    "eof",
+    "false",
+    "file",
+    "fzf",
+    "generic",
+    "git",
+    "glob",
+    "grep",
+    "head",
+    "json",
+    "kotlin",
+    "map",
+    "none",
+    "null",
+    "plan",
+    "pytest",
+    "python",
+    "read",
+    "replace",
+    "repomix",
+    "request",
+    "ruff",
+    "search",
+    "sig",
+    "stdlib",
+    "test",
+    "true",
+    "tty",
+    "utf",
+    "write",
+})
+_KT_IMPORT_RE = re.compile(r"^\s*import\s+([A-Za-z_][A-Za-z0-9_.]*)(?:\s+as\s+\w+)?\s*;?\s*$")
+_GRADLE_SDK_PATTERNS = {
+    "minSdk": re.compile(r"\bminSdk(?:Version)?\s*(?:=\s*|\(\s*|\s+)(\d+)\b"),
+    "compileSdk": re.compile(r"\bcompileSdk(?:Version)?\s*(?:=\s*|\(\s*|\s+)(\d+)\b"),
+    "targetSdk": re.compile(r"\btargetSdk(?:Version)?\s*(?:=\s*|\(\s*|\s+)(\d+)\b"),
+}
+_GRADLE_KOTLIN_PATTERNS = (
+    re.compile(r'kotlin\(\s*"[^"]+"\s*\)\s*version\s*"([^"]+)"'),
+    re.compile(r'id\(\s*"org\.jetbrains\.kotlin\.[^"]+"\s*\)\s*version\s*"([^"]+)"'),
+    re.compile(r'org\.jetbrains\.kotlin:[^:\s"\']+:([0-9][0-9A-Za-z.+-]*)'),
+)
+_DEP_NAME_SPLIT_RE = re.compile(r"[\s\[<>=!~;@]")
+
+
+def _collect_paired_tests(
+    repo_root: Path,
+    rel_paths: list[str] | tuple[str, ...],
+    ignore_pattern: str = "",
+) -> list[str]:
+    result: list[str] = []
+    seen = set(rel_paths)
+    for rel in rel_paths:
+        for test_rel in _find_paired_tests(repo_root, rel, ignore_pattern):
+            if test_rel not in seen:
+                seen.add(test_rel)
+                result.append(test_rel)
+    return result
+
+
+def _extract_backtick_identifiers(text: str, *, limit: int = 15) -> list[str]:
+    if not text:
+        return []
+    stripped_text = _FENCED_BLOCK_RE.sub("", text)
+    found: dict[str, None] = {}
+
+    def add_ident(raw: str) -> None:
+        if len(found) >= limit:
+            return
+        if not _IDENT_RE.match(raw):
+            return
+        if raw.lower() in _IDENT_STOPWORDS:
+            return
+        found[raw] = None
+
+    for m in _BACKTICK_SPAN_RE.finditer(stripped_text):
+        token = m.group(1).strip()
+        if not token or any(ch.isspace() for ch in token):
+            continue
+        if token.startswith("-") or "/" in token or "\\" in token or ":" in token:
+            continue
+        token = token.removesuffix("()")
+        if not token:
+            continue
+        if _DOTTED_IDENT_RE.match(token):
+            if Path(token).suffix.lower() in _NON_SYMBOL_EXTS:
+                continue
+            parts = token.split(".")
+            for part in parts[-2:]:
+                add_ident(part)
+        else:
+            add_ident(token)
+        if len(found) >= limit:
+            break
+    return list(found)
+
+
+def _read_code_file_safe(repo_root: Path, raw_rel: str, ignore_pattern: str) -> tuple[Path, str, str] | None:
+    resolved = safe_resolve_repo_path(repo_root, raw_rel, reject_symlinks=True)
+    if resolved is None:
+        return None
+    target, posix_rel = resolved
+    rel = posix_rel.as_posix()
+    if is_ignored_repo_path(rel, ignore_pattern):
+        return None
+    try:
+        if not target.is_file() or target.stat().st_size > _MAX_SCAN_FILE_BYTES:
+            return None
+        content = target.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    return target, rel, content
+
+
+def _resolve_py_module_path(resolved_root: Path, base_dir: Path, parts: list[str]) -> str | None:
+    if not parts:
+        return None
+    candidates: list[Path] = [
+        base_dir.joinpath(*parts).with_suffix(".py"),
+        base_dir.joinpath(*parts, "__init__.py"),
+    ]
+    for cand in candidates:
+        try:
+            rel = cand.relative_to(resolved_root).as_posix()
+        except ValueError:
+            continue
+        res = safe_resolve_repo_path(resolved_root, rel, reject_symlinks=True)
+        if res is not None and res[0].is_file():
+            return res[1].as_posix()
+    return None
+
+
+def _resolve_1hop_dependencies(
+    repo_root: Path,
+    source_rels: list[str],
+    ignore_pattern: str = "",
+    *,
+    max_deps: int = 8,
+) -> list[str]:
+    resolved_root = repo_root.resolve()
+    source_set = set(source_rels)
+    deps: dict[str, None] = {}
+    py_bases = [resolved_root / "src", resolved_root]
+
+    def add_dep(rel: str | None) -> None:
+        if not rel or rel in source_set or rel in deps or len(deps) >= max_deps:
+            return
+        if is_ignored_repo_path(rel, ignore_pattern):
+            return
+        res = safe_resolve_repo_path(resolved_root, rel, reject_symlinks=True)
+        if res is not None and res[0].is_file():
+            deps[res[1].as_posix()] = None
+
+    for src_rel in source_rels:
+        if len(deps) >= max_deps:
+            break
+        loaded = _read_code_file_safe(resolved_root, src_rel, ignore_pattern)
+        if loaded is None:
+            continue
+        target, norm_rel, content = loaded
+        suffix = target.suffix.lower()
+
+        if suffix == ".py":
+            try:
+                tree = ast.parse(content)
+            except (SyntaxError, ValueError):
+                continue
+            for node in ast.walk(tree):
+                if len(deps) >= max_deps:
+                    break
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        parts = [p for p in alias.name.split(".") if p]
+                        for base in py_bases:
+                            hit = _resolve_py_module_path(resolved_root, base, parts)
+                            if hit:
+                                add_dep(hit)
+                                break
+                elif isinstance(node, ast.ImportFrom):
+                    mod_parts = [p for p in node.module.split(".") if p] if node.module else []
+                    if node.level > 0:
+                        rel_base = target.parent
+                        for _ in range(node.level - 1):
+                            rel_base = rel_base.parent
+                        if not rel_base.is_relative_to(resolved_root):
+                            continue
+                        bases = [rel_base]
+                    else:
+                        bases = py_bases
+                    for base in bases:
+                        found_sub = False
+                        for alias in node.names:
+                            if alias.name == "*":
+                                continue
+                            sub_hit = _resolve_py_module_path(
+                                resolved_root, base, [*mod_parts, alias.name]
+                            )
+                            if sub_hit:
+                                add_dep(sub_hit)
+                                found_sub = True
+                        if mod_parts and not found_sub:
+                            mod_hit = _resolve_py_module_path(resolved_root, base, mod_parts)
+                            if mod_hit:
+                                add_dep(mod_hit)
+                        if found_sub or (mod_parts and _resolve_py_module_path(resolved_root, base, mod_parts)):
+                            break
+        elif suffix in (".kt", ".java"):
+            mod_root = find_module_root(resolved_root, norm_rel)
+            search_roots = [
+                mod_root / "src" / "main" / "kotlin",
+                mod_root / "src" / "main" / "java",
+                resolved_root / "src" / "main" / "kotlin",
+                resolved_root / "src" / "main" / "java",
+            ]
+            for line in content.splitlines():
+                if len(deps) >= max_deps:
+                    break
+                im = _KT_IMPORT_RE.match(line)
+                if not im:
+                    continue
+                parts = im.group(1).split(".")
+                if len(parts) < 2 or parts[-1] == "*":
+                    continue
+                for sroot in search_roots:
+                    for ext in (".kt", ".java"):
+                        cand = sroot.joinpath(*parts).with_suffix(ext)
+                        try:
+                            cand_rel = cand.relative_to(resolved_root).as_posix()
+                        except ValueError:
+                            continue
+                        if cand.is_file():
+                            add_dep(cand_rel)
+                            break
+    return list(deps)
+
+
+def _format_py_node_sig(lines: list[str], node: ast.stmt) -> str:
+    start = max(0, node.lineno - 1)
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        end = (node.body[0].lineno - 1) if node.body else node.lineno
+        if end > start:
+            header = [ln.strip() for ln in lines[start : min(end, start + 8)] if ln.strip()]
+            joined = " ".join(header)
+            if not joined.endswith(":"):
+                joined += ":"
+            sig = f"{joined} ..."
+        else:
+            sig = lines[start].strip() if start < len(lines) else ""
+    else:
+        sig = lines[start].strip() if start < len(lines) else ""
+    return sig[:160] + "..." if len(sig) > 160 else sig
+
+
+def _collect_py_defs(content: str) -> dict[str, tuple[int, str]]:
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, ValueError):
+        return {}
+    lines = content.splitlines()
+    defs: dict[str, tuple[int, str]] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            defs.setdefault(node.name, (node.lineno, _format_py_node_sig(lines, node)))
+        elif isinstance(node, ast.ClassDef):
+            defs.setdefault(node.name, (node.lineno, _format_py_node_sig(lines, node)))
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    defs.setdefault(item.name, (item.lineno, _format_py_node_sig(lines, item)))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            defs.setdefault(node.target.id, (node.lineno, _format_py_node_sig(lines, node)))
+        elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    defs.setdefault(tgt.id, (node.lineno, _format_py_node_sig(lines, node)))
+    return defs
+
+
+def _collect_kt_defs(content: str, wanted: set[str]) -> dict[str, tuple[int, str]]:
+    defs: dict[str, tuple[int, str]] = {}
+    decl_re = re.compile(
+        r"^\s*(?:(?:public|internal|private|protected|open|abstract|sealed|data|value|enum|"
+        r"annotation|override|suspend|inline|operator|infix|const|static|final)\s+)*"
+        r"(?:class|interface|object|fun|val|var)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+    )
+    for lineno, line in enumerate(content.splitlines(), start=1):
+        m = decl_re.match(line)
+        if not m:
+            continue
+        name = m.group(1)
+        if name not in wanted or name in defs:
+            continue
+        sig = line.strip()
+        if "{" in sig:
+            sig = sig[: sig.index("{")].rstrip() + " { ... }"
+        defs[name] = (lineno, sig[:160] + "..." if len(sig) > 160 else sig)
+    return defs
+
+
+def _is_test_rel_path(rel: str) -> bool:
+    norm = rel.replace("\\", "/")
+    name = Path(norm).name
+    return (
+        norm.startswith(("tests/", "src/test/", "src/androidTest/"))
+        or "/tests/" in norm
+        or "/src/test/" in norm
+        or "/src/androidTest/" in norm
+        or name.startswith("test_")
+        or Path(norm).stem.endswith(("Test", "Tests"))
+    )
+
+
+def _sig_contains_symbol(sig_text: str, symbol: str) -> bool:
+    return bool(
+        re.search(rf"(?m)\b(?:def|class|fun|interface|object|val|var)\s+{re.escape(symbol)}\b", sig_text)
+        or re.search(rf"(?m)^{re.escape(symbol)}\s*:", sig_text)
+    )
+
+
+def _build_step_context_block(
+    repo_root: Path,
+    source_rels: list[str],
+    step_text: str,
+    *,
+    ignore_pattern: str = "",
+    git_root: Path | None = None,
+    max_deps: int = 8,
+    max_symbol_hits: int = 12,
+) -> str:
+    resolved_root = repo_root.resolve()
+    deps = _resolve_1hop_dependencies(
+        resolved_root,
+        source_rels,
+        ignore_pattern=ignore_pattern,
+        max_deps=max_deps,
+    )
+
+    dep_sections: list[str] = []
+    dep_sigs: dict[str, str] = {}
+    for dep_rel in deps:
+        res = safe_resolve_repo_path(resolved_root, dep_rel, reject_symlinks=True)
+        if res is None:
+            continue
+        dep_path, posix_rel = res
+        norm_dep = posix_rel.as_posix()
+        sig = extract_signatures(dep_path, max_lines=35)
+        if not sig:
+            continue
+        dep_sigs[norm_dep] = sig
+        lang = lang_for_path(dep_path)
+        dep_sections.append(f"#### `{norm_dep}` (1-hop)\n{code_fence(sig, lang)}")
+
+    identifiers = _extract_backtick_identifiers(step_text)
+    symbol_lines: list[str] = []
+    if identifiers:
+        defined_in_sources: set[str] = set()
+        id_set = set(identifiers)
+        for src_rel in source_rels:
+            loaded = _read_code_file_safe(resolved_root, src_rel, ignore_pattern)
+            if loaded is None:
+                continue
+            src_path, _, src_content = loaded
+            if src_path.suffix.lower() == ".py":
+                defined_in_sources.update(_collect_py_defs(src_content).keys() & id_set)
+            elif src_path.suffix.lower() in (".kt", ".kts", ".java"):
+                defined_in_sources.update(_collect_kt_defs(src_content, id_set).keys())
+
+        remaining = [
+            sym
+            for sym in identifiers
+            if sym not in defined_in_sources
+            and not any(_sig_contains_symbol(sig, sym) for sig in dep_sigs.values())
+        ]
+        if remaining:
+            pool = git_ls_files(git_root) if git_root else walk_repo_files(resolved_root)
+            source_set = set(source_rels)
+            dep_set = set(deps)
+            ordered_files: list[str] = []
+            for cand in deps:
+                if cand not in source_set and Path(cand).suffix.lower() in _CODE_SUFFIXES:
+                    ordered_files.append(cand)
+            prod_files: list[str] = []
+            test_files: list[str] = []
+            for rel in pool:
+                if rel in source_set or rel in dep_set:
+                    continue
+                if Path(rel).suffix.lower() not in _CODE_SUFFIXES:
+                    continue
+                if is_ignored_repo_path(rel, ignore_pattern):
+                    continue
+                if _is_test_rel_path(rel):
+                    test_files.append(rel)
+                else:
+                    prod_files.append(rel)
+            ordered_files.extend(prod_files)
+            ordered_files.extend(test_files)
+
+            remaining_set = set(remaining)
+            hits_by_sym: dict[str, list[tuple[str, int, str]]] = {}
+            scanned = 0
+            for rel in ordered_files:
+                if scanned >= 150 or not remaining_set:
+                    break
+                loaded = _read_code_file_safe(resolved_root, rel, ignore_pattern)
+                if loaded is None:
+                    continue
+                scanned += 1
+                fpath, norm_rel, content = loaded
+                if not any(sym in content for sym in remaining_set):
+                    continue
+                suffix = fpath.suffix.lower()
+                if suffix == ".py":
+                    file_defs = _collect_py_defs(content)
+                elif suffix in (".kt", ".kts", ".java"):
+                    file_defs = _collect_kt_defs(content, remaining_set)
+                else:
+                    continue
+                for sym in list(remaining_set):
+                    if sym not in file_defs:
+                        continue
+                    lineno, sig = file_defs[sym]
+                    hits_by_sym.setdefault(sym, []).append((norm_rel, lineno, sig))
+                    if len(hits_by_sym[sym]) >= 2:
+                        remaining_set.discard(sym)
+
+            for sym in remaining:
+                for norm_rel, lineno, sig in hits_by_sym.get(sym, []):
+                    symbol_lines.append(f"- `{sym}` (`{norm_rel}:{lineno}`): `{sig}`")
+                    if len(symbol_lines) >= max_symbol_hits:
+                        break
+                if len(symbol_lines) >= max_symbol_hits:
+                    break
+
+    if not dep_sections and not symbol_lines:
+        return ""
+    parts = ["### Зависимости и символы активного шага"]
+    parts.extend(dep_sections)
+    if symbol_lines:
+        parts.append("#### Символы из активного шага\n" + "\n".join(symbol_lines))
+    return "\n\n".join(parts)
+
+
+def _dep_pkg_name(raw_dep: str) -> str:
+    return _DEP_NAME_SPLIT_RE.split(raw_dep.strip(), maxsplit=1)[0].lower().replace("_", "-")
+
+
+def _build_python_meta(repo_root: Path) -> str:
+    resolved = safe_resolve_repo_path(repo_root, "pyproject.toml", reject_symlinks=True)
+    if resolved is None or not resolved[0].is_file():
+        return ""
+    try:
+        data = tomllib.loads(resolved[0].read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return ""
+
+    project = data.get("project") if isinstance(data.get("project"), dict) else {}
+    tool = data.get("tool") if isinstance(data.get("tool"), dict) else {}
+    parts: list[str] = []
+
+    req_py = project.get("requires-python")
+    if isinstance(req_py, str) and req_py.strip():
+        parts.append(f"requires-python {req_py.strip()}")
+
+    if "dependencies" in project and isinstance(project["dependencies"], list):
+        deps = [str(d).strip() for d in project["dependencies"] if str(d).strip()]
+        if not deps:
+            parts.append("deps: none")
+        else:
+            shown = ", ".join(deps[:6])
+            extra = f", +{len(deps) - 6}" if len(deps) > 6 else ""
+            parts.append(f"deps: {shown}{extra}")
+
+    all_dep_names: set[str] = set()
+    if isinstance(project.get("dependencies"), list):
+        all_dep_names.update(_dep_pkg_name(str(d)) for d in project["dependencies"])
+    opt_deps = project.get("optional-dependencies")
+    if isinstance(opt_deps, dict):
+        for group in opt_deps.values():
+            if isinstance(group, list):
+                all_dep_names.update(_dep_pkg_name(str(d)) for d in group)
+
+    tools: list[str] = []
+    if isinstance(tool.get("pytest"), dict) or "pytest" in all_dep_names:
+        tools.append("pytest")
+    ruff_cfg = tool.get("ruff")
+    if isinstance(ruff_cfg, dict):
+        opts: list[str] = []
+        if isinstance(ruff_cfg.get("line-length"), int) and not isinstance(ruff_cfg.get("line-length"), bool):
+            opts.append(f"line-length={ruff_cfg['line-length']}")
+        if isinstance(ruff_cfg.get("target-version"), str) and ruff_cfg["target-version"].strip():
+            opts.append(f"target-version={ruff_cfg['target-version'].strip()}")
+        tools.append(f"ruff ({', '.join(opts)})" if opts else "ruff")
+    elif "ruff" in all_dep_names:
+        tools.append("ruff")
+    if tools:
+        parts.append(f"tools: {', '.join(tools)}")
+
+    return f"Проект (python): {' | '.join(parts)}" if parts else ""
+
+
+def _build_android_meta(repo_root: Path, ignore_pattern: str = "") -> str:
+    resolved_root = repo_root.resolve()
+    values: dict[str, str] = {}
+
+    catalog_res = safe_resolve_repo_path(resolved_root, "gradle/libs.versions.toml", reject_symlinks=True)
+    catalog_versions: dict[str, str] = {}
+    if catalog_res is not None and catalog_res[0].is_file():
+        try:
+            cat_data = tomllib.loads(catalog_res[0].read_text(encoding="utf-8"))
+            raw_versions = cat_data.get("versions")
+            if isinstance(raw_versions, dict):
+                for k, v in raw_versions.items():
+                    if isinstance(v, (str, int)) and not isinstance(v, bool):
+                        norm_k = str(k).lower().replace("-", "").replace("_", "")
+                        catalog_versions[norm_k] = str(v).strip()
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            pass
+
+    gradle_rels: list[str] = ["app/build.gradle.kts", "build.gradle.kts"]
+    for child in sorted(resolved_root.iterdir()) if resolved_root.is_dir() else []:
+        if len(gradle_rels) >= 7:
+            break
+        if child.is_dir() and not child.is_symlink() and child.name not in ("app", "build", ".gradle"):
+            cand_rel = f"{child.name}/build.gradle.kts"
+            if not is_ignored_repo_path(cand_rel, ignore_pattern):
+                gradle_rels.append(cand_rel)
+
+    for rel in gradle_rels:
+        res = safe_resolve_repo_path(resolved_root, rel, reject_symlinks=True)
+        if res is None or not res[0].is_file():
+            continue
+        try:
+            content = res[0].read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for key, pattern in _GRADLE_SDK_PATTERNS.items():
+            if key not in values:
+                m = pattern.search(content)
+                if m:
+                    values[key] = m.group(1)
+        if "kotlin" not in values:
+            for kpat in _GRADLE_KOTLIN_PATTERNS:
+                km = kpat.search(content)
+                if km:
+                    values["kotlin"] = km.group(1)
+                    break
+
+    for key in ("minSdk", "compileSdk", "targetSdk", "kotlin"):
+        norm_k = key.lower()
+        if key not in values and catalog_versions.get(norm_k):
+            values[key] = catalog_versions[norm_k]
+
+    ordered = [f"{k}={values[k]}" for k in ("minSdk", "compileSdk", "targetSdk", "kotlin") if k in values]
+    return f"Проект (android): {' | '.join(ordered)}" if ordered else ""
+
+
+def _build_project_meta(repo_root: Path, stack: StackKind, ignore_pattern: str = "") -> str:
+    if stack == "python":
+        return _build_python_meta(repo_root)
+    if stack == "android":
+        return _build_android_meta(repo_root, ignore_pattern=ignore_pattern)
+    return ""
+
+
+def _infer_lazy_paths(
+    repo_root: Path,
+    ignore_pattern: str,
+    limit: int = 12,
+    *,
+    use_git: bool = True,
+    use_task: bool = True,
+) -> tuple[list[str], str]:
     resolved_root = repo_root.resolve()
     candidates: list[str] = []
     sources: list[str] = []
 
-    task_text = read_current_task(resolved_root)
-    if task_text:
+    plan = load_task_plan(resolved_root) if use_task else None
+    if plan is not None and not plan.is_completed:
+        task_source_text = (
+            plan.active_step.raw_text
+            if plan.has_checklist and plan.active_step is not None
+            else plan.raw_text
+        )
+        step_paths = extract_step_paths(
+            task_source_text,
+            resolved_root,
+            ignore_pattern=ignore_pattern,
+        )
         task_added = False
-        for raw_hit in re.findall(r"`([^`\s]+)`", task_text):
-            cleaned = raw_hit.strip().split(":", 1)[0].replace("\\", "/")
-            if not cleaned or ".." in cleaned.split("/") or cleaned.startswith("/"):
-                continue
-            if _add_candidate(resolved_root, cleaned, candidates, ignore_pattern):
+        for rel in step_paths.existing:
+            if rel not in candidates:
+                candidates.append(rel)
                 task_added = True
                 if len(candidates) >= limit:
                     break
         if task_added:
             sources.append("current-task.md")
 
-    if len(candidates) < limit:
+    if use_git and len(candidates) < limit:
         dirty_raw = run_git(resolved_root, ["diff", "--relative", "--name-only"])
         cached_raw = run_git(resolved_root, ["diff", "--cached", "--relative", "--name-only"])
         dirty_added = False
@@ -427,7 +1058,7 @@ def _infer_lazy_paths(repo_root: Path, ignore_pattern: str, limit: int = 12) -> 
         if dirty_added:
             sources.append("git diff")
 
-    if len(candidates) < limit:
+    if use_git and len(candidates) < limit:
         untracked_raw = run_git(
             resolved_root,
             ["ls-files", "--others", "--exclude-standard"],
@@ -442,7 +1073,7 @@ def _infer_lazy_paths(repo_root: Path, ignore_pattern: str, limit: int = 12) -> 
         if untracked_added:
             sources.append("untracked")
 
-    if not candidates:
+    if use_git and not candidates:
         recent_raw = run_git(
             resolved_root,
             ["log", "-n", "10", "--relative", "--name-only", "--pretty=format:"],
@@ -454,15 +1085,11 @@ def _infer_lazy_paths(repo_root: Path, ignore_pattern: str, limit: int = 12) -> 
             sources.append("git log")
 
     if candidates and len(candidates) < limit:
-        primary = list(candidates)
-        for rel in primary:
-            for test_rel in _find_paired_tests(resolved_root, rel, ignore_pattern):
-                if test_rel not in candidates:
-                    candidates.append(test_rel)
-                    if len(candidates) >= limit:
-                        break
-            if len(candidates) >= limit:
-                break
+        for test_rel in _collect_paired_tests(resolved_root, candidates, ignore_pattern):
+            if test_rel not in candidates:
+                candidates.append(test_rel)
+                if len(candidates) >= limit:
+                    break
 
     return candidates[:limit], "+".join(sources)
 
@@ -542,6 +1169,16 @@ def main(argv: list[str] | None = None) -> int:
     max_tokens = args.max_tokens if args.max_tokens is not None else cfg.max_tokens_ctx
 
     ignore_pattern = get_repomix_ignores(stack, cfg.extra_excludes)
+    task_plan: TaskPlan | None = None
+    if not args.no_task and mode != "map":
+        task_plan = load_task_plan(repo_root)
+    active_checklist_step = (
+        task_plan.active_step
+        if task_plan is not None and task_plan.has_checklist and not task_plan.is_completed
+        else None
+    )
+    auto_focused_step = False
+    step_new_files: list[str] = []
     use_stdin_mode = False
     stdin_file_list: list[str] = []
 
@@ -602,48 +1239,78 @@ def main(argv: list[str] | None = None) -> int:
         elif args.tree:
             paths = ["."]
         else:
-            lazy_files, lazy_src = (
-                _infer_lazy_paths(repo_root, ignore_pattern) if git_root else ([], "")
-            )
-            if lazy_files and lazy_src and lazy_src != "git log":
-                print(
-                    f"ℹ️  Автовыбор файлов ({lazy_src}): {', '.join(lazy_files)}",
-                    file=sys.stderr,
+            if mode == "code" and active_checklist_step is not None and task_plan is not None:
+                step_paths = extract_step_paths(
+                    active_checklist_step.raw_text,
+                    repo_root,
+                    ignore_pattern=ignore_pattern,
                 )
-                stdin_file_list = lazy_files
-                use_stdin_mode = True
-            elif shutil.which("fzf") and sys.stdin.isatty():
-                pool = git_ls_files(git_root) if git_root else walk_repo_files(repo_root)
-                prev_cwd = Path.cwd()
-                try:
-                    if prev_cwd != repo_root:
-                        os.chdir(repo_root)
-                    picked = pick_with_fzf(
-                        pool,
-                        prompt=f"ai-ctx ({mode})> ",
-                        multi=True,
-                        preview_cmd=FZF_PREVIEW,
-                        height="75%",
+                step_existing = list(step_paths.existing)
+                paired_tests = _collect_paired_tests(repo_root, step_existing, ignore_pattern)
+                focused_files = list(dict.fromkeys([*step_existing, *paired_tests]))
+                step_new_files = [p for p in step_paths.missing if p not in focused_files]
+                if focused_files or step_new_files:
+                    auto_focused_step = True
+                    stdin_file_list = focused_files
+                    use_stdin_mode = True
+                    if focused_files:
+                        print(
+                            f"ℹ️  Автофокус шага {active_checklist_step.index}/"
+                            f"{task_plan.total_steps} (current-task.md): "
+                            f"{', '.join(focused_files)}",
+                            file=sys.stderr,
+                        )
+                    if step_new_files:
+                        print(
+                            f"ℹ️  Новые файлы шага (WRITE): {', '.join(step_new_files)}",
+                            file=sys.stderr,
+                        )
+            if not auto_focused_step:
+                lazy_files, lazy_src = _infer_lazy_paths(
+                    repo_root,
+                    ignore_pattern,
+                    use_git=bool(git_root),
+                    use_task=not args.no_task,
+                )
+                if lazy_files and lazy_src and lazy_src != "git log":
+                    print(
+                        f"ℹ️  Автовыбор файлов ({lazy_src}): {', '.join(lazy_files)}",
+                        file=sys.stderr,
                     )
-                finally:
-                    if Path.cwd() != prev_cwd:
-                        os.chdir(prev_cwd)
-                if not picked:
-                    print("ℹ️  Выбор отменён.", file=sys.stderr)
-                    return 0
-                stdin_file_list = picked
-                use_stdin_mode = True
-            elif lazy_files:
-                print(
-                    f"ℹ️  Автовыбор файлов ({lazy_src}): {', '.join(lazy_files)}",
-                    file=sys.stderr,
-                )
-                stdin_file_list = lazy_files
-                use_stdin_mode = True
-            else:
-                print("❌ Не указаны пути (и fzf не установлен для интерактивного выбора).", file=sys.stderr)
-                print(f"   Пример: ai-ctx {mode} src/   или   rg -l Foo | ai-ctx {mode}", file=sys.stderr)
-                return 1
+                    stdin_file_list = lazy_files
+                    use_stdin_mode = True
+                elif shutil.which("fzf") and sys.stdin.isatty():
+                    pool = git_ls_files(git_root) if git_root else walk_repo_files(repo_root)
+                    prev_cwd = Path.cwd()
+                    try:
+                        if prev_cwd != repo_root:
+                            os.chdir(repo_root)
+                        picked = pick_with_fzf(
+                            pool,
+                            prompt=f"ai-ctx ({mode})> ",
+                            multi=True,
+                            preview_cmd=FZF_PREVIEW,
+                            height="75%",
+                        )
+                    finally:
+                        if Path.cwd() != prev_cwd:
+                            os.chdir(prev_cwd)
+                    if not picked:
+                        print("ℹ️  Выбор отменён.", file=sys.stderr)
+                        return 0
+                    stdin_file_list = picked
+                    use_stdin_mode = True
+                elif lazy_files:
+                    print(
+                        f"ℹ️  Автовыбор файлов ({lazy_src}): {', '.join(lazy_files)}",
+                        file=sys.stderr,
+                    )
+                    stdin_file_list = lazy_files
+                    use_stdin_mode = True
+                else:
+                    print("❌ Не указаны пути (и fzf не установлен для интерактивного выбора).", file=sys.stderr)
+                    print(f"   Пример: ai-ctx {mode} src/   или   rg -l Foo | ai-ctx {mode}", file=sys.stderr)
+                    return 1
 
     repomix_args = ["--style", "markdown", "--ignore", ignore_pattern]
 
@@ -742,61 +1409,78 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         use_stdin_mode = True
 
-    if repomix_bin:
-        try:
-            if use_stdin_mode:
-                rm_res = subprocess.run(
-                    [repomix_bin, "--stdin", "--stdout", *repomix_args],
-                    check=False,
-                    cwd=str(repo_root),
-                    input="\n".join(stdin_file_list) + "\n",
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=60,
-                )
-            else:
-                rm_res = subprocess.run(
-                    [repomix_bin, "--stdout", *repomix_args, *paths],
-                    check=False,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=60,
-                )
-        except (subprocess.SubprocessError, OSError) as exc:
-            print(f"❌ Ошибка запуска repomix ({exc}).", file=sys.stderr)
-            return 1
+    packed = ""
+    if not use_stdin_mode or stdin_file_list:
+        if repomix_bin:
+            try:
+                if use_stdin_mode:
+                    rm_res = subprocess.run(
+                        [repomix_bin, "--stdin", "--stdout", *repomix_args],
+                        check=False,
+                        cwd=str(repo_root),
+                        input="\n".join(stdin_file_list) + "\n",
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=60,
+                    )
+                else:
+                    rm_res = subprocess.run(
+                        [repomix_bin, "--stdout", *repomix_args, *paths],
+                        check=False,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=60,
+                    )
+            except (subprocess.SubprocessError, OSError) as exc:
+                print(f"❌ Ошибка запуска repomix ({exc}).", file=sys.stderr)
+                return 1
 
-        packed = rm_res.stdout.rstrip("\n")
-        if rm_res.returncode != 0 or not packed:
-            err = rm_res.stderr.strip()
-            if err:
-                print(err, file=sys.stderr)
-            print(f"❌ repomix завершился с ошибкой (код {rm_res.returncode}).", file=sys.stderr)
-            return 1
-        packed = _strip_repomix_preamble(packed, compressed=do_compress)
-    else:
-        if do_compress or args.diff or include_logs:
-            print(
-                "⚠️  repomix не найден — использую встроенный форматер (без --compress/--diff/--logs).",
-                file=sys.stderr,
+            packed = rm_res.stdout.rstrip("\n")
+            if rm_res.returncode != 0 or not packed:
+                err = rm_res.stderr.strip()
+                if err:
+                    print(err, file=sys.stderr)
+                print(f"❌ repomix завершился с ошибкой (код {rm_res.returncode}).", file=sys.stderr)
+                return 1
+            packed = _strip_repomix_preamble(packed, compressed=do_compress)
+        else:
+            if do_compress or args.diff or include_logs:
+                print(
+                    "⚠️  repomix не найден — использую встроенный форматер (без --compress/--diff/--logs).",
+                    file=sys.stderr,
+                )
+                do_compress = False
+            packed = pack_files_markdown(
+                repo_root,
+                stdin_file_list,
+                line_numbers=args.line_numbers,
+                ignore_pattern=ignore_pattern,
             )
-            do_compress = False
-        packed = pack_files_markdown(
+            if not packed:
+                print("❌ Не удалось упаковать файлы.", file=sys.stderr)
+                return 1
+
+    deps_block = ""
+    new_files_block = ""
+    if auto_focused_step and active_checklist_step is not None:
+        deps_block = _build_step_context_block(
             repo_root,
             stdin_file_list,
-            line_numbers=args.line_numbers,
+            active_checklist_step.raw_text,
             ignore_pattern=ignore_pattern,
+            git_root=git_root,
         )
-        if not packed:
-            print("❌ Не удалось упаковать файлы.", file=sys.stderr)
-            return 1
+        if step_new_files:
+            new_lines = "\n".join(f"- `{p}`" for p in step_new_files)
+            new_files_block = f"### Новые файлы шага (WRITE)\n{new_lines}"
 
-    if not check_secrets(packed, allow_secrets=args.allow_secrets):
+    secret_target = "\n\n".join(part for part in (packed, deps_block) if part)
+    if secret_target and not check_secrets(secret_target, allow_secrets=args.allow_secrets):
         return 2
 
     docs_block = ""
@@ -843,7 +1527,16 @@ def main(argv: list[str] | None = None) -> int:
             sha_candidates = _collect_files_for_sha(
                 repo_root, paths, limit=30, ignore_pattern=ignore_pattern
             )
-        sha_block = format_sha_block(repo_root, sha_candidates, limit=30, skip_if_over_limit=True)
+        if sha_candidates:
+            sha_block = format_sha_block(
+                repo_root, sha_candidates, limit=30, skip_if_over_limit=True
+            )
+
+    project_meta_block = ""
+    if mode == "code":
+        meta_line = _build_project_meta(repo_root, stack, ignore_pattern=ignore_pattern)
+        if meta_line:
+            project_meta_block = f"### Метаданные проекта\n{meta_line}"
 
     prompt = ""
     if not args.no_prompt:
@@ -858,18 +1551,34 @@ def main(argv: list[str] | None = None) -> int:
 
     task_file_block = ""
     if not args.no_task and mode != "map":
-        tc = read_current_task(repo_root, errors="replace")
-        if tc:
-            task_file_block = f"### Текущая задача (.ai/current-task.md)\n{tc}"
+        if mode == "code" and task_plan is not None and task_plan.has_checklist:
+            rendered = render_active_step(
+                task_plan,
+                max_goal_chars=400,
+                max_constraints_chars=600,
+            )
+            if rendered:
+                task_file_block = f"### Текущая задача (.ai/current-task.md)\n{rendered}"
+        else:
+            tc = read_current_task(repo_root, errors="replace")
+            if tc:
+                task_file_block = f"### Текущая задача (.ai/current-task.md)\n{tc}"
 
     sections: list[str] = []
     if prompt:
         sections.append(prompt)
-    sections.append(packed)
+    if packed:
+        sections.append(packed)
+    if deps_block:
+        sections.append(deps_block)
     if docs_block:
         sections.append(docs_block)
     if sha_block:
         sections.append(sha_block)
+    if project_meta_block:
+        sections.append(project_meta_block)
+    if new_files_block:
+        sections.append(new_files_block)
     if task_file_block:
         sections.append(task_file_block)
     if args.task.strip():
@@ -880,6 +1589,8 @@ def main(argv: list[str] | None = None) -> int:
     flags = [mode, "compress" if do_compress else "full"]
     if args.last:
         flags.append("last")
+    elif auto_focused_step:
+        flags.append("task-focus")
     elif use_stdin_mode:
         flags.append("stdin/fzf")
     if args.doc_libs:
