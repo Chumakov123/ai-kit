@@ -137,3 +137,105 @@ def test_build_enrichment_block_android_paired_tests_pattern(tmp_path: Path):
         lint_cli_out="",
     )
     assert "`app/src/main/kotlin/LoginVm.kt` -> `app/src/test/kotlin/LoginVmTestCases.kt` (НЕ затронут в diff)" in block
+
+
+def test_diff_untracked_empty_repo_crlf_binary_symlink_and_secrets(
+    tmp_path: Path, monkeypatch, capsys
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret outside\n", encoding="utf-8")
+
+    subprocess.run(["git", "init"], check=True, cwd=repo, capture_output=True)
+    (repo / "pyproject.toml").write_text('[project]\nrequires-python=">=3.11"\n', encoding="utf-8")
+    (repo / "new_mod.py").write_bytes(b"def hello():\r\n    return 'hi'")
+    (repo / "empty.txt").write_bytes(b"")
+    (repo / "blob.bin").write_bytes(b"\x00\x01\x02binary")
+    (repo / "bad_utf8.txt").write_bytes(b"\xff\xfe\x00")
+    try:
+        (repo / "escape.py").symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pass
+
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+
+    assert main(["--stdout", "-N"]) == 0
+    out = capsys.readouterr().out
+    assert "diff --git a/new_mod.py b/new_mod.py" in out
+    assert "new file mode 100644" in out
+    assert "--- /dev/null" in out
+    assert "+++ b/new_mod.py" in out
+    assert "+def hello():\n+    return 'hi'\n\\ No newline at end of file" in out
+    assert "diff --git a/empty.txt b/empty.txt" in out
+    assert "new_mod.py | 2 ++" in out
+    assert "`new_mod.py` `[sha:" in out
+    assert "blob.bin" not in out
+    assert "bad_utf8.txt" not in out
+    assert "escape.py" not in out
+    assert "Untracked файлы (не в diff)" not in out
+
+    # Index must NOT be mutated by git add -N
+    status = subprocess.run(
+        ["git", "status", "--porcelain"],
+        check=True,
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert "?? new_mod.py" in status
+
+    # Secret scanner must inspect untracked files
+    (repo / "creds.py").write_text('TOKEN = "AKIA1234567890ABCDEF"\n', encoding="utf-8")
+    assert main(["--stdout"], include_untracked=True) == 2
+    assert main(["--stdout", "--allow-secrets"], include_untracked=True) == 0
+
+
+def test_diff_force_clipboard_writes_clipboard(tmp_path: Path, monkeypatch):
+    from ai_kit.commands import diff as diff_mod
+
+    subprocess.run(["git", "init"], check=True, cwd=tmp_path, capture_output=True)
+    (tmp_path / "hello.py").write_text("print(1)\n", encoding="utf-8")
+    copied: list[str] = []
+    monkeypatch.setattr(diff_mod, "write_clipboard", lambda text: copied.append(text) or True)
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+
+    assert diff_mod.main([], include_untracked=True, force_clipboard=True, repo_root=tmp_path) == 0
+    assert len(copied) == 1
+    assert "diff --git a/hello.py b/hello.py" in copied[0]
+
+
+def test_diff_untracked_skips_oversized_and_ignores_rev_range(
+    tmp_path: Path, monkeypatch, capsys
+):
+    from ai_kit.commands import diff as diff_mod
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], check=True, cwd=repo, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], check=True, cwd=repo, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], check=True, cwd=repo, capture_output=True)
+    (repo / "base.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "base.py"], check=True, cwd=repo, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], check=True, cwd=repo, capture_output=True)
+    (repo / "base.py").write_text("x = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "base.py"], check=True, cwd=repo, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "second"], check=True, cwd=repo, capture_output=True)
+
+    (repo / "huge.txt").write_bytes(b"a" * (diff_mod.MAX_UNTRACKED_FILE_BYTES + 1))
+    (repo / "small.txt").write_text("ok\n", encoding="utf-8")
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+
+    assert main(["--stdout", "-N"]) == 0
+    out = capsys.readouterr().out
+    assert "diff --git a/small.txt b/small.txt" in out
+    assert "diff --git a/huge.txt b/huge.txt" not in out
+
+    assert main(["--stdout", "-N", "HEAD~1..HEAD"]) == 0
+    captured = capsys.readouterr()
+    assert "diff --git a/base.py b/base.py" in captured.out
+    assert "diff --git a/small.txt b/small.txt" not in captured.out
+    assert "diff --git a/huge.txt b/huge.txt" not in captured.out
+    assert "проигнорирован" in captured.err

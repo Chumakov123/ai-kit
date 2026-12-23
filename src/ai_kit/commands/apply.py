@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
+from ai_kit.commands import diff as diff_mod
 from ai_kit.core.cli_io import estimate_tokens, should_use_stdout
 from ai_kit.core.clipboard import notify_user, read_clipboard, write_clipboard
 from ai_kit.core.config import load_config
@@ -1453,17 +1454,48 @@ def _handle_request(
     return 0, ""
 
 
+def _resolve_auto_diff_mode(args: argparse.Namespace, cfg_auto_diff: str) -> str:
+    if args.no_diff:
+        return ""
+    if args.diff:
+        return str(args.diff)
+    if cfg_auto_diff in ("review", "commit", "agent"):
+        return cfg_auto_diff
+    return ""
+
+
+def _run_auto_diff(repo_root: Path, mode: str) -> int:
+    diff_argv: list[str] = ["--untracked"]
+    if mode == "commit":
+        diff_argv.append("--commit")
+    elif mode == "agent":
+        diff_argv.append("--agent")
+    print(f"📎 Авто-diff ({mode}, с untracked) -> буфер обмена...")
+    rc = diff_mod.main(
+        diff_argv,
+        include_untracked=True,
+        force_clipboard=True,
+        repo_root=repo_root,
+    )
+    if rc != 0:
+        print(f"⚠️  ai-diff завершился с кодом {rc}.", file=sys.stderr)
+    return rc
+
+
 def _watch_loop(
     repo_root: Path,
     args: argparse.Namespace,
     verify_cmd: str | None,
     max_req_tokens: int,
+    auto_diff_mode: str = "",
 ) -> int:
     init_clip = read_clipboard()
     last_hash = _hash_text(init_clip)
     print(f"👀 [ai-apply --watch] Репозиторий: {repo_root}")
     if args.verify:
         print("   🔍 Автопроверка (--verify) включена.")
+        if auto_diff_mode:
+            print(f"   📎 Авто-diff ({auto_diff_mode}, с untracked) включён.")
     if args.allow_test:
         print("   🧪 Команда TEST: внутри REQUEST разрешена.")
     if is_patch_payload(init_clip) or is_request_payload(init_clip):
@@ -1524,7 +1556,21 @@ def _watch_loop(
                                 verify_cmd,
                                 undo_snapshot=snap_out[0] if snap_out else None,
                             ) == 0:
-                                notify_user("ai-apply ✅", f"Фиксы применены и проверены ({repo_root.name})")
+                                if auto_diff_mode:
+                                    diff_rc = _run_auto_diff(repo_root, auto_diff_mode)
+                                    last_hash = _hash_text(read_clipboard())
+                                    if diff_rc == 0:
+                                        notify_user(
+                                            "ai-apply ✅",
+                                            f"Проверено и diff ({auto_diff_mode}) в буфере ({repo_root.name})",
+                                        )
+                                    else:
+                                        notify_user(
+                                            "ai-apply ⚠️",
+                                            f"Проверено, но ai-diff завершился ({diff_rc})",
+                                        )
+                                else:
+                                    notify_user("ai-apply ✅", f"Фиксы применены и проверены ({repo_root.name})")
                             else:
                                 last_hash = _hash_text(read_clipboard())
                                 notify_user("ai-apply ⚠️", "Патч применён, но проверка упала — лог в буфере")
@@ -1551,6 +1597,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-secrets", action="store_true", help="Do not abort REQUEST if secret scanner flags context")
     p.add_argument("--verify", action="store_true", help="Run verification after applying (ai-gradle / gradlew / pytest)")
     p.add_argument("--verify-cmd", default="", help="Custom shell command for --verify")
+    p.add_argument(
+        "--diff",
+        nargs="?",
+        const="review",
+        choices=("review", "commit", "agent"),
+        default=None,
+        help="Run ai-diff --untracked to clipboard after successful --verify (default mode: review)",
+    )
+    p.add_argument(
+        "--no-diff",
+        action="store_true",
+        help="Disable auto-diff even if auto_diff is enabled in config",
+    )
     return p
 
 
@@ -1567,6 +1626,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config(repo_root)
     verify_cmd = args.verify_cmd or cfg.verify_cmd
     max_req_tokens = min(16000, cfg.max_tokens_ctx)
+    auto_diff_mode = _resolve_auto_diff_mode(args, cfg.auto_diff)
 
     if args.undo:
         if args.watch:
@@ -1583,7 +1643,7 @@ def main(argv: list[str] | None = None) -> int:
         return rc
 
     if args.watch:
-        return _watch_loop(repo_root, args, verify_cmd, max_req_tokens)
+        return _watch_loop(repo_root, args, verify_cmd, max_req_tokens, auto_diff_mode)
 
     payload = sys.stdin.read() if not sys.stdin.isatty() else read_clipboard()
     has_patch = is_patch_payload(payload)
@@ -1625,6 +1685,8 @@ def main(argv: list[str] | None = None) -> int:
             verify_cmd,
             undo_snapshot=snap_out[0] if snap_out else None,
         )
+        if rc == 0 and auto_diff_mode:
+            _run_auto_diff(repo_root, auto_diff_mode)
     return rc
 
 

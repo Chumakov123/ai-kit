@@ -4,6 +4,8 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+AUTO_DIFF_MODES = frozenset({"review", "commit", "agent", "off"})
+
 
 @dataclass(slots=True)
 class AiKitConfig:
@@ -13,6 +15,7 @@ class AiKitConfig:
     ignore_rules: list[str] = field(default_factory=list)
     extra_excludes: list[str] = field(default_factory=list)
     verify_cmd: str | None = None
+    auto_diff: str = ""
 
 
 def _read_toml(path: Path) -> dict:
@@ -52,6 +55,13 @@ def load_config(repo_root: Path | None = None) -> AiKitConfig:
             cfg.extra_excludes.extend(str(x) for x in data["extra_excludes"])
         if isinstance(data.get("verify_cmd"), str) and data["verify_cmd"].strip():
             cfg.verify_cmd = data["verify_cmd"].strip()
+        auto_diff = data.get("auto_diff")
+        if isinstance(auto_diff, bool):
+            cfg.auto_diff = "review" if auto_diff else "off"
+        elif isinstance(auto_diff, str):
+            norm_diff = auto_diff.strip().lower()
+            if norm_diff in AUTO_DIFF_MODES:
+                cfg.auto_diff = norm_diff
 
     cfg.extra_packages = list(dict.fromkeys(cfg.extra_packages))
     cfg.ignore_rules = list(dict.fromkeys(cfg.ignore_rules))

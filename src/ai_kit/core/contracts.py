@@ -8,9 +8,10 @@ REQUEST_RESPONSE_MARKER = "### Контекст по запросу (ai-kit)"
 WATCH_IGNORE_MARKERS = (
     PROMPT_OUTPUT_MARKER,
     REQUEST_RESPONSE_MARKER,
-    "### Diff\n```diff",
+    "### Diff\n```",
     "This file is a merged representation",
     "# Files\n\n## File: ",
+    "Напиши краткий commit message",
 )
 
 PATCH_BLOCK_INSTRUCTIONS = """\

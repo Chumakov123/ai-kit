@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import re
 import shutil
@@ -16,6 +17,7 @@ from ai_kit.core.android import (
     is_ignored_repo_path,
 )
 from ai_kit.core.cli_io import emit_output
+from ai_kit.core.clipboard import write_clipboard
 from ai_kit.core.config import load_config, read_current_task
 from ai_kit.core.contracts import (
     PATCH_BLOCK_INSTRUCTIONS,
@@ -23,6 +25,7 @@ from ai_kit.core.contracts import (
     PROTOCOL_REQUEST_INSTRUCTIONS,
     WRITE_BLOCK_INSTRUCTIONS,
     fence_for_text,
+    normalize_newlines,
 )
 from ai_kit.core.git_repo import (
     file_sha8,
@@ -692,6 +695,84 @@ def _build_prompt(mode: str, stack: StackKind, has_intent: bool) -> str:
     return intro + "\n".join(rules)
 
 
+def _parse_context_lines(context_flag: str) -> int:
+    if context_flag == "-W":
+        return 0
+    m = re.fullmatch(r"-U(\d+)", context_flag)
+    return int(m.group(1)) if m else 12
+
+
+MAX_UNTRACKED_FILE_BYTES = 1 * 1024 * 1024
+
+
+def _build_untracked_diff(
+    repo_root: Path,
+    untracked_paths: list[str],
+    *,
+    context_lines: int = 12,
+    max_file_bytes: int = MAX_UNTRACKED_FILE_BYTES,
+) -> tuple[str, list[str], list[tuple[str, int]]]:
+    """Build git-compatible unified diff sections for untracked UTF-8 files without touching git index."""
+    resolved_root = repo_root.resolve()
+    sections: list[str] = []
+    included_files: list[str] = []
+    stat_items: list[tuple[str, int]] = []
+
+    for rel in untracked_paths:
+        resolved = safe_resolve_repo_path(resolved_root, rel, reject_symlinks=True)
+        if resolved is None:
+            continue
+        target, posix_rel = resolved
+        posix_str = posix_rel.as_posix()
+        if not target.is_file():
+            continue
+        try:
+            if target.stat().st_size > max_file_bytes:
+                continue
+            with target.open("rb") as fh:
+                head = fh.read(8192)
+                if b"\x00" in head:
+                    continue
+                raw = head + fh.read(max_file_bytes - len(head) + 1)
+        except OSError:
+            continue
+        if len(raw) > max_file_bytes:
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+
+        norm = normalize_newlines(text)
+        lines = norm.splitlines(keepends=True)
+        added = len(lines)
+
+        header = [
+            f"diff --git a/{posix_str} b/{posix_str}\n",
+            "new file mode 100644\n",
+        ]
+        if not lines:
+            sections.append("".join(header).rstrip("\n"))
+        else:
+            udiff = list(
+                difflib.unified_diff(
+                    [],
+                    lines,
+                    fromfile="/dev/null",
+                    tofile=f"b/{posix_str}",
+                    n=context_lines,
+                )
+            )
+            if udiff and not udiff[-1].endswith("\n"):
+                udiff[-1] += "\n\\ No newline at end of file\n"
+            sections.append("".join(header + udiff).rstrip("\n"))
+
+        included_files.append(posix_str)
+        stat_items.append((posix_str, added))
+
+    return "\n".join(sections), included_files, stat_items
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ai-diff", description="Prepare git diff with context for AI review/commit")
     p.add_argument("-s", "--staged", action="store_true", help="Diff staged changes (--cached)")
@@ -699,6 +780,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-a", "--agent", action="store_true", help="Agent anchor mode (-U2)")
     p.add_argument("-w", "--whole-fn", action="store_true", help="Include enclosing function context (-W)")
     p.add_argument("-u", "--unified", action="store_true", help="Default unified context (-U12)")
+    p.add_argument("-N", "--untracked", action="store_true", help="Include untracked files in diff without staging")
     p.add_argument("--compact", action="store_true", help="Compact mode (-U4 and excludes PROJECT_MAP.md)")
     p.add_argument("--slim", action="store_true", help="Minimal enrichment (Intent + SDK/runtime config only)")
     p.add_argument("--no-callers", action="store_true", help="Disable callers lookup in enrichment")
@@ -714,7 +796,13 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    include_untracked: bool | None = None,
+    force_clipboard: bool = False,
+    repo_root: Path | None = None,
+) -> int:
     args = build_parser().parse_args(argv)
 
     mode = "review"
@@ -737,10 +825,11 @@ def main(argv: list[str] | None = None) -> int:
     elif args.compact:
         context_flag = "-U4"
 
-    repo_root = find_repo_root(require_git=True)
-    if repo_root is None:
+    resolved_repo = repo_root.resolve() if repo_root is not None else find_repo_root(require_git=True)
+    if resolved_repo is None:
         print("❌ Текущая директория не является git-репозиторием.", file=sys.stderr)
         return 1
+    repo_root = resolved_repo
 
     cfg = load_config(repo_root)
     max_tokens = args.max_tokens if args.max_tokens is not None else cfg.max_tokens
@@ -803,16 +892,36 @@ def main(argv: list[str] | None = None) -> int:
         return diff_res.returncode
     diff_body = diff_res.stdout.rstrip("\n")
 
+    use_untracked = args.untracked if include_untracked is None else include_untracked
+    has_rev_range = len(revs) >= 2 or any(".." in r for r in revs)
+    if use_untracked and has_rev_range:
+        print("ℹ️  Флаг -N/--untracked проигнорирован при сравнении диапазона коммитов.", file=sys.stderr)
+        use_untracked = False
     untracked = run_git(
         repo_root,
-        ["ls-files", "--others", "--exclude-standard", "--", *paths, *excludes],
+        ["-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "--", *paths, *excludes],
         timeout=10,
     )
+    untracked_list = [u for u in untracked.splitlines() if u.strip()]
+    untracked_diff_body = ""
+    untracked_included: list[str] = []
+    untracked_stats: list[tuple[str, int]] = []
+    if use_untracked and untracked_list:
+        untracked_diff_body, untracked_included, untracked_stats = _build_untracked_diff(
+            repo_root,
+            untracked_list,
+            context_lines=_parse_context_lines(context_flag),
+        )
+        if untracked_diff_body:
+            diff_body = f"{diff_body}\n{untracked_diff_body}" if diff_body else untracked_diff_body
 
     if not diff_body:
         print("⚠️ Нет отслеживаемых изменений.", file=sys.stderr)
-        if untracked:
-            print("📄 Найдены untracked файлы — выполните 'git add -N .' чтобы включить их в diff:", file=sys.stderr)
+        if untracked and not use_untracked:
+            print(
+                "📄 Найдены untracked файлы — используйте '-N/--untracked' или 'git add -N .' чтобы включить их в diff:",
+                file=sys.stderr,
+            )
             print(untracked, file=sys.stderr)
         return 1
 
@@ -820,8 +929,28 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     diff_stat = run_git(repo_root, ["diff", "--stat", *common_diff_flags, *revs, "--", *paths, *excludes])
+    if untracked_stats:
+        stat_entries: list[str] = []
+        for rel, added in untracked_stats:
+            bars = "+" * min(added, 20)
+            stat_entries.append(f" {rel} | {added}" + (f" {bars}" if bars else ""))
+        untracked_files_n = len(untracked_stats)
+        untracked_ins = sum(a for _, a in untracked_stats)
+        u_label = "file" if untracked_files_n == 1 else "files"
+        u_ins_label = "insertion(+)" if untracked_ins == 1 else "insertions(+)"
+        u_summary = f" {untracked_files_n} new {u_label}, {untracked_ins} {u_ins_label}"
+        untracked_stat_block = "\n".join(stat_entries)
+        diff_stat = (
+            f"{diff_stat}\n{untracked_stat_block}\n{u_summary}"
+            if diff_stat
+            else f"{untracked_stat_block}\n{u_summary}"
+        )
+
     changed_raw = run_git(repo_root, ["diff", "--name-only", *common_diff_flags, *revs, "--", *paths, *excludes])
     changed_files = [f for f in changed_raw.splitlines() if f.strip()]
+    for uf in untracked_included:
+        if uf not in changed_files:
+            changed_files.append(uf)
     branch_name = run_git(repo_root, ["branch", "--show-current"]) or "detached"
 
     lint_hint = _run_lint_hints(repo_root, stack, changed_files) if args.lint else ""
@@ -872,7 +1001,7 @@ def main(argv: list[str] | None = None) -> int:
     meta_lines.append(f"- **Статистика:**\n{stat_fence}text\n{diff_stat}\n{stat_fence}")
     if sha_block:
         meta_lines.append(sha_block)
-    if untracked:
+    if untracked and not use_untracked:
         untracked_fence = fence_for_text(untracked)
         meta_lines.append(f"- **Untracked файлы (не в diff):**\n{untracked_fence}text\n{untracked}\n{untracked_fence}")
     sections.append("\n".join(meta_lines))
@@ -900,17 +1029,28 @@ def main(argv: list[str] | None = None) -> int:
         tags.append("slim")
     if args.compact:
         tags.append("compact")
+    if use_untracked and untracked_included:
+        tags.append("untracked")
     summary = f"✅ [{' | '.join(tags)}] Скопировано! Символов: {len(output)}"
 
-    rc = emit_output(
-        output,
-        to_stdout=args.stdout,
-        max_tokens=max_tokens,
-        summary_line=summary,
-        large_hint="Совет: 'ai-diff --compact' или '--slim', либо срез по модулю.",
-    )
-    if untracked and not args.stdout:
-        print("ℹ️  Есть untracked-файлы (указаны в контексте). Для включения в diff: git add -N .")
+    if force_clipboard:
+        if write_clipboard(output):
+            print(summary)
+            rc = 0
+        else:
+            print("ℹ️  Инструмент буфера обмена не найден, вывожу в stdout:", file=sys.stderr)
+            sys.stdout.write(output if output.endswith("\n") else output + "\n")
+            rc = 0
+    else:
+        rc = emit_output(
+            output,
+            to_stdout=args.stdout,
+            max_tokens=max_tokens,
+            summary_line=summary,
+            large_hint="Совет: 'ai-diff --compact' или '--slim', либо срез по модулю.",
+        )
+    if untracked and not use_untracked and not args.stdout and not force_clipboard:
+        print("ℹ️  Есть untracked-файлы (указаны в контексте). Для включения в diff: ai-diff -N")
     return rc
 
 

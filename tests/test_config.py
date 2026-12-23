@@ -23,6 +23,7 @@ def test_ai_kit_config_defaults_and_slots() -> None:
     assert cfg_a.ignore_rules == []
     assert cfg_a.extra_excludes == []
     assert cfg_a.verify_cmd is None
+    assert cfg_a.auto_diff == ""
 
     cfg_a.extra_packages.append("pkg")
     assert cfg_b.extra_packages == []
@@ -230,3 +231,32 @@ def test_load_config_skips_corrupted_or_unreadable_source(
     monkeypatch.setattr(config.Path, "read_text", fake_read_text)
     cfg = config.load_config(repo)
     assert cfg.max_tokens == 2222
+
+
+def test_load_config_auto_diff_modes_and_bool(tmp_path, monkeypatch) -> None:
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    monkeypatch.setattr(config.Path, "home", lambda: home)
+
+    global_cfg = _write_toml(
+        home / ".config" / "ai-kit" / "config.toml",
+        "auto_diff = true\n",
+    )
+    assert config.load_config(repo).auto_diff == "review"
+
+    repo_cfg = _write_toml(repo / ".ai" / "config.toml", "auto_diff = false\n")
+    assert config.load_config(repo).auto_diff == "off"
+
+    for raw, expected in (
+        ('"  COMMIT  "', "commit"),
+        ('"agent"', "agent"),
+        ('"review"', "review"),
+        ('"OFF"', "off"),
+    ):
+        _write_toml(repo_cfg, f"auto_diff = {raw}\n")
+        assert config.load_config(repo).auto_diff == expected
+
+    _write_toml(global_cfg, 'auto_diff = "commit"\n')
+    for bad in ('"unknown"', '""', "123", '["review"]'):
+        _write_toml(repo_cfg, f"auto_diff = {bad}\n")
+        assert config.load_config(repo).auto_diff == "commit"

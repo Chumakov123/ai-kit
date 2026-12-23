@@ -1108,3 +1108,135 @@ def test_run_verify_failure_uses_dynamic_fence_and_attaches_norm_sha8(
     assert "````text\n" in feedback
     assert "\n````\n" in feedback
     assert "test_fence" in feedback
+
+
+def test_main_auto_diff_flags_and_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(apply_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    diff_calls: list[tuple[list[str], bool | None, bool, Path | None]] = []
+
+    def fake_diff_main(
+        argv: list[str] | None = None,
+        *,
+        include_untracked: bool | None = None,
+        force_clipboard: bool = False,
+        repo_root: Path | None = None,
+    ) -> int:
+        diff_calls.append((list(argv or []), include_untracked, force_clipboard, repo_root))
+        return 0
+
+    monkeypatch.setattr(apply_mod.diff_mod, "main", fake_diff_main)
+    monkeypatch.setattr(apply_mod, "run_verify", lambda root, cmd: 0)
+
+    # --diff without --verify does NOT trigger auto-diff
+    monkeypatch.setattr(apply_mod, "load_config", lambda root: AiKitConfig(auto_diff="review"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(_write_block("a.txt", "1", directive="NEW_FILE")))
+    assert main(["--diff"]) == 0
+    assert diff_calls == []
+
+    # cfg.auto_diff="agent" triggers after --verify rc==0
+    monkeypatch.setattr(apply_mod, "load_config", lambda root: AiKitConfig(auto_diff="agent"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(_write_block("b.txt", "2", directive="NEW_FILE")))
+    assert main(["--verify"]) == 0
+    assert diff_calls == [(["--untracked", "--agent"], True, True, tmp_path)]
+
+    # --no-diff suppresses cfg.auto_diff
+    diff_calls.clear()
+    monkeypatch.setattr(sys, "stdin", io.StringIO(_write_block("c.txt", "3", directive="NEW_FILE")))
+    assert main(["--verify", "--no-diff"]) == 0
+    assert diff_calls == []
+
+    # --diff commit overrides cfg.auto_diff
+    monkeypatch.setattr(sys, "stdin", io.StringIO(_write_block("d.txt", "4", directive="NEW_FILE")))
+    assert main(["--verify", "--diff", "commit"]) == 0
+    assert diff_calls == [(["--untracked", "--commit"], True, True, tmp_path)]
+
+    # --dry-run and --undo do NOT trigger auto-diff
+    diff_calls.clear()
+    monkeypatch.setattr(sys, "stdin", io.StringIO(_write_block("e.txt", "5", directive="NEW_FILE")))
+    assert main(["--verify", "--dry-run", "--diff"]) == 0
+    assert main(["--undo", "--verify", "--diff"]) == 0
+    assert diff_calls == []
+
+    # verify failure does NOT trigger auto-diff
+    monkeypatch.setattr(apply_mod, "run_verify", lambda root, cmd: 1)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(_write_block("f.txt", "6", directive="NEW_FILE")))
+    assert main(["--verify", "--diff"]) == 1
+    assert diff_calls == []
+
+
+def test_watch_loop_auto_diff_syncs_last_hash_and_commit_marker_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    commit_out = (
+        "Напиши краткий commit message по стандарту Conventional Commits на основе этих изменений:\n\n"
+        "### Метаданные diff\n"
+        "- **Ветка:** main\n\n"
+        "### Diff\n"
+        "```diff\n"
+        "+FILE: sample.py\n"
+        "+<<<<<<< SEARCH\n"
+        "+x = 1\n"
+        "+=======\n"
+        "+x = 2\n"
+        "+>>>>>>> REPLACE\n"
+        "```"
+    )
+    assert not is_patch_payload(commit_out)
+
+    fenced_diff_out = (
+        "### Diff\n"
+        "````diff\n"
+        "+```python\n"
+        "+FILE: sample.py\n"
+        "+<<<<<<< SEARCH\n"
+        "+x = 1\n"
+        "+=======\n"
+        "+x = 2\n"
+        "+>>>>>>> REPLACE\n"
+        "+```\n"
+        "````"
+    )
+    assert not is_patch_payload(fenced_diff_out)
+
+    patch = _write_block("w.txt", "hello", directive="NEW_FILE")
+    clipboard_state = {"text": "initial"}
+    reads = 0
+
+    def fake_read() -> str:
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            clipboard_state["text"] = patch
+        elif reads >= 6:
+            raise KeyboardInterrupt
+        return clipboard_state["text"]
+
+    def fake_write(text: str) -> bool:
+        clipboard_state["text"] = text
+        return True
+
+    diff_runs = 0
+
+    def fake_diff_main(
+        argv: list[str] | None = None,
+        *,
+        include_untracked: bool | None = None,
+        force_clipboard: bool = False,
+        repo_root: Path | None = None,
+    ) -> int:
+        nonlocal diff_runs
+        diff_runs += 1
+        fake_write("unmarked-diff-payload")
+        return 0
+
+    monkeypatch.setattr(apply_mod, "read_clipboard", fake_read)
+    monkeypatch.setattr(apply_mod, "write_clipboard", fake_write)
+    monkeypatch.setattr(apply_mod, "notify_user", lambda *a, **k: None)
+    monkeypatch.setattr(apply_mod, "run_verify", lambda root, cmd: 0)
+    monkeypatch.setattr(apply_mod.diff_mod, "main", fake_diff_main)
+    monkeypatch.setattr(apply_mod.time, "sleep", lambda _s: None)
+
+    args = apply_mod.build_parser().parse_args(["--watch", "--verify", "--diff", "commit"])
+    assert apply_mod._watch_loop(tmp_path, args, None, 16000, "commit") == 0
+    assert diff_runs == 1
+    assert clipboard_state["text"] == "unmarked-diff-payload"
