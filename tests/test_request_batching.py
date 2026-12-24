@@ -255,3 +255,35 @@ def test_batched_request_combines_all_ops_in_single_round(
     assert f"## File: src/lib.py [sha:{norm_sha8(lib_text)}] (строки 1-2 из 5)" in resp
     assert "## TEST: tests/test_lib.py — OK" in resp
     assert "Продолжение:" not in resp
+
+
+def test_exec_grep_import_only_quota_limits_and_reports_omitted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_git_repo(tmp_path)
+    (repo / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    (repo / "pkg").mkdir()
+    (repo / "pkg" / "imp_00.py").write_text(
+        "\n".join(f"from pkg.mod_{i} import quota_fn" for i in range(18)) + "\n",
+        encoding="utf-8",
+    )
+    (repo / "pkg" / "imp_01.py").write_text(
+        "\n".join(f"from pkg.extra_{i} import quota_fn" for i in range(4)) + "\n",
+        encoding="utf-8",
+    )
+    (repo / "pkg" / "imp_02.py").write_text(
+        "from pkg.tail import quota_fn\n",
+        encoding="utf-8",
+    )
+    (repo / "pkg" / "use_0.py").write_text("res = quota_fn()\n", encoding="utf-8")
+    _commit_all(repo)
+
+    monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
+    rc, resp = execute_request_text("<<<<<<< REQUEST\nGREP: quota_fn\n>>>>>>> END\n", repo)
+    assert rc == 0
+    assert "контекст ±6" in resp
+    assert "pkg/imp_01.py:2:from pkg.extra_1 import quota_fn" in resp
+    assert "pkg/imp_01.py:3:" not in resp
+    assert "pkg/imp_02.py" not in resp
+    assert "... (+3 строк импорта скрыто)" in resp
+    assert "pkg/use_0.py:1:res = quota_fn()" in resp

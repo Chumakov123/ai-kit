@@ -4,7 +4,6 @@ from ai_kit.core.contracts import (
     PROMPT_OUTPUT_MARKER,
     REQUEST_RESPONSE_MARKER,
     fence_for_text,
-    format_code_fence,
     is_outgoing_prompt,
     is_patch_payload,
     is_request_payload,
@@ -70,6 +69,15 @@ def test_write_content_and_incomplete_search_do_not_cross_trigger() -> None:
     )
     assert not is_patch_payload(incomplete_search)
 
+    incomplete_then_request = (
+        f"{incomplete_search}"
+        "<<<<<<< REQUEST\n"
+        "READ: a.py\n"
+        ">>>>>>> END\n"
+    )
+    assert not is_patch_payload(incomplete_then_request)
+    assert is_request_payload(incomplete_then_request)
+
 
 def test_is_outgoing_prompt_ignores_markers_inside_content_and_request() -> None:
     write_with_prompt_marker = (
@@ -92,9 +100,6 @@ def test_fence_helpers_and_dynamic_diff_ignore_marker() -> None:
     assert fence_for_text("inline `code` and ``pair``") == "```"
     assert fence_for_text("nested\n```python\nx = 1\n```\n") == "````"
     assert fence_for_text("deep ```` fence") == "`````"
-
-    formatted = format_code_fence("```text\nhello\n```", "markdown")
-    assert formatted == "````markdown\n```text\nhello\n```\n````"
 
     dynamic_diff_prompt = (
         "### Diff\n"

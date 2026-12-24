@@ -363,3 +363,111 @@ def test_check_secrets_respects_cli_result_and_falls_back_on_error(
     assert secrets.check_secrets(key, allow_secrets=False, git_diff=True) is False
     assert diff_calls == [True]
     assert "Отменено для безопасности" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("", "***"),
+        ("a", "***"),
+        ("abcd", "***"),
+        ("abcde", "abcd***"),
+    ],
+)
+def test_mask_secret_handles_short_and_long_values(raw: str, expected: str) -> None:
+    assert secrets._mask_secret(raw) == expected
+
+
+@pytest.mark.parametrize("tool", ["betterleaks", "gitleaks"])
+@pytest.mark.parametrize(
+    "exc",
+    [
+        subprocess.TimeoutExpired(cmd=["scanner"], timeout=30),
+        subprocess.SubprocessError("pipe broken"),
+        OSError("exec format error"),
+    ],
+)
+def test_scan_with_cli_handles_subprocess_exceptions(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tool: str,
+    exc: Exception,
+) -> None:
+    monkeypatch.setattr(
+        secrets.shutil,
+        "which",
+        lambda name: f"/usr/bin/{name}" if name == tool else None,
+    )
+
+    def _raise_exc(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise exc
+
+    monkeypatch.setattr(secrets.subprocess, "run", _raise_exc)
+
+    assert secrets._scan_with_cli("payload", git_diff=True) is None
+    err = capsys.readouterr().err
+    assert f"Ошибка запуска {tool}" in err
+    assert "переключаюсь на regex" in err
+
+
+def test_scan_with_cli_gitleaks_zero_and_no_fallback_from_betterleaks(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    called_tools: list[str] = []
+
+    monkeypatch.setattr(
+        secrets.shutil,
+        "which",
+        lambda name: f"/usr/bin/{name}" if name in {"betterleaks", "gitleaks"} else None,
+    )
+
+    def _betterleaks_fails(
+        cmd: list[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        called_tools.append(cmd[0])
+        raise OSError("not executable")
+
+    monkeypatch.setattr(secrets.subprocess, "run", _betterleaks_fails)
+    assert secrets._scan_with_cli("payload", git_diff=False) is None
+    assert called_tools == ["betterleaks"]
+    assert "Ошибка запуска betterleaks" in capsys.readouterr().err
+
+    monkeypatch.setattr(
+        secrets.shutil,
+        "which",
+        lambda name: f"/usr/bin/{name}" if name == "gitleaks" else None,
+    )
+    monkeypatch.setattr(
+        secrets.subprocess,
+        "run",
+        lambda cmd, **_kwargs: subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout="", stderr=""
+        ),
+    )
+    assert secrets._scan_with_cli("payload", git_diff=False) == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_check_secrets_cli_error_falls_back_to_regex_end_to_end(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(
+        secrets.shutil,
+        "which",
+        lambda name: "/usr/bin/betterleaks" if name == "betterleaks" else None,
+    )
+
+    def _raise_os_error(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise OSError("broken binary")
+
+    monkeypatch.setattr(secrets.subprocess, "run", _raise_os_error)
+
+    key = _aws_key()
+    assert secrets.check_secrets(f"token={key}", allow_secrets=False) is False
+    err = capsys.readouterr().err
+    assert "Ошибка запуска betterleaks" in err
+    assert "[AWS Access Key] AKIA***" in err
+    assert "Отменено для безопасности" in err
+    assert key not in err

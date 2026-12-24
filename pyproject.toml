@@ -31,3 +31,31 @@ testpaths = ["tests"]
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+
+[tool.importlinter]
+root_package = "ai_kit"
+
+[[tool.importlinter.contracts]]
+name = "Core must not import commands"
+type = "forbidden"
+source_modules = ["ai_kit.core"]
+forbidden_modules = ["ai_kit.commands"]
+
+[[tool.importlinter.contracts]]
+name = "Command modules are independent"
+type = "independence"
+modules = [
+    "ai_kit.commands.apply",
+    "ai_kit.commands.ctx",
+    "ai_kit.commands.diff",
+    "ai_kit.commands.fix",
+    "ai_kit.commands.gradle",
+    "ai_kit.commands.test",
+]
+ignore_imports = [
+    # TODO: remove once shared diff helper is extracted out of commands.diff
+    "ai_kit.commands.apply -> ai_kit.commands.diff",
+]
+
+[tool.complexipy]
+max-complexity-allowed = 15

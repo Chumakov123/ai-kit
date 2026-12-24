@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 # Маркеры исходящих промптов: по ним ai-apply --watch игнорирует собственный вывод скриптов ai-*
 PROMPT_OUTPUT_MARKER = "Правила вывода:"
@@ -61,41 +62,66 @@ def fence_for_text(text: str, *, min_len: int = 3) -> str:
     return "`" * max(min_len, max_ticks + 1)
 
 
-def format_code_fence(text: str, lang: str = "", *, min_len: int = 3) -> str:
-    fence = fence_for_text(text, min_len=min_len)
-    return f"{fence}{lang}\n{text}\n{fence}"
+_IDLE_STARTS: dict[str, str] = {
+    SEARCH_START_MARKER: "IN_SEARCH",
+    CONTENT_START_MARKER: "IN_CONTENT",
+    REQUEST_START_MARKER: "IN_REQUEST",
+}
+_BLOCK_ENDS: dict[str, tuple[str, str]] = {
+    "IN_REPLACE": (SEARCH_END_MARKER, "patch"),
+    "IN_CONTENT": (CONTENT_END_MARKER, "patch"),
+    "IN_REQUEST": (REQUEST_END_MARKER, "request"),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _BlockScan:
+    outside_text: str
+    has_patch: bool
+    has_request: bool
+
+
+def _advance_block_state(state: str, stripped: str) -> tuple[str, str | None]:
+    if state == "IDLE":
+        return _IDLE_STARTS.get(stripped, "IDLE"), None
+    if state == "IN_SEARCH":
+        if stripped == BLOCK_SEP_MARKER:
+            return "IN_REPLACE", None
+        if stripped == SEARCH_END_MARKER:
+            return "IDLE", None
+        return "IN_SEARCH", None
+    end_rule = _BLOCK_ENDS.get(state)
+    if end_rule is not None and stripped == end_rule[0]:
+        return "IDLE", end_rule[1]
+    return state, None
+
+
+def _scan_blocks(normalized: str) -> _BlockScan:
+    outside: list[str] = []
+    state = "IDLE"
+    has_patch = False
+    has_request = False
+    for line in normalized.split("\n"):
+        prev_state = state
+        state, completed = _advance_block_state(state, line.rstrip(" \t"))
+        if prev_state == "IDLE" and state == "IDLE":
+            outside.append(line)
+        elif completed == "patch":
+            has_patch = True
+        elif completed == "request":
+            has_request = True
+    return _BlockScan(
+        outside_text="\n".join(outside),
+        has_patch=has_patch,
+        has_request=has_request,
+    )
 
 
 def _text_outside_blocks(normalized: str) -> str:
-    outside: list[str] = []
-    state = "IDLE"  # "IDLE" | "IN_SEARCH" | "IN_REPLACE" | "IN_CONTENT" | "IN_REQUEST"
-    for line in normalized.split("\n"):
-        stripped = line.rstrip(" \t")
-        if state == "IDLE":
-            if stripped == SEARCH_START_MARKER:
-                state = "IN_SEARCH"
-            elif stripped == CONTENT_START_MARKER:
-                state = "IN_CONTENT"
-            elif stripped == REQUEST_START_MARKER:
-                state = "IN_REQUEST"
-            else:
-                outside.append(line)
-        elif state == "IN_SEARCH":
-            if stripped == BLOCK_SEP_MARKER:
-                state = "IN_REPLACE"
-            elif stripped == SEARCH_END_MARKER:
-                state = "IDLE"
-        elif state == "IN_REPLACE":
-            if stripped == SEARCH_END_MARKER:
-                state = "IDLE"
-        elif state in ("IN_CONTENT", "IN_REQUEST") and stripped == CONTENT_END_MARKER:
-            state = "IDLE"
-    return "\n".join(outside)
+    return _scan_blocks(normalized).outside_text
 
 
-def is_outgoing_prompt(text: str) -> bool:
-    normalized = normalize_newlines(text)
-    outside = _text_outside_blocks(normalized)
+def _is_outgoing_prompt_outside(outside: str) -> bool:
     prompt_line_re = rf"(?:^|\n){re.escape(PROMPT_OUTPUT_MARKER)}[ \t]*(?:\n|$)"
     if re.search(prompt_line_re, outside):
         return True
@@ -104,63 +130,15 @@ def is_outgoing_prompt(text: str) -> bool:
     return any(marker in outside for marker in WATCH_IGNORE_MARKERS[1:])
 
 
-def is_patch_payload(text: str) -> bool:
-    normalized = normalize_newlines(text)
-    if is_outgoing_prompt(normalized):
-        return False
+def is_outgoing_prompt(text: str) -> bool:
+    return _is_outgoing_prompt_outside(_text_outside_blocks(normalize_newlines(text)))
 
-    state = "IDLE"  # "IDLE" | "IN_SEARCH" | "IN_REPLACE" | "IN_CONTENT" | "IN_REQUEST"
-    for line in normalized.split("\n"):
-        stripped = line.rstrip(" \t")
-        if state == "IDLE":
-            if stripped == SEARCH_START_MARKER:
-                state = "IN_SEARCH"
-            elif stripped == CONTENT_START_MARKER:
-                state = "IN_CONTENT"
-            elif stripped == REQUEST_START_MARKER:
-                state = "IN_REQUEST"
-        elif state == "IN_SEARCH":
-            if stripped == BLOCK_SEP_MARKER:
-                state = "IN_REPLACE"
-            elif stripped == SEARCH_END_MARKER:
-                state = "IDLE"
-        elif state == "IN_REPLACE":
-            if stripped == SEARCH_END_MARKER:
-                return True
-        elif state == "IN_CONTENT":
-            if stripped == CONTENT_END_MARKER:
-                return True
-        elif stripped == REQUEST_END_MARKER:
-            state = "IDLE"
-    return False
+
+def is_patch_payload(text: str) -> bool:
+    scan = _scan_blocks(normalize_newlines(text))
+    return not _is_outgoing_prompt_outside(scan.outside_text) and scan.has_patch
 
 
 def is_request_payload(text: str) -> bool:
-    normalized = normalize_newlines(text)
-    if is_outgoing_prompt(normalized):
-        return False
-
-    state = "IDLE"  # "IDLE" | "IN_SEARCH" | "IN_REPLACE" | "IN_CONTENT" | "IN_REQUEST"
-    for line in normalized.split("\n"):
-        stripped = line.rstrip(" \t")
-        if state == "IDLE":
-            if stripped == REQUEST_START_MARKER:
-                state = "IN_REQUEST"
-            elif stripped == SEARCH_START_MARKER:
-                state = "IN_SEARCH"
-            elif stripped == CONTENT_START_MARKER:
-                state = "IN_CONTENT"
-        elif state == "IN_SEARCH":
-            if stripped == BLOCK_SEP_MARKER:
-                state = "IN_REPLACE"
-            elif stripped == SEARCH_END_MARKER:
-                state = "IDLE"
-        elif state == "IN_REPLACE":
-            if stripped == SEARCH_END_MARKER:
-                state = "IDLE"
-        elif state == "IN_CONTENT":
-            if stripped == CONTENT_END_MARKER:
-                state = "IDLE"
-        elif stripped == REQUEST_END_MARKER:
-            return True
-    return False
+    scan = _scan_blocks(normalize_newlines(text))
+    return not _is_outgoing_prompt_outside(scan.outside_text) and scan.has_request

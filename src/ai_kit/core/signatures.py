@@ -2,127 +2,191 @@ from __future__ import annotations
 
 import ast
 import re
+from dataclasses import dataclass
 from pathlib import Path
+
+_KT_TYPE_RE = re.compile(
+    r"^(?:(?:public|internal|open|abstract|sealed|data|value|enum|annotation|fun)\s+)*"
+    r"(?:class|interface|object)\s+[A-Z]"
+)
+_KT_VISIBILITY_RE = re.compile(r"^(?:private|protected)\b")
+_KT_MEMBER_RE = re.compile(
+    r"^(?:(?:override|suspend|inline|operator|infix|open|abstract|internal|public|const)\s+)*"
+    r"(?:fun|val|var)\s+"
+)
+_KT_ENUM_ENTRY_RE = re.compile(r"^[A-Z][A-Z0-9_]*\s*[,(;]?")
+_KT_FUN_RE = re.compile(r"\bfun\s+")
+
+
+@dataclass
+class _KotlinScanState:
+    in_multiline_comment: bool = False
+    in_header_params: bool = False
+    paren_depth: int = 0
+    brace_depth: int = 0
+
+
+def _should_skip_kotlin_line(st: str, state: _KotlinScanState) -> bool:
+    if state.in_multiline_comment:
+        if "*/" in st:
+            state.in_multiline_comment = False
+        return True
+    if st.startswith("/*"):
+        state.in_multiline_comment = "*/" not in st
+        return True
+    return not st or st.startswith(("//", "import "))
+
+
+def _clean_kotlin_decl(ln: str, st: str) -> str:
+    clean_ln = ln.rstrip()
+    if not _KT_FUN_RE.search(st):
+        return clean_ln
+    if "{" in clean_ln:
+        return clean_ln[: clean_ln.index("{")].rstrip() + " { ... }"
+    if "=" in clean_ln and "->" not in clean_ln.split("=", 1)[1][:10]:
+        return clean_ln[: clean_ln.index("=")].rstrip() + " = ..."
+    return clean_ln
+
+
+def _is_kotlin_signature_line(st: str, brace_depth: int, out: list[str]) -> bool:
+    if _KT_TYPE_RE.match(st):
+        return True
+    if (
+        brace_depth <= 1
+        and not _KT_VISIBILITY_RE.match(st)
+        and _KT_MEMBER_RE.match(st)
+    ):
+        return True
+    return (
+        brace_depth == 1
+        and bool(_KT_ENUM_ENTRY_RE.match(st))
+        and any("enum class" in line for line in out)
+    )
+
+
+def _process_kotlin_line(
+    ln: str,
+    st: str,
+    state: _KotlinScanState,
+    out: list[str],
+) -> None:
+    if state.in_header_params:
+        out.append(ln.rstrip())
+        state.paren_depth += st.count("(") - st.count(")")
+        state.brace_depth += st.count("{") - st.count("}")
+        if state.paren_depth <= 0:
+            state.in_header_params = False
+        return
+
+    brace_delta = st.count("{") - st.count("}")
+    if _is_kotlin_signature_line(st, state.brace_depth, out):
+        out.append(_clean_kotlin_decl(ln, st))
+        paren_delta = st.count("(") - st.count(")")
+        if "(" in st and paren_delta > 0:
+            state.in_header_params = True
+            state.paren_depth = paren_delta
+        state.brace_depth += brace_delta
+        return
+
+    state.brace_depth = max(state.brace_depth + brace_delta, 0)
 
 
 def extract_kotlin_signatures(file_path: Path, max_lines: int = 38) -> str:
     raw = file_path.read_text(encoding="utf-8", errors="ignore").splitlines()
     out: list[str] = []
-    in_multiline_comment = False
-    in_header_params = False
-    paren_depth = 0
-    brace_depth = 0
+    state = _KotlinScanState()
 
     for ln in raw:
         st = ln.strip()
-        if in_multiline_comment:
-            if "*/" in st:
-                in_multiline_comment = False
-            continue
-        if st.startswith("/*"):
-            if "*/" not in st:
-                in_multiline_comment = True
-            continue
-        if not st or st.startswith(("//", "import ")):
+        if _should_skip_kotlin_line(st, state):
             continue
         if st.startswith("package "):
             out.append(st)
             continue
-
-        is_type_decl = bool(re.match(
-            r"^(?:(?:public|internal|open|abstract|sealed|data|value|enum|annotation|fun)\s+)*"
-            r"(?:class|interface|object)\s+[A-Z]",
-            st,
-        ))
-        is_member = (brace_depth <= 1) and not re.match(r"^(?:private|protected)\b", st) and bool(
-            re.match(
-                r"^(?:(?:override|suspend|inline|operator|infix|open|abstract|internal|public|const)\s+)*"
-                r"(?:fun|val|var)\s+",
-                st,
-            )
-        )
-        is_enum_entry = (
-            brace_depth == 1
-            and bool(re.match(r"^[A-Z][A-Z0-9_]*\s*[,(;]?", st))
-            and any("enum class" in x for x in out)
-        )
-
-        if in_header_params:
-            out.append(ln.rstrip())
-            paren_depth += st.count("(") - st.count(")")
-            brace_depth += st.count("{") - st.count("}")
-            if paren_depth <= 0:
-                in_header_params = False
-        elif is_type_decl or is_member or is_enum_entry:
-            clean_ln = ln.rstrip()
-            if re.search(r"\bfun\s+", st) and "{" in clean_ln:
-                clean_ln = clean_ln[: clean_ln.index("{")].rstrip() + " { ... }"
-            elif (
-                re.search(r"\bfun\s+", st)
-                and "=" in clean_ln
-                and "->" not in clean_ln.split("=", 1)[1][:10]
-            ):
-                clean_ln = clean_ln[: clean_ln.index("=")].rstrip() + " = ..."
-            out.append(clean_ln)
-            if "(" in st and st.count("(") > st.count(")"):
-                in_header_params = True
-                paren_depth = st.count("(") - st.count(")")
-            brace_depth += st.count("{") - st.count("}")
-        else:
-            brace_depth += st.count("{") - st.count("}")
-            brace_depth = max(brace_depth, 0)
-
+        _process_kotlin_line(ln, st, state, out)
         if len(out) >= max_lines:
             out.append("// ... [сигнатуры обрезаны]")
             break
     return "\n".join(out)
 
 
-def _format_py_func_sig(node: ast.FunctionDef | ast.AsyncFunctionDef, indent: str = "") -> str:
-    prefix = "async def " if isinstance(node, ast.AsyncFunctionDef) else "def "
-    args_parts: list[str] = []
-    posonly = list(node.args.posonlyargs)
-    regular = list(node.args.args)
-    all_pos = posonly + regular
-    defaults_offset = len(all_pos) - len(node.args.defaults)
+def _format_py_arg(arg: ast.arg, default: ast.expr | None = None, prefix: str = "") -> str:
+    text = f"{prefix}{arg.arg}"
+    if arg.annotation is not None:
+        text += f": {ast.unparse(arg.annotation)}"
+    if default is not None:
+        text += f" = {ast.unparse(default)}"
+    return text
+
+
+def _collect_py_args(args: ast.arguments) -> list[str]:
+    parts: list[str] = []
+    posonly = list(args.posonlyargs)
+    all_pos = posonly + list(args.args)
+    defaults_offset = len(all_pos) - len(args.defaults)
 
     for idx, arg in enumerate(all_pos):
-        s = arg.arg
-        if arg.annotation is not None:
-            s += f": {ast.unparse(arg.annotation)}"
         d_idx = idx - defaults_offset
-        if d_idx >= 0:
-            s += f" = {ast.unparse(node.args.defaults[d_idx])}"
-        args_parts.append(s)
+        default = args.defaults[d_idx] if d_idx >= 0 else None
+        parts.append(_format_py_arg(arg, default=default))
         if posonly and idx == len(posonly) - 1:
-            args_parts.append("/")
+            parts.append("/")
 
-    if node.args.vararg is not None:
-        va = "*" + node.args.vararg.arg
-        if node.args.vararg.annotation is not None:
-            va += f": {ast.unparse(node.args.vararg.annotation)}"
-        args_parts.append(va)
-    elif node.args.kwonlyargs:
-        args_parts.append("*")
+    if args.vararg is not None:
+        parts.append(_format_py_arg(args.vararg, prefix="*"))
+    elif args.kwonlyargs:
+        parts.append("*")
 
-    for kw, kw_def in zip(node.args.kwonlyargs, node.args.kw_defaults):
-        ks = kw.arg
-        if kw.annotation is not None:
-            ks += f": {ast.unparse(kw.annotation)}"
-        if kw_def is not None:
-            ks += f" = {ast.unparse(kw_def)}"
-        args_parts.append(ks)
+    for kw, kw_def in zip(args.kwonlyargs, args.kw_defaults, strict=True):
+        parts.append(_format_py_arg(kw, default=kw_def))
 
-    if node.args.kwarg is not None:
-        ka = "**" + node.args.kwarg.arg
-        if node.args.kwarg.annotation is not None:
-            ka += f": {ast.unparse(node.args.kwarg.annotation)}"
-        args_parts.append(ka)
+    if args.kwarg is not None:
+        parts.append(_format_py_arg(args.kwarg, prefix="**"))
+    return parts
 
+
+def _format_py_func_sig(node: ast.FunctionDef | ast.AsyncFunctionDef, indent: str = "") -> str:
+    prefix = "async def " if isinstance(node, ast.AsyncFunctionDef) else "def "
+    args_str = ", ".join(_collect_py_args(node.args))
     ret = f" -> {ast.unparse(node.returns)}" if node.returns is not None else ""
     decs = [f"{indent}@{ast.unparse(d)}" for d in node.decorator_list]
-    sig = f"{indent}{prefix}{node.name}({', '.join(args_parts)}){ret}: ..."
+    sig = f"{indent}{prefix}{node.name}({args_str}){ret}: ..."
     return "\n".join([*decs, sig]) if decs else sig
+
+
+def _format_py_class_member(item: ast.stmt) -> str | None:
+    if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+        ann = ast.unparse(item.annotation)
+        val = f" = {ast.unparse(item.value)}" if item.value is not None else ""
+        return f"    {item.target.id}: {ann}{val}"
+    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+        not item.name.startswith("_") or item.name in ("__init__", "__call__")
+    ):
+        return _format_py_func_sig(item, indent="    ")
+    return None
+
+
+def _format_py_class_sig(node: ast.ClassDef) -> list[str]:
+    lines = [f"@{ast.unparse(dec)}" for dec in node.decorator_list]
+    bases = f"({', '.join(ast.unparse(b) for b in node.bases)})" if node.bases else ""
+    lines.append(f"class {node.name}{bases}:")
+    members = [m for item in node.body if (m := _format_py_class_member(item)) is not None]
+    lines.extend(members or ["    ..."])
+    return lines
+
+
+def _format_py_top_node(node: ast.stmt) -> list[str]:
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return [] if node.name.startswith("_") else [_format_py_func_sig(node)]
+    if isinstance(node, ast.ClassDef):
+        return _format_py_class_sig(node)
+    if (
+        isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and not node.target.id.startswith("_")
+    ):
+        return [f"{node.target.id}: {ast.unparse(node.annotation)} = ..."]
+    return []
 
 
 def extract_python_signatures(file_path: Path, max_lines: int = 45) -> str:
@@ -134,35 +198,7 @@ def extract_python_signatures(file_path: Path, max_lines: int = 45) -> str:
 
     out: list[str] = []
     for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if not node.name.startswith("_"):
-                out.append(_format_py_func_sig(node))
-        elif isinstance(node, ast.ClassDef):
-            for dec in node.decorator_list:
-                out.append(f"@{ast.unparse(dec)}")
-            bases = f"({', '.join(ast.unparse(b) for b in node.bases)})" if node.bases else ""
-            out.append(f"class {node.name}{bases}:")
-            body_added = False
-            for item in node.body:
-                if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
-                    ann = ast.unparse(item.annotation)
-                    val = f" = {ast.unparse(item.value)}" if item.value is not None else ""
-                    out.append(f"    {item.target.id}: {ann}{val}")
-                    body_added = True
-                elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
-                    not item.name.startswith("_") or item.name in ("__init__", "__call__")
-                ):
-                    out.append(_format_py_func_sig(item, indent="    "))
-                    body_added = True
-            if not body_added:
-                out.append("    ...")
-        elif (
-            isinstance(node, ast.AnnAssign)
-            and isinstance(node.target, ast.Name)
-            and not node.target.id.startswith("_")
-        ):
-            out.append(f"{node.target.id}: {ast.unparse(node.annotation)} = ...")
-
+        out.extend(_format_py_top_node(node))
         if len(out) >= max_lines:
             out = out[:max_lines]
             out.append("# ... [сигнатуры обрезаны]")

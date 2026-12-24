@@ -11,6 +11,7 @@ from ai_kit.commands import apply as apply_mod
 from ai_kit.core.git_repo import norm_sha8
 from ai_kit.core.verify_output import (
     check_python_syntax,
+    collect_snapshot_py_files,
     compact_verify_error,
     format_search_miss_hint,
 )
@@ -196,3 +197,204 @@ def test_format_search_miss_hint_and_strict_apply_failure(
 
     unrelated_hint = format_search_miss_hint(orig, "completely unrelated xyz\nabc 123", "src/calc.py")
     assert unrelated_hint == ""
+
+
+def test_collect_snapshot_py_files_edge_cases(tmp_path: Path):
+    assert collect_snapshot_py_files(tmp_path, None) == []
+
+    snap = tmp_path / ".ai" / "undo" / "s1"
+    snap.mkdir(parents=True)
+    assert collect_snapshot_py_files(tmp_path, snap) == []
+
+    manifest = snap / "manifest.json"
+    manifest.write_text("{bad json", encoding="utf-8")
+    assert collect_snapshot_py_files(tmp_path, snap) == []
+
+    manifest.write_text(json.dumps({"entries": "not-a-list"}), encoding="utf-8")
+    assert collect_snapshot_py_files(tmp_path, snap) == []
+
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "pkg" / "notes.txt").write_text("text\n", encoding="utf-8")
+    manifest.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    "not-a-dict",
+                    {"rel_path": "pkg/notes.txt"},
+                    {"rel_path": "../escape.py"},
+                    {"rel_path": "pkg/missing.py"},
+                    {"rel_path": "pkg/mod.py"},
+                    {"rel_path": "pkg/mod.py"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert collect_snapshot_py_files(tmp_path, snap) == ["pkg/mod.py"]
+
+
+def test_check_python_syntax_caret_and_unreadable_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    bad = tmp_path / "caret.py"
+    bad.write_text("x = 1 +\n", encoding="utf-8")
+    unreadable = tmp_path / "unreadable.py"
+    unreadable.write_text("y = 2\n", encoding="utf-8")
+
+    orig_read_bytes = Path.read_bytes
+
+    def fake_read_bytes(self: Path) -> bytes:
+        if self == unreadable:
+            raise OSError("permission denied")
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", fake_read_bytes)
+
+    errors = check_python_syntax(tmp_path, ["../escape.py", "unreadable.py", "caret.py"])
+    assert len(errors) == 1
+    assert "caret.py:1:" in errors[0]
+    assert "^" in errors[0]
+
+
+def test_compact_verify_error_non_pytest_branches(tmp_path: Path):
+    assert compact_verify_error("", repo_root=tmp_path) == ""
+
+    app_py = tmp_path / "app.py"
+    app_py.write_text("def run():\n    raise RuntimeError('fail')\n", encoding="utf-8")
+
+    short_log = "app.py:2: boom\nplain error"
+    short_out = compact_verify_error(short_log, fallback_tail=10, repo_root=tmp_path)
+    assert "plain error" in short_out
+    assert "--- app.py:2" in short_out
+    assert not (tmp_path / ".ai" / "last-test.log").exists()
+
+    long_plain = "\n".join(f"line {i}" for i in range(25))
+    long_out = compact_verify_error(long_plain, fallback_tail=5, repo_root=tmp_path)
+    assert "line 24" in long_out
+    assert "line 0" not in long_out
+    assert ".ai/last-test.log" in long_out
+
+    tb_text = "\n".join(
+        [
+            "Traceback (most recent call last):",
+            '  File "/usr/lib/python3.11/runpy.py", line 88, in _run_code',
+            "    exec(code, run_globals)",
+            '  File "app.py", line 2, in run',
+            *[f"    step_{i}()" for i in range(20)],
+            "E   RuntimeError: fail",
+        ]
+    )
+    tb_out = compact_verify_error(
+        tb_text, max_total_lines=10, fallback_tail=8, repo_root=tmp_path
+    )
+    assert "/usr/lib/python3.11/runpy.py" not in tb_out
+    assert "E   RuntimeError: fail" in tb_out
+    assert "--- app.py:2" in tb_out
+    assert ".ai/last-test.log" in tb_out
+
+
+def test_compact_verify_error_multi_failure_priority_clip_and_summary_cap(tmp_path: Path):
+    files: list[Path] = []
+    for idx in range(4):
+        f = tmp_path / f"m{idx}.py"
+        f.write_text("\n".join(f"v{idx}_{ln} = {ln}" for ln in range(1, 10)), encoding="utf-8")
+        files.append(f)
+
+    # First test triggers priority clipping (len(keep) >= limit); 4 tests overflow details budget.
+    blocks = []
+    for idx, f in enumerate(files):
+        blocks.extend(
+            [
+                f"_______________________________ test_case_{idx} ________________________________",
+                f'  File "{f.name}", line 5, in test_case_{idx}',
+                "    ctx_a()",
+                "    ctx_b()",
+                *[f"E   assert {idx} == {k}" for k in range(10)],
+            ]
+        )
+
+    summary_entries = [f"FAILED tests/test_m.py::test_case_{i}" for i in range(35)]
+    pytest_out = "\n".join(
+        [
+            "=================================== FAILURES ===================================",
+            *blocks,
+            "=========================== short test summary info ===========================",
+            *summary_entries,
+            "============================== warnings summary ===============================",
+            "  UserWarning: ignored",
+            "-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
+            "4 failed, 1 warning in 0.30s",
+        ]
+    )
+
+    out = compact_verify_error(
+        pytest_out,
+        max_lines_per_test=8,
+        max_total_lines=40,
+        repo_root=tmp_path,
+    )
+    assert "не поместились; см. summary ниже" in out
+    assert "4 failed, 1 warning in 0.30s" in out
+    assert "FAILED tests/test_m.py::test_case_34" in out
+    assert "FAILED tests/test_m.py::test_case_0\n" not in out
+    assert "FAILED tests/test_m.py::test_case_1\n" not in out
+    # max_windows=3 caps source windows at 3 even though 4 files failed.
+    assert "--- m0.py:5" in out
+    assert "--- m1.py:5" in out
+    assert "--- m2.py:5" in out
+    assert "--- m3.py:5" not in out
+    assert ".ai/last-test.log" in out
+
+
+def test_compact_verify_error_pulls_final_line_and_skips_noise_continuations(tmp_path: Path):
+    src = tmp_path / "ok.py"
+    src.write_text("x = 1\n", encoding="utf-8")
+    noise_file = tmp_path / ".venv" / "lib" / "site-packages" / "noise.py"
+
+    pytest_out = "\n".join(
+        [
+            "=================================== FAILURES ===================================",
+            "__________________________________ test_one ____________________________________",
+            f'  File "{noise_file}", line 99, in external',
+            "    indented_noise()",
+            "",
+            "non_indented_context_line",
+            f"{src.resolve()}:1: in test_one",
+            "E   AssertionError: bad",
+            "1 failed in 0.05s",
+        ]
+    )
+
+    out = compact_verify_error(pytest_out, repo_root=tmp_path)
+    assert "indented_noise()" not in out
+    assert "non_indented_context_line" in out
+    assert "AssertionError: bad" in out
+    assert "1 failed in 0.05s" in out
+    assert "--- ok.py:1" in out
+
+    # Without repo_root, no windows or log file are written.
+    out_no_root = compact_verify_error(pytest_out, repo_root=None)
+    assert "--- ok.py" not in out_no_root
+
+
+def test_format_search_miss_hint_quick_ratio_and_diff_truncation():
+    assert format_search_miss_hint("", "abc", "f.py") == ""
+    assert format_search_miss_hint("abc", "", "f.py") == ""
+
+    content = "\n".join(
+        [
+            "def unrelated():",
+            "    return 0",
+            "",
+            *[f"    value_{i} = {i} + offset_val" for i in range(12)],
+        ]
+    )
+    search_no_exact_line = "\n".join(
+        [f"    value_{i} = {i} + offset_value" for i in range(12)]
+    )
+    hint = format_search_miss_hint(
+        content, search_no_exact_line, "src/mod.py", min_ratio=0.35, max_diff_lines=6
+    )
+    assert "Ближайший фрагмент в src/mod.py" in hint
+    assert "... (+" in hint

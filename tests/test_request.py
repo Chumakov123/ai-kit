@@ -20,6 +20,8 @@ from ai_kit.core.git_repo import norm_sha8, safe_resolve_repo_path
 from ai_kit.core.packer import pack_files_markdown
 from ai_kit.core.request import (
     MAX_GREP_LINE_LEN,
+    MAX_READ_CHARS,
+    RequestOp,
     _build_grep_context_lines,
     execute_request_text,
     parse_request_ops,
@@ -406,3 +408,406 @@ def test_execute_request_grep_context_filters_ignore_secrets_and_symlinks(
     assert ctx_lines == []
     assert not used_ctx
     assert count == 0
+
+
+def test_parse_request_ops_edge_cases() -> None:
+    assert parse_request_ops("   \n\t ") == []
+
+    bad_ops = parse_request_ops(
+        textwrap.dedent("""\
+        <<<<<<< REQUEST
+        READ:
+        READ: :1-5
+        READ: a.py:0-5
+        READ: :5
+        READ: a.py:0
+        SIG:
+        GLOB:
+        GREP:
+        <<<<<<< REQUEST
+        READ: a.py
+        <<<<<<< SEARCH
+        READ: ignored.py
+        """)
+    )
+    errors = [op.error for op in bad_ops]
+    assert len(bad_ops) == 11
+    assert all(op.kind == "ERROR" for op in bad_ops[:9])
+    assert "пустой путь для READ" in errors[0]
+    assert "пустой путь в диапазоне" in errors[1]
+    assert "некорректный диапазон строк '0-5'" in errors[2]
+    assert "пустой путь в ':5'" in errors[3]
+    assert "некорректный номер строки '0'" in errors[4]
+    assert "пустой путь для SIG" in errors[5]
+    assert "пустая маска для GLOB" in errors[6]
+    assert "пустой шаблон для GREP" in errors[7]
+    assert "незакрытый блок REQUEST перед новым маркером" in errors[8]
+    assert bad_ops[9].kind == "READ" and bad_ops[9].arg == "a.py"
+    assert bad_ops[10].kind == "ERROR"
+    assert "незакрытый блок REQUEST перед новым маркером" in errors[10]
+
+    unclosed_ops = parse_request_ops("<<<<<<< REQUEST\nREAD: b.py\n")
+    assert unclosed_ops[0].kind == "READ" and unclosed_ops[0].arg == "b.py"
+    assert unclosed_ops[1].kind == "ERROR"
+    assert "нет >>>>>>> END" in unclosed_ops[1].error
+
+
+def test_exec_read_sig_and_glob_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_git_repo(tmp_path)
+    (repo / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    (repo / "src").mkdir()
+    (repo / "src" / "notes.txt").write_text("just plain text\n", encoding="utf-8")
+    (repo / "empty.txt").write_text("", encoding="utf-8")
+    (repo / "one_huge.txt").write_text("x" * (MAX_READ_CHARS + 50) + "\n", encoding="utf-8")
+    (repo / "big_plain.txt").write_text(
+        "\n".join(f"plain line {i}" for i in range(310)) + "\n",
+        encoding="utf-8",
+    )
+    (repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (repo / "many").mkdir()
+    for i in range(65):
+        (repo / "many" / f"f_{i:02d}.py").write_text(f"v = {i}\n", encoding="utf-8")
+    _commit_all(repo)
+
+    monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
+    req = textwrap.dedent("""\
+    <<<<<<< REQUEST
+    READ: missing.py
+    READ: empty.txt
+    READ: one_huge.txt
+    READ: big_plain.txt
+    SIG: ../escape.py
+    SIG: .env
+    SIG: missing.py
+    SIG: src/notes.txt
+    GLOB: .
+    GLOB: ./src/*.txt
+    GLOB: src
+    GLOB: ../escape/*
+    GLOB: nonexistent/*.py
+    GLOB: many/*.py
+    >>>>>>> END
+    """)
+    rc, resp = execute_request_text(req, repo, max_tokens=60000)
+    assert rc == 0
+    assert "Файл не найден. Попробуйте `GLOB: *missing.py`." in resp
+    assert "## File: empty.txt" in resp and "(пустой файл)" in resp
+    assert "## File: one_huge.txt" in resp and "..." in resp
+    assert "## File: big_plain.txt" in resp and "### Сигнатуры" not in resp
+    assert "Отклонено: небезопасный путь или симлинк вне репозитория." in resp
+    assert "Отклонено: файл исключён политикой безопасности/игнора." in resp
+    assert "AST-сигнатуры не поддерживаются" in resp
+    assert "## GLOB: ." in resp and "src/notes.txt" in resp
+    assert "## GLOB: ./src/*.txt" in resp
+    assert "## GLOB: src (1 найдено)" in resp
+    assert "## GLOB: ../escape/*\nОтклонено: путь вне репозитория." in resp
+    assert "## GLOB: nonexistent/*.py\nСовпадений не найдено." in resp
+    assert "Показано 60 из 65." in resp
+
+    monkeypatch.setattr("ai_kit.core.request.git_ls_files", lambda *_a, **_kw: [])
+    rc_walk, resp_walk = execute_request_text(
+        "<<<<<<< REQUEST\nGLOB: ./\n>>>>>>> END\n",
+        repo,
+        max_tokens=30000,
+    )
+    assert rc_walk == 0
+    assert "big_plain.txt" in resp_walk
+    assert "Показано 60 из 70." in resp_walk
+
+
+def test_exec_grep_edge_cases_and_context_fallbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    repo = _init_git_repo(repo_dir)
+    (repo / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    (repo / "src").mkdir()
+    (repo / "src" / "a.py").write_text("sym_dot = 1\n", encoding="utf-8")
+
+    dense_lines: list[str] = []
+    for i in range(15):
+        dense_lines.extend([f"pad_{i}_{k} = {k}" for k in range(8)])
+        dense_lines.append(f"tight_sym({i})")
+    (repo / "src" / "tight.py").write_text("\n".join(dense_lines) + "\n", encoding="utf-8")
+
+    many_lines = [f"bulk_sym_{i} = '{'z' * 210}'" for i in range(45)]
+    (repo / "src" / "bulk.py").write_text("\n".join(many_lines) + "\n", encoding="utf-8")
+
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    link = repo / "escape_dir"
+    has_symlink = True
+    try:
+        link.symlink_to(outside)
+    except OSError:
+        has_symlink = False
+    _commit_all(repo)
+
+    monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
+    req = textwrap.dedent("""\
+    <<<<<<< REQUEST
+    GREP: sym_dot | .
+    GREP: sym_dot | ../outside
+    GREP: sym_dot | :top
+    GREP: [unclosed
+    GREP: bulk_sym_
+    >>>>>>> END
+    """)
+    rc, resp = execute_request_text(req, repo, max_tokens=40000)
+    assert rc == 0
+    assert "## GREP: sym_dot | . (1 совпадений, контекст ±6)" in resp
+    assert "## GREP: sym_dot | ../outside\nОтклонено: путь вне репозитория." in resp
+    assert "## GREP: sym_dot | :top\nОтклонено: путь вне репозитория." in resp
+    assert "## GREP: [unclosed\nОшибка шаблона:" in resp
+    assert "Показано 40 из 45 совпадений." in resp
+    assert "..." in resp
+
+    if has_symlink:
+        rc_sym, resp_sym = execute_request_text(
+            "<<<<<<< REQUEST\nGREP: sym_dot | escape_dir\n>>>>>>> END\n",
+            repo,
+        )
+        assert rc_sym == 0
+        assert "Отклонено: небезопасный путь." in resp_sym
+
+    rc_tight, resp_tight = execute_request_text(
+        "<<<<<<< REQUEST\nGREP: tight_sym\n>>>>>>> END\n",
+        repo,
+        max_tokens=400,
+    )
+    assert rc_tight == 0
+    assert "(15 совпадений)" in resp_tight
+    assert "контекст ±" not in resp_tight
+
+    # Test _build_grep_context_lines defensive fallbacks directly
+    (repo / "src" / "bin.dat").write_bytes(b"sym\x00binary\n")
+    (repo / "src" / "short_ctx.py").write_text("only_one = 1\n", encoding="utf-8")
+    (repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    orig_read = Path.read_text
+
+    def _flaky_read(self: Path, *args: object, **kwargs: object) -> str:
+        if self.name == "oserr.py":
+            raise OSError("disk fail")
+        return orig_read(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    (repo / "src" / "oserr.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setattr(Path, "read_text", _flaky_read)
+
+    ctx_lines, used_ctx, count = _build_grep_context_lines(
+        repo,
+        {
+            ".env": [1],
+            "src/deleted.py": [1],
+            "src/oserr.py": [1],
+            "src/bin.dat": [1],
+            "src/short_ctx.py": [99],
+        },
+        {
+            ".env": [".env:1:SECRET=1"],
+            "src/deleted.py": ["src/deleted.py:1:gone"],
+            "src/oserr.py": ["src/oserr.py:1:oserr"],
+            "src/bin.dat": ["src/bin.dat:1:bin"],
+            "src/short_ctx.py": ["src/short_ctx.py:99:oob"],
+        },
+        "",
+    )
+    assert not used_ctx
+    assert count == 4
+    assert ctx_lines == [
+        "src/deleted.py:1:gone",
+        "--",
+        "src/oserr.py:1:oserr",
+        "--",
+        "src/bin.dat:1:bin",
+        "--",
+        "src/short_ctx.py:99:oob",
+    ]
+    monkeypatch.setattr(Path, "read_text", orig_read)
+
+    # Subprocess error & malformed/filtered git grep output
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("git missing")),
+    )
+    rc_err, resp_err = execute_request_text("<<<<<<< REQUEST\nGREP: sym_dot\n>>>>>>> END\n", repo)
+    assert rc_err == 0
+    assert "Ошибка запуска git grep: git missing" in resp_err
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd,
+            returncode=0,
+            stdout="no_colon\n.env:1:ignored\nsrc/a.py:notnum:bad\nsrc/a.py:0:zero\n",
+        ),
+    )
+    rc_plain, resp_plain = execute_request_text(
+        "<<<<<<< REQUEST\nGREP: sym_dot\n>>>>>>> END\n",
+        repo,
+    )
+    assert rc_plain == 0
+    assert "src/a.py:notnum:bad" in resp_plain
+    assert "src/a.py:0:zero" in resp_plain
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd,
+            returncode=0,
+            stdout="no_colon\n.env:1:ignored\n",
+        ),
+    )
+    rc_empty, resp_empty = execute_request_text(
+        "<<<<<<< REQUEST\nGREP: sym_dot\n>>>>>>> END\n",
+        repo,
+    )
+    assert rc_empty == 0
+    assert "Совпадений не найдено." in resp_empty
+
+
+def test_exec_test_branches_python_android_and_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_git_repo(tmp_path)
+    (repo / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    _commit_all(repo)
+
+    monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
+    monkeypatch.setattr("ai_kit.core.request.detect_stack", lambda _r: "python")
+    monkeypatch.setattr("ai_kit.core.request.resolve_venv_bin", lambda _r, _name: None)
+
+    rc_no_bin, resp_no_bin = execute_request_text(
+        "<<<<<<< REQUEST\nTEST: ruff\nTEST: all\n>>>>>>> END\n",
+        repo,
+        allow_test=True,
+    )
+    assert rc_no_bin == 0
+    assert "`ruff` не найден в окружении." in resp_no_bin
+    assert "`pytest` не найден в окружении." in resp_no_bin
+
+    monkeypatch.setattr("ai_kit.core.request.resolve_venv_bin", lambda _r, name: name)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, returncode=0, stdout=""),
+    )
+    rc_py, resp_py = execute_request_text(
+        textwrap.dedent("""\
+        <<<<<<< REQUEST
+        TEST: ruff
+        TEST: all
+        TEST: .
+        TEST: -k bad
+        TEST: tests/missing_test.py
+        >>>>>>> END
+        """),
+        repo,
+        allow_test=True,
+    )
+    assert rc_py == 0
+    assert "## TEST: ruff — OK" in resp_py
+    assert "## TEST: all — OK" in resp_py
+    assert "(вывод пуст)" in resp_py
+    assert "## TEST: . — OK" in resp_py
+    assert "Отклонено: флаги запрещены." in resp_py
+    assert "Тестовый путь не найден в репозитории." in resp_py
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("spawn fail")),
+    )
+    rc_run_err, resp_run_err = execute_request_text(
+        "<<<<<<< REQUEST\nTEST: all\n>>>>>>> END\n",
+        repo,
+        allow_test=True,
+    )
+    assert rc_run_err == 0
+    assert "Ошибка запуска: spawn fail" in resp_run_err
+
+    monkeypatch.setattr("ai_kit.core.request.detect_stack", lambda _r: "android")
+    monkeypatch.setattr("ai_kit.core.request.find_gradle_runner", lambda *_a, **_kw: None)
+    rc_no_gradle, resp_no_gradle = execute_request_text(
+        "<<<<<<< REQUEST\nTEST: all\n>>>>>>> END\n",
+        repo,
+        allow_test=True,
+    )
+    assert rc_no_gradle == 0
+    assert "Не найден ai-gradle / gradlew." in resp_no_gradle
+
+    monkeypatch.setattr(
+        "ai_kit.core.request.find_gradle_runner",
+        lambda *_a, **_kw: ("./gradlew", ["./gradlew", "testDebugUnitTest"]),
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, returncode=0, stdout="BUILD SUCCESS\n"),
+    )
+    rc_and, resp_and = execute_request_text(
+        textwrap.dedent("""\
+        <<<<<<< REQUEST
+        TEST: all
+        TEST: com.example.DemoTest
+        TEST: bad;cmd
+        >>>>>>> END
+        """),
+        repo,
+        allow_test=True,
+    )
+    assert rc_and == 0
+    assert "## TEST: all — OK" in resp_and
+    assert "## TEST: com.example.DemoTest — OK" in resp_and
+    assert "Отклонено: недопустимый фильтр теста." in resp_and
+
+    monkeypatch.setattr("ai_kit.core.request.detect_stack", lambda _r: "generic")
+    rc_gen, resp_gen = execute_request_text(
+        "<<<<<<< REQUEST\nTEST: all\n>>>>>>> END\n",
+        repo,
+        allow_test=True,
+    )
+    assert rc_gen == 0
+    assert "Автозапуск тестов для стека `generic` не настроен." in resp_gen
+
+
+def test_execute_request_text_prompt_empty_error_and_multiop_truncation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_git_repo(tmp_path)
+    (repo / "a.txt").write_text("alpha\n", encoding="utf-8")
+    (repo / "b.txt").write_text("\n".join(f"beta {i}" for i in range(60)) + "\n", encoding="utf-8")
+    _commit_all(repo)
+
+    rc_prompt, resp_prompt = execute_request_text(
+        f"{PROMPT_OUTPUT_MARKER}\n<<<<<<< REQUEST\nREAD: a.txt\n>>>>>>> END\n",
+        repo,
+    )
+    assert (rc_prompt, resp_prompt) == (2, "")
+
+    rc_none, resp_none = execute_request_text("plain text without request", repo)
+    assert rc_none == 1
+    assert "Блоки REQUEST не найдены." in resp_none
+
+    monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
+    rc_multi, resp_multi = execute_request_text(
+        "<<<<<<< REQUEST\nUNKNOWN: bad\nREAD: a.txt\nREAD: b.txt\n>>>>>>> END\n",
+        repo,
+        max_tokens=90,
+    )
+    assert rc_multi == 0
+    assert "## ERROR\nнеизвестная директива: UNKNOWN: bad" in resp_multi
+    assert "Оставшиеся запросы (начиная с `READ: b.txt`)" in resp_multi
+
+    monkeypatch.setattr(
+        "ai_kit.core.request.parse_request_ops",
+        lambda _t: [RequestOp("WEIRD", "x")],
+    )
+    rc_weird, resp_weird = execute_request_text("<<<<<<< REQUEST\nREAD: a.txt\n>>>>>>> END\n", repo)
+    assert rc_weird == 0
+    assert "## ERROR\nНеизвестная операция: WEIRD" in resp_weird

@@ -426,3 +426,211 @@ def test_read_current_task_completed_plan_does_not_leak_to_ctx_lazy_paths(
     paths_active, source_active = ctx_mod._infer_lazy_paths(tmp_path, "")
     assert "current-task.md" in source_active
     assert "src/stale.py" in paths_active
+
+
+def test_parse_fences_headings_tabs_and_indented_root_steps() -> None:
+    text = (
+        "# Первый заголовок\n"
+        "\n"
+        "## Цель\n"
+        "Первая часть цели.\n"
+        "\n"
+        "## Описание\n"
+        "Вторая часть цели.\n"
+        "\n"
+        "# Игнорируемый второй H1\n"
+        "\n"
+        "~~~markdown\n"
+        "# Фейковый H1 в тильдах\n"
+        "## Ограничения\n"
+        "- [ ] Фейковый шаг в тильдах\n"
+        "~~~ trailing\n"
+        "~~~\n"
+        "\n"
+        "````text\n"
+        "```\n"
+        "- [ ] Не закрыто коротким забором\n"
+        "````\n"
+        "\n"
+        "```lang`with_backtick\n"
+        "  - [ ] Шаг 1 после невалидного забора\n"
+        "\tВнутри табом\n"
+        "\n"
+        "    ```py\n"
+        "\n"
+        "    pass\n"
+        "    ```\n"
+        "\n"
+        "  - [ ] Шаг 2 на базовом отступе\n"
+        "\t  - [ ] Вложенный подшаг\n"
+    )
+    plan = parse_task_plan(text)
+    assert plan.title == "Первый заголовок"
+    assert plan.goal == "Первая часть цели.\n\nВторая часть цели."
+    assert plan.constraints == ""
+    assert plan.total_steps == 2
+    assert plan.steps[0].indent == 2
+    assert "\tВнутри табом" in plan.steps[0].body
+    assert "    ```py\n\n    pass" in plan.steps[0].body
+    assert plan.steps[1].title == "Шаг 2 на базовом отступе"
+    assert "Вложенный подшаг" in plan.steps[1].body
+
+
+def test_load_and_mark_task_file_override_and_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    custom = _write_bytes(tmp_path / "custom-task.md", "- [ ] Шаг 1\n- [ ] Шаг 2\n".encode())
+    plan = load_task_plan(tmp_path, task_file=custom)
+    assert plan is not None
+    assert plan.total_steps == 2
+
+    marked = mark_plan_step_done(tmp_path, step_index=2, task_file=custom)
+    assert marked is not None
+    assert marked.index == 2
+    assert mark_plan_step_done(tmp_path, step_index=2, task_file=custom) is None
+    assert mark_plan_step_done(tmp_path, step_index=99, task_file=custom) is None
+
+    sym = tmp_path / "sym-task.md"
+    if _make_symlink(sym, custom):
+        assert load_task_plan(tmp_path, task_file=sym) is None
+        assert mark_plan_step_done(tmp_path, task_file=sym) is None
+
+    real_read = Path.read_bytes
+    real_write = Path.write_bytes
+
+    def fail_read(self: Path) -> bytes:
+        if self == custom:
+            raise PermissionError("read denied")
+        return real_read(self)
+
+    def fail_write(self: Path, data: bytes) -> int:
+        if self == custom:
+            raise PermissionError("write denied")
+        return real_write(self, data)
+
+    monkeypatch.setattr(Path, "read_bytes", fail_read)
+    assert load_task_plan(tmp_path, task_file=custom) is None
+    assert mark_plan_step_done(tmp_path, task_file=custom) is None
+
+    monkeypatch.setattr(Path, "read_bytes", real_read)
+    monkeypatch.setattr(Path, "write_bytes", fail_write)
+    assert mark_plan_step_done(tmp_path, step_index=1, task_file=custom) is None
+
+
+def test_render_active_step_clipping_edge_cases() -> None:
+    text = (
+        "## Цель\n"
+        "аб\n" + ("длинная_строка_без_пробелов" * 3) + "\n\n"
+        "## Ограничения\n"
+        "кратко\n\n"
+        "## Шаги\n"
+        "- [ ] Шаг 1\n"
+    )
+    plan = parse_task_plan(text)
+    unclipped = render_active_step(plan, max_goal_chars=0, max_constraints_chars=100)
+    assert "..." not in unclipped
+
+    clipped = render_active_step(plan, max_goal_chars=25)
+    assert "..." in clipped
+    assert "аб\nдлинная_строка_без_про\n..." in clipped
+
+
+def test_archive_plan_overrides_and_error_branches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 12, 23, 12, 0, 0)
+    custom_task = _write_bytes(tmp_path / "custom.md", b"- [x] done\n")
+    custom_archive = tmp_path / "custom-archive"
+
+    # archive_dir symlink rejected
+    sym_dir = tmp_path / "sym-archive"
+    if _make_symlink(sym_dir, tmp_path):
+        assert archive_plan(tmp_path, task_file=custom_task, archive_dir=sym_dir) is None
+
+    # read_bytes OSError returns None without creating archive_dir
+    real_read = Path.read_bytes
+
+    def fail_read(self: Path) -> bytes:
+        if self == custom_task:
+            raise OSError("read error")
+        return real_read(self)
+
+    monkeypatch.setattr(Path, "read_bytes", fail_read)
+    assert archive_plan(tmp_path, task_file=custom_task, archive_dir=custom_archive) is None
+    assert not custom_archive.exists()
+    monkeypatch.setattr(Path, "read_bytes", real_read)
+
+    # mkdir OSError returns None
+    real_mkdir = Path.mkdir
+
+    def fail_mkdir(self: Path, *args, **kwargs) -> None:
+        if self == custom_archive:
+            raise PermissionError("mkdir denied")
+        real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", fail_mkdir)
+    assert archive_plan(tmp_path, task_file=custom_task, archive_dir=custom_archive) is None
+    monkeypatch.setattr(Path, "mkdir", real_mkdir)
+
+    # write OSError after open("xb") removes newly created partial candidate
+    real_open = Path.open
+
+    class _FailWriteProxy:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+        def write(self, _data: bytes) -> int:
+            raise OSError("disk full")
+
+    def fail_write_open(self: Path, mode: str = "r", *args, **kwargs):
+        fh = real_open(self, mode, *args, **kwargs)
+        if mode == "xb":
+            return _FailWriteProxy(fh)
+        return fh
+
+    monkeypatch.setattr(Path, "open", fail_write_open)
+    assert (
+        archive_plan(tmp_path, now=now, task_file=custom_task, archive_dir=custom_archive)
+        is None
+    )
+    assert not (custom_archive / "20261223-120000.md").exists()
+    assert custom_task.exists()
+    monkeypatch.setattr(Path, "open", real_open)
+
+    # unlink OSError after successful write still returns dest_path
+    def fail_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self == custom_task:
+            raise PermissionError("unlink denied")
+
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+    archived = archive_plan(tmp_path, now=now, task_file=custom_task, archive_dir=custom_archive)
+    assert archived == custom_archive / "20261223-120000.md"
+    assert archived.read_bytes() == b"- [x] done\n"
+    assert custom_task.exists()
+
+
+def test_extract_step_paths_edge_cases(tmp_path: Path) -> None:
+    _write_bytes(tmp_path / "src" / "app.py", b"print('ok')\n")
+
+    empty = extract_step_paths("   \n", tmp_path)
+    assert empty.existing == ()
+    assert empty.missing == ()
+
+    step_text = (
+        "- [ ] Проверить ``, `   `, 'src/app.py', (\"src/app.py\"), :10, "
+        "[empty](), [sec](#top), [web](https://example.com/a.py).\n"
+        "  Создать `add src/new_dir/mod.custom`, игнорировать `src/bad.toolongext12`, "
+        "`src/noext` и `standalone.unknownext`.\n"
+    )
+    res = extract_step_paths(step_text, tmp_path)
+    assert res.existing == ("src/app.py",)
+    assert res.missing == ("src/new_dir/mod.custom",)
