@@ -729,7 +729,8 @@ def test_exec_test_branches_python_android_and_errors(
         allow_test=True,
     )
     assert rc_run_err == 0
-    assert "Ошибка запуска: spawn fail" in resp_run_err
+    assert "Ошибка запуска: не удалось выполнить команду." in resp_run_err
+    assert "spawn fail" not in resp_run_err
 
     monkeypatch.setattr("ai_kit.core.request.detect_stack", lambda _r: "android")
     monkeypatch.setattr("ai_kit.core.request.find_gradle_runner", lambda *_a, **_kw: None)
@@ -811,3 +812,33 @@ def test_execute_request_text_prompt_empty_error_and_multiop_truncation(
     rc_weird, resp_weird = execute_request_text("<<<<<<< REQUEST\nREAD: a.txt\n>>>>>>> END\n", repo)
     assert rc_weird == 0
     assert "## ERROR\nНеизвестная операция: WEIRD" in resp_weird
+
+
+def test_exec_test_exception_does_not_leak_raw_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_git_repo(tmp_path)
+    (repo / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    _commit_all(repo)
+
+    marker = "INTERNAL_EXC_MARKER_7f3a"
+    exc_message = f"spawn failed: {marker} /secret/internal/path"
+    monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
+    monkeypatch.setattr("ai_kit.core.request.detect_stack", lambda _r: "python")
+    monkeypatch.setattr("ai_kit.core.request.resolve_venv_bin", lambda _r, name: name)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError(exc_message)),
+    )
+
+    rc, resp = execute_request_text(
+        "<<<<<<< REQUEST\nTEST: all\n>>>>>>> END\n",
+        repo,
+        allow_test=True,
+    )
+    assert rc == 0
+    assert "Ошибка запуска: не удалось выполнить команду." in resp
+    assert exc_message not in resp
+    assert marker not in resp
+    assert "/secret/internal/path" not in resp

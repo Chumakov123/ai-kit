@@ -495,7 +495,6 @@ def _write_unique_archive(dest_dir: Path, stamp: str, payload: bytes) -> Path | 
             with candidate.open("xb") as fh:
                 created = True
                 fh.write(payload)
-            return candidate
         except FileExistsError:
             attempt += 1
         except OSError:
@@ -503,6 +502,8 @@ def _write_unique_archive(dest_dir: Path, stamp: str, payload: bytes) -> Path | 
                 with suppress(OSError):
                     candidate.unlink(missing_ok=True)
             return None
+        else:
+            return candidate
 
 
 def archive_plan(

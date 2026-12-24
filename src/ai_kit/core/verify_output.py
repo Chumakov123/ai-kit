@@ -34,8 +34,8 @@ _MIN_CLIP_KEPT_LINES = 2
 _MAX_SEARCH_CANDIDATES = 12
 _SEARCH_DIFF_CONTEXT = 2
 
-_PYTEST_BANNER_RE = re.compile(r"^={4,}\s+(.+?)\s+={4,}$")
-_PYTEST_ITEM_RE = re.compile(r"^_{2,}\s+.+?\s+_{2,}$")
+_PYTEST_BANNER_MIN_BORDER = 4
+_PYTEST_ITEM_MIN_BORDER = 2
 _PYTEST_FINAL_LINE_RE = re.compile(
     r"^(?:\d+\s+(?:failed|passed|error|errors|skipped|xfailed|xpassed|deselected|warnings?)\b"
     r"|!+\s*Interrupted:)"
@@ -148,6 +148,20 @@ def _is_error_line(line: str) -> bool:
     return bool(re.match(r"^(?:E(?:\s|$)|>\s+)", line))
 
 
+def _extract_wrapped_title(text: str, border_char: str, min_border: int) -> str | None:
+    stripped = text.strip()
+    if not stripped:
+        return None
+    left = len(stripped) - len(stripped.lstrip(border_char))
+    right = len(stripped) - len(stripped.rstrip(border_char))
+    if left < min_border or right < min_border or left + right >= len(stripped):
+        return None
+    inner = stripped[left : len(stripped) - right]
+    if not (inner[0].isspace() and inner[-1].isspace()):
+        return None
+    return inner.strip() or None
+
+
 def _extract_frame_location(line: str) -> tuple[str, int] | None:
     m_py = _PY_TB_FILE_RE.match(line)
     if m_py:
@@ -228,8 +242,8 @@ def _filter_noisy_frames(
         stripped = line.strip()
         if (
             _is_error_line(line)
-            or _PYTEST_ITEM_RE.match(stripped)
-            or _PYTEST_BANNER_RE.match(stripped)
+            or _extract_wrapped_title(stripped, "_", _PYTEST_ITEM_MIN_BORDER) is not None
+            or _extract_wrapped_title(stripped, "=", _PYTEST_BANNER_MIN_BORDER) is not None
         ):
             skipping_frame = False
             out.append(line)
@@ -414,11 +428,11 @@ def _parse_pytest_sections(lines: list[str]) -> list[tuple[str, str, list[str]]]
     cur_body: list[str] = []
 
     for line in lines:
-        bm = _PYTEST_BANNER_RE.match(line.strip())
-        if bm:
+        banner_title = _extract_wrapped_title(line, "=", _PYTEST_BANNER_MIN_BORDER)
+        if banner_title is not None:
             if cur_title:
                 sections.append((cur_title, cur_banner, cur_body))
-            cur_title = bm.group(1).strip().lower()
+            cur_title = banner_title.lower()
             cur_banner = line
             cur_body = []
         elif cur_title:
@@ -439,7 +453,7 @@ def _split_pytest_failure_items(
     cur_item: list[str] = []
     first_item = True
     for ln in body:
-        if _PYTEST_ITEM_RE.match(ln.strip()):
+        if _extract_wrapped_title(ln, "_", _PYTEST_ITEM_MIN_BORDER) is not None:
             if cur_item:
                 filtered = _filter_noisy_frames(cur_item, repo_root, stdlib_dirs)
                 blocks.append((banner if first_item else "", filtered))
@@ -494,13 +508,10 @@ def _extract_pytest_blocks(
             detail_blocks.extend(
                 _split_pytest_failure_items(banner, body, repo_root, stdlib_dirs)
             )
-        elif title == "short test summary info":
-            summary_lines.append(banner)
-            summary_lines.extend(ln for ln in body if ln.strip())
         elif title == "warnings summary":
             if is_last:
                 trailing_lines = _extract_warnings_tail(body)
-        elif is_last:
+        elif title == "short test summary info" or is_last:
             summary_lines.append(banner)
             summary_lines.extend(ln for ln in body if ln.strip())
 

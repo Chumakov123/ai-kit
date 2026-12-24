@@ -295,3 +295,271 @@ def test_format_sha_block_ignores_paths_outside_repo_root(tmp_path: Path) -> Non
     outside.write_text("secret", encoding="utf-8")
 
     assert git_repo.format_sha_block(repo, ["../outside.txt", str(outside)]) == ""
+
+
+def test_format_sha_block_skips_ignored_sensitive_paths(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (tmp_path / "local.properties").write_text("sdk.dir=/x\n", encoding="utf-8")
+    (tmp_path / "ok.py").write_text("x = 1\n", encoding="utf-8")
+
+    block = git_repo.format_sha_block(tmp_path, [".env", "local.properties", "ok.py"])
+
+    assert "ok.py" in block
+    assert ".env" not in block
+    assert "local.properties" not in block
+
+
+def test_walk_repo_files_skips_default_and_custom_dirs(tmp_path: Path) -> None:
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text("", encoding="utf-8")
+    (tmp_path / "__pycache__").mkdir()
+    (tmp_path / "__pycache__" / "a.pyc").write_bytes(b"")
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "b.py").write_text("", encoding="utf-8")
+    (tmp_path / "a.py").write_text("", encoding="utf-8")
+
+    assert git_repo.walk_repo_files(tmp_path) == ["a.py", "pkg/b.py"]
+    assert git_repo.walk_repo_files(tmp_path, skip_dirs={"pkg"}) == [
+        "a.py",
+        ".git/config",
+        "__pycache__/a.pyc",
+    ]
+
+
+@pytest.mark.parametrize(
+    "raw_rel",
+    [
+        None,
+        "",
+        "   ",
+        "a\x00b.py",
+        "C:\\Windows\\win.ini",
+        "d:relative.txt",
+        "/etc/passwd",
+        "\\abs\\path.py",
+        ".",
+        "./",
+        "../outside.py",
+        "a/../b.py",
+        ".git",
+        ".GIT/config",
+        ".ai/undo/backup.py",
+        ".AI/Undo/backup.py",
+    ],
+)
+def test_safe_resolve_repo_path_rejects_invalid_and_forbidden(
+    tmp_path: Path, raw_rel: object
+) -> None:
+    assert git_repo.safe_resolve_repo_path(tmp_path, raw_rel) is None  # type: ignore[arg-type]
+
+
+def test_safe_resolve_repo_path_allow_undo_and_windows_separators(tmp_path: Path) -> None:
+    undo_file = tmp_path / ".ai" / "undo" / "snap.txt"
+    undo_file.parent.mkdir(parents=True)
+    undo_file.write_text("ok", encoding="utf-8")
+
+    assert git_repo.safe_resolve_repo_path(tmp_path, ".ai/undo/snap.txt") is None
+    allowed = git_repo.safe_resolve_repo_path(
+        tmp_path, r".ai\undo\snap.txt", allow_undo_dir=True
+    )
+    assert allowed is not None
+    target, posix_rel = allowed
+    assert target == undo_file.resolve()
+    assert posix_rel.as_posix() == ".ai/undo/snap.txt"
+
+
+def test_safe_resolve_repo_path_symlink_policies_and_resolved_checks(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    target = repo / "real.txt"
+    target.write_text("ok", encoding="utf-8")
+    git_dir = repo / ".git"
+    git_dir.mkdir()
+    git_cfg = git_dir / "config"
+    git_cfg.write_text("", encoding="utf-8")
+    undo_dir = repo / ".ai" / "undo"
+    undo_dir.mkdir(parents=True)
+    undo_file = undo_dir / "snap.txt"
+    undo_file.write_text("snap", encoding="utf-8")
+
+    links = {
+        "to_real": target,
+        "to_outside": outside,
+        "to_root": repo,
+        "to_git": git_cfg,
+        "to_undo": undo_file,
+    }
+    try:
+        for name, dest in links.items():
+            (repo / name).symlink_to(dest)
+    except OSError:
+        pytest.skip("symlinks are not supported in this environment")
+
+    assert git_repo.safe_resolve_repo_path(repo, "to_real", reject_symlinks=True) is None
+    assert git_repo.safe_resolve_repo_path(repo, "to_real", reject_symlinks=False) is not None
+    assert git_repo.safe_resolve_repo_path(repo, "to_outside", reject_symlinks=False) is None
+    assert git_repo.safe_resolve_repo_path(repo, "to_root", reject_symlinks=False) is None
+    assert git_repo.safe_resolve_repo_path(repo, "to_git", reject_symlinks=False) is None
+    assert (
+        git_repo.safe_resolve_repo_path(
+            repo, "to_undo", reject_symlinks=False, allow_undo_dir=False
+        )
+        is None
+    )
+    assert (
+        git_repo.safe_resolve_repo_path(
+            repo, "to_undo", reject_symlinks=False, allow_undo_dir=True
+        )
+        is not None
+    )
+
+
+def test_safe_resolve_repo_path_handles_resolve_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_resolve = Path.resolve
+
+    def fake_resolve(self: Path, strict: bool = False) -> Path:
+        if self.name == "boom.py":
+            raise OSError("broken path")
+        return original_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+    assert git_repo.safe_resolve_repo_path(tmp_path, "boom.py") is None
+
+
+@pytest.mark.parametrize(
+    "raw_path",
+    [
+        "",
+        "   ",
+        "file:///tmp/app/Foo.kt",
+        "https://example.com/a.py",
+        "<stdin>",
+        "<frozen importlib._bootstrap>",
+        "/repo/.venv/lib/python3.11/site-packages/pkg/mod.py",
+        "/opt/venv/lib/mod.py",
+        "/usr/lib/dist-packages/pkg.py",
+    ],
+)
+def test_to_repo_rel_rejects_empty_uris_and_ignored_segments(
+    tmp_path: Path, raw_path: str
+) -> None:
+    assert git_repo._to_repo_rel(raw_path, tmp_path, ["src/app.py"]) is None
+
+
+def test_to_repo_rel_resolves_relative_and_absolute_paths_inside_repo(tmp_path: Path) -> None:
+    mod = tmp_path / "src" / "pkg" / "core.py"
+    mod.parent.mkdir(parents=True)
+    mod.write_text("x = 1\n", encoding="utf-8")
+
+    venv_mod = tmp_path / ".venv" / "lib" / "site.py"
+    venv_mod.parent.mkdir(parents=True)
+    venv_mod.write_text("y = 2\n", encoding="utf-8")
+
+    assert git_repo._to_repo_rel("src/pkg/core.py", tmp_path, []) == "src/pkg/core.py"
+    assert git_repo._to_repo_rel(str(mod), tmp_path, []) == "src/pkg/core.py"
+    # Absolute path inside repo resolves even if the file does not exist on disk
+    assert (
+        git_repo._to_repo_rel(str(tmp_path / "src" / "pkg" / "missing.py"), tmp_path, [])
+        == "src/pkg/missing.py"
+    )
+    assert git_repo._to_repo_rel(".venv/lib/site.py", tmp_path, []) is None
+
+
+def test_to_repo_rel_outside_repo_and_suffix_fallback(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside" / "other.py"
+    outside.parent.mkdir()
+    outside.write_text("z = 3\n", encoding="utf-8")
+
+    known = ["app/src/main/kotlin/Main.kt", "src/pkg/core.py"]
+    assert git_repo._to_repo_rel("../outside/other.py", repo, known) is None
+    assert git_repo._to_repo_rel(str(outside), repo, known) is None
+    assert (
+        git_repo._to_repo_rel(r"C:\ci\work\src\pkg\core.py", repo, known) == "src/pkg/core.py"
+    )
+    assert git_repo._to_repo_rel("src/pkg/core.py", repo, known) == "src/pkg/core.py"
+
+
+def test_to_repo_rel_handles_oserror_and_symlinked_repo_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_repo = tmp_path / "real_repo"
+    target = real_repo / "pkg" / "mod.py"
+    target.parent.mkdir(parents=True)
+    target.write_text("a = 1\n", encoding="utf-8")
+
+    link_repo = tmp_path / "link_repo"
+    try:
+        link_repo.symlink_to(real_repo, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks are not supported in this environment")
+
+    assert git_repo._to_repo_rel("pkg/mod.py", link_repo, []) == "pkg/mod.py"
+    assert git_repo._to_repo_rel(str(target), link_repo, []) == "pkg/mod.py"
+
+    original_resolve = Path.resolve
+
+    def fake_resolve(self: Path, strict: bool = False) -> Path:
+        if self.name == "boom.py":
+            raise OSError("broken")
+        return original_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+    assert git_repo._to_repo_rel("pkg/boom.py", real_repo, []) is None
+    assert git_repo._to_repo_rel("/other/pkg/boom.py", real_repo, ["pkg/boom.py"]) == "pkg/boom.py"
+
+
+def test_run_cmd_and_run_cmd_stdout(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    mock_run = MagicMock(
+        return_value=subprocess.CompletedProcess(
+            args=["echo"], returncode=0, stdout="  ok \n", stderr=""
+        )
+    )
+    monkeypatch.setattr(git_repo.subprocess, "run", mock_run)
+
+    res = git_repo.run_cmd(["echo", "ok"], cwd=tmp_path, timeout=4, merge_stderr=True)
+    assert res is not None
+    assert res.returncode == 0
+    mock_run.assert_called_once_with(
+        ["echo", "ok"],
+        check=False,
+        cwd=str(tmp_path),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=4,
+    )
+    assert git_repo.run_cmd_stdout(["echo", "ok"], tmp_path) == "ok"
+
+    monkeypatch.setattr(
+        git_repo.subprocess,
+        "run",
+        lambda *_a, **_k: subprocess.CompletedProcess(args=["echo"], returncode=2, stdout="nope"),
+    )
+    assert git_repo.run_cmd_stdout(["echo", "ok"], tmp_path) == ""
+
+    def _boom(*_a, **_k):
+        raise OSError("failed")
+
+    monkeypatch.setattr(git_repo.subprocess, "run", _boom)
+    assert git_repo.run_cmd(["echo", "ok"]) is None
+
+
+def test_format_sha_block_custom_header_and_prefix(tmp_path: Path) -> None:
+    (tmp_path / "a.txt").write_bytes(b"alpha\n")
+    block = git_repo.format_sha_block(
+        tmp_path,
+        ["a.txt"],
+        header="- **SHA:**",
+        item_prefix="  ",
+    )
+    sha_a = git_repo.norm_sha8("alpha\n")
+    assert block == f"- **SHA:**\n  - `a.txt` `[sha:{sha_a}]`"

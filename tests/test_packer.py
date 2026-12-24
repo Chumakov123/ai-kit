@@ -337,3 +337,42 @@ def test_pack_files_markdown_fallback_escapes_four_backticks(
         "# Files\n\n"
         "## File: nested.md\n`````markdown\n````text\nhello\n````\n`````"
     )
+
+
+def test_pack_files_markdown_skips_ignored_and_sensitive_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(packer.shutil, "which", lambda _name: None)
+    (tmp_path / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (tmp_path / "debug.log").write_text("log\n", encoding="utf-8")
+    (tmp_path / "ok.py").write_text("x = 1\n", encoding="utf-8")
+
+    result = packer.pack_files_markdown(
+        tmp_path,
+        [".env", "debug.log", "ok.py"],
+        ignore_pattern="*.log",
+    )
+
+    assert result == "# Files\n\n## File: ok.py\n```python\nx = 1\n```"
+
+
+def test_pack_files_markdown_fallback_skips_read_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(packer.shutil, "which", lambda _name: None)
+    unreadable = tmp_path / "unreadable.py"
+    unreadable.write_text("secret\n", encoding="utf-8")
+    (tmp_path / "ok.py").write_text("x = 2\n", encoding="utf-8")
+
+    original_read_text = Path.read_text
+
+    def fake_read_text(self: Path, *args, **kwargs) -> str:
+        if self.name == "unreadable.py":
+            raise OSError("permission denied")
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fake_read_text)
+
+    result = packer.pack_files_markdown(tmp_path, ["unreadable.py", "ok.py"])
+
+    assert result == "# Files\n\n## File: ok.py\n```python\nx = 2\n```"

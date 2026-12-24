@@ -163,6 +163,21 @@ def _strip_leading_dotslash(value: str) -> str:
     return norm.lstrip("/")
 
 
+def _consume_glob_star(pat: str, i: int, parts: list[str]) -> int:
+    n = len(pat)
+    if i + 1 >= n or pat[i + 1] != "*":
+        parts.append("[^/]*")
+        return i + 1
+    if i + 2 < n and pat[i + 2] == "/":
+        parts.append(r"(?:.*/)?")
+        return i + 3
+    if i > 0 and pat[i - 1] == "/":
+        parts[-1] = r"(?:/.*)?"
+        return i + 2
+    parts.append(".*")
+    return i + 2
+
+
 @lru_cache(maxsize=256)
 def _glob_to_regex(pattern: str) -> re.Pattern[str]:
     pat = _strip_leading_dotslash(pattern)
@@ -171,31 +186,19 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
     if pat.endswith("/"):
         pat = pat + "**"
 
-    anchored = "/" in pat and not pat.startswith("**/")
-    parts: list[str] = ["^" if anchored else r"^(?:.*/)?"]
+    has_prefix = "/" in pat or pat.startswith("**/")
+    parts: list[str] = ["^" if has_prefix else r"^(?:.*/)?"]
     i = 0
-    n = len(pat)
-    while i < n:
+    while i < len(pat):
         ch = pat[i]
         if ch == "*":
-            if i + 1 < n and pat[i + 1] == "*":
-                if i + 2 < n and pat[i + 2] == "/":
-                    parts.append(r"(?:.*/)?")
-                    i += 3
-                    continue
-                if i > 0 and pat[i - 1] == "/":
-                    parts[-1] = r"(?:/.*)?"
-                    i += 2
-                    continue
-                parts.append(".*")
-                i += 2
-                continue
-            parts.append("[^/]*")
+            i = _consume_glob_star(pat, i, parts)
         elif ch == "?":
             parts.append("[^/]")
+            i += 1
         else:
             parts.append(re.escape(ch))
-        i += 1
+            i += 1
     parts.append("$")
     return re.compile("".join(parts))
 
@@ -244,7 +247,7 @@ def infer_app_packages(project_root: Path, extra_packages: list[str] | None = No
         if cand.is_file():
             txt = cand.read_text(encoding="utf-8", errors="ignore")
             for m in re.finditer(
-                r'(?:namespace|applicationId)\s*=?\s*["\']([a-zA-Z0-9_.]+)["\']',
+                r'(?:namespace|applicationId)(?:[ \t]*=[ \t]*|[ \t]+)["\']([a-zA-Z0-9_.]+)["\']',
                 txt,
             ):
                 parts = m.group(1).split(".")

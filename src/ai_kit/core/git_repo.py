@@ -10,6 +10,35 @@ DEFAULT_SKIP_DIRS: frozenset[str] = frozenset(
 )
 
 
+def run_cmd(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    timeout: int = 5,
+    merge_stderr: bool = False,
+) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(
+            cmd,
+            check=False,
+            cwd=str(cwd) if cwd is not None else None,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+
+
+def run_cmd_stdout(cmd: list[str], cwd: Path, timeout: int = 5) -> str:
+    res = run_cmd(cmd, cwd=cwd, timeout=timeout)
+    return res.stdout.strip() if res is not None and res.returncode == 0 else ""
+
+
 def run_git(repo_root: Path, args: list[str], timeout: int = 5) -> str:
     try:
         res = subprocess.run(
@@ -94,6 +123,8 @@ def format_sha_block(
     *,
     limit: int = 30,
     skip_if_over_limit: bool = False,
+    header: str = "### Контрольные SHA (для ai-apply)",
+    item_prefix: str = "",
 ) -> str:
     if not rel_paths:
         return ""
@@ -112,10 +143,10 @@ def format_sha_block(
             continue
         h = file_sha8(target)
         if h:
-            lines.append(f"- `{posix_rel.as_posix()}` `[sha:{h}]`")
+            lines.append(f"{item_prefix}- `{posix_rel.as_posix()}` `[sha:{h}]`")
     if not lines:
         return ""
-    return "### Контрольные SHA (для ai-apply)\n" + "\n".join(lines)
+    return f"{header}\n" + "\n".join(lines)
 
 
 def is_inside_undo_dir(rel_norm: Path | PurePosixPath) -> bool:
@@ -123,13 +154,16 @@ def is_inside_undo_dir(rel_norm: Path | PurePosixPath) -> bool:
     return len(parts) >= 2 and parts[0].casefold() == ".ai" and parts[1].casefold() == "undo"
 
 
-def safe_resolve_repo_path(
-    repo_root: Path,
-    raw_rel: str,
-    *,
-    reject_symlinks: bool = True,
-    allow_undo_dir: bool = False,
-) -> tuple[Path, PurePosixPath] | None:
+def _is_forbidden_repo_rel(rel: Path | PurePosixPath, *, allow_undo_dir: bool) -> bool:
+    parts = rel.parts
+    if not parts:
+        return True
+    if parts[0].casefold() == ".git":
+        return True
+    return not allow_undo_dir and is_inside_undo_dir(rel)
+
+
+def _parse_safe_rel_path(raw_rel: str, *, allow_undo_dir: bool) -> PurePosixPath | None:
     if not isinstance(raw_rel, str):
         return None
     cleaned = raw_rel.strip()
@@ -143,9 +177,20 @@ def safe_resolve_repo_path(
     posix_rel = PurePosixPath(norm)
     if posix_rel.is_absolute() or not posix_rel.parts or ".." in posix_rel.parts:
         return None
-    if posix_rel.parts[0].casefold() == ".git":
+    if _is_forbidden_repo_rel(posix_rel, allow_undo_dir=allow_undo_dir):
         return None
-    if not allow_undo_dir and is_inside_undo_dir(posix_rel):
+    return posix_rel
+
+
+def safe_resolve_repo_path(
+    repo_root: Path,
+    raw_rel: str,
+    *,
+    reject_symlinks: bool = True,
+    allow_undo_dir: bool = False,
+) -> tuple[Path, PurePosixPath] | None:
+    posix_rel = _parse_safe_rel_path(raw_rel, allow_undo_dir=allow_undo_dir)
+    if posix_rel is None:
         return None
 
     repo_root_resolved = repo_root.resolve()
@@ -161,11 +206,57 @@ def safe_resolve_repo_path(
     except (OSError, ValueError):
         return None
 
-    if rel_resolved == Path("."):
-        return None
-    if rel_resolved.parts and rel_resolved.parts[0].casefold() == ".git":
-        return None
-    if not allow_undo_dir and is_inside_undo_dir(rel_resolved):
+    if _is_forbidden_repo_rel(rel_resolved, allow_undo_dir=allow_undo_dir):
         return None
 
     return cur, posix_rel
+
+
+PY_IGNORE_SEGMENTS: tuple[str, ...] = ("/.venv/", "/venv/", "/site-packages/", "/dist-packages/")
+
+
+def _is_ignored_py_path(norm_path: str) -> bool:
+    return any(seg in norm_path for seg in PY_IGNORE_SEGMENTS)
+
+
+def _rel_if_inside_repo(candidate: Path, repo_root: Path, *, require_file: bool) -> str | None:
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return None
+    if require_file and not resolved.is_file():
+        return None
+    if not resolved.is_relative_to(repo_root):
+        return None
+    rel = resolved.relative_to(repo_root).as_posix()
+    return None if _is_ignored_py_path(f"/{rel}") else rel
+
+
+def _match_known_repo_file(norm: str, all_repo_files_desc: list[str]) -> str | None:
+    for rf in all_repo_files_desc:
+        if norm == rf or norm.endswith("/" + rf):
+            return rf
+    return None
+
+
+def _to_repo_rel(path_str: str, repo_root: Path, all_repo_files_desc: list[str]) -> str | None:
+    cleaned = path_str.strip()
+    if not cleaned or "://" in cleaned or cleaned.startswith("<"):
+        return None
+
+    norm = cleaned.replace("\\", "/")
+    if _is_ignored_py_path(norm):
+        return None
+
+    resolved_root = repo_root.resolve()
+    p = Path(cleaned)
+    if not p.is_absolute():
+        rel = _rel_if_inside_repo(resolved_root / p, resolved_root, require_file=True)
+        if rel is not None:
+            return rel
+        p = Path("/" + cleaned.lstrip("/"))
+
+    rel = _rel_if_inside_repo(p, resolved_root, require_file=False)
+    if rel is not None:
+        return rel
+    return _match_known_repo_file(norm, all_repo_files_desc)

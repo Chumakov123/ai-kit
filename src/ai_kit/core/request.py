@@ -217,6 +217,7 @@ def _format_read_range(
     sha8: str,
     lines: list[str],
     lang: str,
+    *,
     start_line: int,
     end_line: int,
 ) -> str:
@@ -273,7 +274,9 @@ def _exec_read(repo_root: Path, op: RequestOp, ignore_pattern: str) -> str:
 
     lang = _lang_for_path(target)
     if op.start_line is not None and op.end_line is not None:
-        return _format_read_range(rel, sha8, lines, lang, op.start_line, op.end_line)
+        return _format_read_range(
+            rel, sha8, lines, lang, start_line=op.start_line, end_line=op.end_line
+        )
     if total > AUTO_WINDOW_THRESHOLD or len(raw) > MAX_READ_CHARS:
         return _format_read_auto_window(target, rel, sha8, lines, lang)
 
@@ -867,8 +870,8 @@ def _exec_test(repo_root: Path, op: RequestOp, *, stack: str, allow_test: bool) 
             errors="replace",
             timeout=TEST_TIMEOUT_SECONDS,
         )
-    except (subprocess.SubprocessError, OSError) as exc:
-        return f"## TEST: {label}\nОшибка запуска: {exc}"
+    except (subprocess.SubprocessError, OSError):
+        return f"## TEST: {label}\nОшибка запуска: не удалось выполнить команду."
 
     return _format_test_result(repo_root, label, res)
 

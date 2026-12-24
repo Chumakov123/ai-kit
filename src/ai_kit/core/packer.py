@@ -34,16 +34,12 @@ def code_fence(content: str, lang: str = "") -> str:
     return f"{fence}{lang}\n{content}\n{fence}"
 
 
-def pack_files_markdown(
-    repo_root: Path,
+def _collect_safe_entries(
+    resolved_root: Path,
     rel_paths: list[str],
-    *,
-    line_numbers: bool = False,
-    ignore_pattern: str = "",
-) -> str:
-    """Pack explicit repo-relative files via repomix, with pure-Python markdown fallback."""
-    resolved_root = repo_root.resolve()
-    safe_entries: list[tuple[Path, str]] = []
+    ignore_pattern: str,
+) -> list[tuple[Path, str]]:
+    entries: list[tuple[Path, str]] = []
     for raw_rel in rel_paths:
         cleaned = raw_rel.strip()
         if not cleaned:
@@ -55,41 +51,55 @@ def pack_files_markdown(
         rel_norm = posix_rel.as_posix()
         if is_ignored_repo_path(rel_norm, ignore_pattern):
             continue
-        safe_entries.append((target, rel_norm))
-    if not safe_entries:
-        return ""
+        entries.append((target, rel_norm))
+    return entries
 
-    repomix_bin = shutil.which("repomix")
-    if repomix_bin:
-        cmd = [repomix_bin, "--stdin", "--stdout", "--style", "markdown"]
-        if line_numbers:
-            cmd.append("--output-show-line-numbers")
-        if ignore_pattern:
-            cmd.extend(["--ignore", ignore_pattern])
-        try:
-            res = subprocess.run(
-                cmd,
-                check=False,
-                cwd=str(resolved_root),
-                input="\n".join(rel_norm for _, rel_norm in safe_entries) + "\n",
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=60,
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                return res.stdout.rstrip("\n")
-            print(
-                f"⚠️  repomix вернул код {res.returncode} — использую встроенный markdown-форматер.",
-                file=sys.stderr,
-            )
-        except (subprocess.SubprocessError, OSError) as exc:
-            print(
-                f"⚠️  Ошибка запуска repomix ({exc}) — использую встроенный markdown-форматер.",
-                file=sys.stderr,
-            )
 
+def _run_repomix(
+    repomix_bin: str,
+    resolved_root: Path,
+    safe_entries: list[tuple[Path, str]],
+    *,
+    line_numbers: bool,
+    ignore_pattern: str,
+) -> str | None:
+    cmd = [repomix_bin, "--stdin", "--stdout", "--style", "markdown"]
+    if line_numbers:
+        cmd.append("--output-show-line-numbers")
+    if ignore_pattern:
+        cmd.extend(["--ignore", ignore_pattern])
+    try:
+        res = subprocess.run(
+            cmd,
+            check=False,
+            cwd=str(resolved_root),
+            input="\n".join(rel_norm for _, rel_norm in safe_entries) + "\n",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+    except (subprocess.SubprocessError, OSError) as exc:
+        print(
+            f"⚠️  Ошибка запуска repomix ({exc}) — использую встроенный markdown-форматер.",
+            file=sys.stderr,
+        )
+        return None
+    if res.returncode == 0 and res.stdout.strip():
+        return res.stdout.rstrip("\n")
+    print(
+        f"⚠️  repomix вернул код {res.returncode} — использую встроенный markdown-форматер.",
+        file=sys.stderr,
+    )
+    return None
+
+
+def _pack_files_fallback(
+    safe_entries: list[tuple[Path, str]],
+    *,
+    line_numbers: bool,
+) -> str:
     sections: list[str] = ["# Files"]
     for fp, rel in safe_entries:
         if not fp.is_file():
@@ -99,10 +109,36 @@ def pack_files_markdown(
         except OSError:
             continue
         if line_numbers:
-            lines = raw.splitlines()
-            body = "\n".join(f"{idx:4d}: {ln}" for idx, ln in enumerate(lines, 1))
+            body = "\n".join(f"{idx:4d}: {ln}" for idx, ln in enumerate(raw.splitlines(), 1))
         else:
             body = raw.rstrip("\n")
-        lang = lang_for_path(fp)
-        sections.append(f"## File: {rel}\n{code_fence(body, lang)}")
+        sections.append(f"## File: {rel}\n{code_fence(body, lang_for_path(fp))}")
     return "\n\n".join(sections) if len(sections) > 1 else ""
+
+
+def pack_files_markdown(
+    repo_root: Path,
+    rel_paths: list[str],
+    *,
+    line_numbers: bool = False,
+    ignore_pattern: str = "",
+) -> str:
+    """Pack explicit repo-relative files via repomix, with pure-Python markdown fallback."""
+    resolved_root = repo_root.resolve()
+    safe_entries = _collect_safe_entries(resolved_root, rel_paths, ignore_pattern)
+    if not safe_entries:
+        return ""
+
+    repomix_bin = shutil.which("repomix")
+    if repomix_bin:
+        packed = _run_repomix(
+            repomix_bin,
+            resolved_root,
+            safe_entries,
+            line_numbers=line_numbers,
+            ignore_pattern=ignore_pattern,
+        )
+        if packed is not None:
+            return packed
+
+    return _pack_files_fallback(safe_entries, line_numbers=line_numbers)

@@ -27,6 +27,42 @@ def _read_toml(path: Path) -> dict:
         return {}
 
 
+def _parse_positive_int(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+def _extend_str_list(target: list[str], raw: object) -> None:
+    if isinstance(raw, list):
+        target.extend(str(x) for x in raw)
+
+
+def _parse_auto_diff(value: object) -> str | None:
+    if isinstance(value, bool):
+        return "review" if value else "off"
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in AUTO_DIFF_MODES:
+            return norm
+    return None
+
+
+def _merge_config_data(cfg: AiKitConfig, data: dict) -> None:
+    if (max_tokens := _parse_positive_int(data.get("max_tokens"))) is not None:
+        cfg.max_tokens = max_tokens
+    if (max_tokens_ctx := _parse_positive_int(data.get("max_tokens_ctx"))) is not None:
+        cfg.max_tokens_ctx = max_tokens_ctx
+    _extend_str_list(cfg.extra_packages, data.get("extra_packages"))
+    _extend_str_list(cfg.ignore_rules, data.get("ignore_rules"))
+    _extend_str_list(cfg.extra_excludes, data.get("extra_excludes"))
+    verify_cmd = data.get("verify_cmd")
+    if isinstance(verify_cmd, str) and verify_cmd.strip():
+        cfg.verify_cmd = verify_cmd.strip()
+    if (auto_diff := _parse_auto_diff(data.get("auto_diff"))) is not None:
+        cfg.auto_diff = auto_diff
+
+
 def load_config(repo_root: Path | None = None) -> AiKitConfig:
     cfg = AiKitConfig()
     sources = [Path.home() / ".config" / "ai-kit" / "config.toml"]
@@ -35,33 +71,8 @@ def load_config(repo_root: Path | None = None) -> AiKitConfig:
 
     for src in sources:
         data = _read_toml(src)
-        if not data:
-            continue
-        max_tokens = data.get("max_tokens")
-        if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens > 0:
-            cfg.max_tokens = max_tokens
-        max_tokens_ctx = data.get("max_tokens_ctx")
-        if (
-            isinstance(max_tokens_ctx, int)
-            and not isinstance(max_tokens_ctx, bool)
-            and max_tokens_ctx > 0
-        ):
-            cfg.max_tokens_ctx = max_tokens_ctx
-        if isinstance(data.get("extra_packages"), list):
-            cfg.extra_packages.extend(str(x) for x in data["extra_packages"])
-        if isinstance(data.get("ignore_rules"), list):
-            cfg.ignore_rules.extend(str(x) for x in data["ignore_rules"])
-        if isinstance(data.get("extra_excludes"), list):
-            cfg.extra_excludes.extend(str(x) for x in data["extra_excludes"])
-        if isinstance(data.get("verify_cmd"), str) and data["verify_cmd"].strip():
-            cfg.verify_cmd = data["verify_cmd"].strip()
-        auto_diff = data.get("auto_diff")
-        if isinstance(auto_diff, bool):
-            cfg.auto_diff = "review" if auto_diff else "off"
-        elif isinstance(auto_diff, str):
-            norm_diff = auto_diff.strip().lower()
-            if norm_diff in AUTO_DIFF_MODES:
-                cfg.auto_diff = norm_diff
+        if data:
+            _merge_config_data(cfg, data)
 
     cfg.extra_packages = list(dict.fromkeys(cfg.extra_packages))
     cfg.ignore_rules = list(dict.fromkeys(cfg.ignore_rules))

@@ -239,3 +239,99 @@ def test_diff_untracked_skips_oversized_and_ignores_rev_range(
     assert "diff --git a/small.txt b/small.txt" not in captured.out
     assert "diff --git a/huge.txt b/huge.txt" not in captured.out
     assert "проигнорирован" in captured.err
+
+
+def test_diff_modes_flags_and_prompt_variants(tmp_path: Path, monkeypatch, capsys):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], check=True, cwd=repo, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@e.com"], check=True, cwd=repo, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], check=True, cwd=repo, capture_output=True)
+    (repo / "pyproject.toml").write_text('[project]\nrequires-python=">=3.11"\n', encoding="utf-8")
+    mod = repo / "mod.py"
+    mod.write_text("def foo():\n    return 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], check=True, cwd=repo, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], check=True, cwd=repo, capture_output=True)
+
+    mod.write_text("def foo():\n    return 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "mod.py"], check=True, cwd=repo, capture_output=True)
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+
+    assert main(["--stdout", "--commit"]) == 0
+    out_commit = capsys.readouterr().out
+    assert "Conventional Commits" in out_commit
+
+    assert main(["--stdout", "--staged", "--agent", "--whole-fn", "--slim", "--no-prompt"]) == 0
+    out_agent = capsys.readouterr().out
+    assert "### Метаданные diff" in out_agent
+    assert "Напоминание:" not in out_agent
+
+    assert (
+        main(
+            [
+                "--stdout",
+                "--staged",
+                "--compact",
+                "--unified",
+                "-i",
+                "Check return value",
+                "./mod.py",
+            ]
+        )
+        == 0
+    )
+    out_review = capsys.readouterr().out
+    assert "Check return value" in out_review
+    assert "учитывай «Намерение»" in out_review
+
+    from ai_kit.commands.diff import _build_prompt
+
+    assert "ai-gradle" in _build_prompt("agent", "android", False)
+    assert "изменённых символов" in _build_prompt("agent", "generic", False)
+    assert "pytest / ruff" in _build_prompt("agent", "python", False)
+    assert "Senior Android-developer" in _build_prompt("review", "android", True)
+    assert "Senior software engineer" in _build_prompt("review", "generic", False)
+
+
+def test_diff_errors_empty_repo_and_clipboard_fallback(tmp_path: Path, monkeypatch, capsys):
+    from ai_kit.commands import diff as diff_mod
+
+    monkeypatch.setattr(diff_mod, "find_repo_root", lambda **_k: None)
+    assert main(["--stdout"]) == 1
+    assert "не является git-репозиторием" in capsys.readouterr().err
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], check=True, cwd=repo, capture_output=True)
+    (repo / "new.txt").write_text("hello\n", encoding="utf-8")
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+
+    assert main(["--stdout"], repo_root=repo) == 1
+    err_empty = capsys.readouterr().err
+    assert "Нет отслеживаемых изменений" in err_empty
+    assert "new.txt" in err_empty
+
+    monkeypatch.setattr(diff_mod, "run_cmd", lambda *_a, **_k: None)
+    assert main(["--stdout"], repo_root=repo) == 1
+    assert "Ошибка запуска git diff" in capsys.readouterr().err
+
+    monkeypatch.setattr(
+        diff_mod,
+        "run_cmd",
+        lambda *_a, **_k: subprocess.CompletedProcess(args=["git"], returncode=128, stdout="", stderr="bad rev"),
+    )
+    assert main(["--stdout"], repo_root=repo) == 128
+    assert "bad rev" in capsys.readouterr().err
+
+    monkeypatch.setattr(
+        diff_mod,
+        "run_cmd",
+        lambda *_a, **_k: subprocess.CompletedProcess(args=["git"], returncode=0, stdout="", stderr=""),
+    )
+    monkeypatch.setattr(diff_mod, "write_clipboard", lambda _text: False)
+    assert main([], include_untracked=True, force_clipboard=True, repo_root=repo) == 0
+    captured = capsys.readouterr()
+    assert "Инструмент буфера обмена не найден" in captured.err
+    assert "diff --git a/new.txt b/new.txt" in captured.out

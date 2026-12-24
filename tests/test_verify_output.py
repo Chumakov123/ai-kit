@@ -10,6 +10,7 @@ import pytest
 from ai_kit.commands import apply as apply_mod
 from ai_kit.core.git_repo import norm_sha8
 from ai_kit.core.verify_output import (
+    _extract_wrapped_title,
     check_python_syntax,
     collect_snapshot_py_files,
     compact_verify_error,
@@ -398,3 +399,33 @@ def test_format_search_miss_hint_quick_ratio_and_diff_truncation():
     )
     assert "Ближайший фрагмент в src/mod.py" in hint
     assert "... (+" in hint
+
+
+def test_wrapped_title_parsing_edge_cases_and_custom_final_section(tmp_path: Path):
+    assert _extract_wrapped_title("", "=", 4) is None
+    assert _extract_wrapped_title("   ", "=", 4) is None
+    assert _extract_wrapped_title("=== ERRORS ===", "=", 4) is None
+    assert _extract_wrapped_title("====ERRORS====", "=", 4) is None
+    assert _extract_wrapped_title("====    ====", "=", 4) is None
+    assert _extract_wrapped_title("==========", "=", 4) is None
+    assert _extract_wrapped_title("==== ERRORS ====", "=", 4) == "ERRORS"
+    assert _extract_wrapped_title("__ test_item __", "_", 2) == "test_item"
+    assert _extract_wrapped_title("=" * 4000 + " " * 4000 + "!", "=", 4) is None
+    assert _extract_wrapped_title("_" * 4000 + " " * 4000 + "!", "_", 2) is None
+
+    src = tmp_path / "m.py"
+    src.write_text("x = 1\n", encoding="utf-8")
+    pytest_out = (
+        "=================================== FAILURES ===================================\n"
+        "__________________________________ test_one ____________________________________\n"
+        '  File "m.py", line 1, in test_one\n'
+        "E   AssertionError: bad\n"
+        "============================== warnings summary ===============================\n"
+        "  UserWarning: skipped non-last warning\n"
+        "============================== custom final info ==============================\n"
+        "1 failed in 0.05s"
+    )
+    out = compact_verify_error(pytest_out, repo_root=tmp_path)
+    assert "skipped non-last warning" not in out
+    assert "custom final info" in out
+    assert "1 failed in 0.05s" in out

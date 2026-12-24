@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import io
 import subprocess
 from pathlib import Path
 
-from ai_kit.commands.fix import main, parse_crash_log
+from ai_kit.commands.fix import _build_prompt, main, parse_crash_log, read_adb_logcat
 from ai_kit.core.contracts import PROMPT_OUTPUT_MARKER
 
 
@@ -139,3 +140,145 @@ def test_fix_ignores_outgoing_prompt_in_clipboard(tmp_path: Path, monkeypatch):
     )
     monkeypatch.setattr("ai_kit.commands.fix.read_adb_logcat", lambda _serial="": None)
     assert main([]) == 1
+
+
+def test_fix_arg_validation_and_repo_and_file_errors(tmp_path: Path, monkeypatch) -> None:
+    assert main(["--max-files", "0"]) == 2
+    assert main(["--max-tokens", "0"]) == 2
+
+    monkeypatch.chdir(tmp_path)
+    assert main(["--stdout"]) == 1
+
+    _init_git(tmp_path)
+    assert main(["missing.log"]) == 1
+
+
+def test_fix_logcat_stdin_clipboard_fallback_and_not_found(tmp_path: Path, monkeypatch, capsys):
+    _init_git(tmp_path)
+    app = tmp_path / "app.py"
+    app.write_text("def f():\n    raise ValueError('x')\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], check=True, cwd=tmp_path, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], check=True, cwd=tmp_path, capture_output=True)
+
+    py_trace = (
+        "Traceback (most recent call last):\n"
+        f'  File "{app}", line 2, in f\n'
+        "ValueError: x\n"
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("ai_kit.core.packer.shutil.which", lambda _name: None)
+    monkeypatch.setattr("ai_kit.core.secrets.shutil.which", lambda _name: None)
+
+    # --logcat failure
+    monkeypatch.setattr("ai_kit.commands.fix.read_adb_logcat", lambda _serial="": None)
+    assert main(["--logcat", "--stdout"]) == 1
+
+    # --logcat success
+    monkeypatch.setattr("ai_kit.commands.fix.read_adb_logcat", lambda _serial="": py_trace)
+    assert main(["--logcat", "--stdout", "--no-prompt", "--no-git"]) == 0
+    assert "ValueError: x" in capsys.readouterr().out
+
+    # stdin input + --trace-only
+    monkeypatch.setattr("sys.stdin", io.StringIO(py_trace))
+    assert main(["--trace-only"]) == 0
+    trace_out = capsys.readouterr().out
+    assert "Источник: stdin" in trace_out
+    assert "Точки падения" in trace_out
+
+    # clipboard empty -> auto adb fallback
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("ai_kit.commands.fix.read_clipboard", lambda: "just text")
+    monkeypatch.setattr("ai_kit.commands.fix.read_adb_logcat", lambda _serial="": py_trace)
+    assert main(["--trace-only"]) == 0
+    captured = capsys.readouterr()
+    assert "проверяю adb logcat" in captured.err
+    assert "Источник: adb-logcat(auto)" in captured.out
+
+    # Android stack not-found hint
+    (tmp_path / "build.gradle.kts").write_text("", encoding="utf-8")
+    monkeypatch.setattr("ai_kit.commands.fix.read_adb_logcat", lambda _serial="": None)
+    assert main([]) == 1
+    assert "ai-fix --logcat" in capsys.readouterr().err
+
+
+def test_fix_warns_on_obfuscated_and_missing_project_files(tmp_path: Path, monkeypatch, capsys):
+    _init_git(tmp_path)
+    crash_log = tmp_path / "crash.log"
+    crash_log.write_text(
+        "FATAL EXCEPTION: main\n"
+        "java.lang.NullPointerException: boom\n"
+        "    at a.b.c.d(SourceFile:1)\n"
+        "    at x.y.z.w(SourceFile:2)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("ai_kit.core.secrets.shutil.which", lambda _name: None)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+
+    assert main(["--stdout", str(crash_log)]) == 0
+    captured = capsys.readouterr()
+    assert "R8/ProGuard" in captured.err
+    assert "--pkg" in captured.err
+    assert "NullPointerException" in captured.out
+
+
+def test_read_adb_logcat_branches(monkeypatch) -> None:
+    monkeypatch.setattr("ai_kit.commands.fix.shutil.which", lambda _name: None)
+    assert read_adb_logcat() is None
+
+    monkeypatch.setattr("ai_kit.commands.fix.shutil.which", lambda _name: "/usr/bin/adb")
+
+    # Offline device
+    monkeypatch.setattr(
+        "ai_kit.commands.fix.subprocess.run",
+        lambda *_a, **_kw: subprocess.CompletedProcess(args=[], returncode=1, stdout=""),
+    )
+    assert read_adb_logcat("SER123") is None
+
+    # Crash buffer hit
+    responses = iter(
+        [
+            subprocess.CompletedProcess(args=[], returncode=0, stdout="device\n"),
+            subprocess.CompletedProcess(args=[], returncode=0, stdout="FATAL EXCEPTION: main\n"),
+        ]
+    )
+    monkeypatch.setattr("ai_kit.commands.fix.subprocess.run", lambda *_a, **_kw: next(responses))
+    assert read_adb_logcat("SER123") == "FATAL EXCEPTION: main\n"
+
+    # Empty crash buffer -> fallback *:E
+    responses_fb = iter(
+        [
+            subprocess.CompletedProcess(args=[], returncode=0, stdout="device\n"),
+            subprocess.CompletedProcess(args=[], returncode=0, stdout=""),
+            subprocess.CompletedProcess(args=[], returncode=0, stdout="E/App: error\n"),
+        ]
+    )
+    monkeypatch.setattr("ai_kit.commands.fix.subprocess.run", lambda *_a, **_kw: next(responses_fb))
+    assert read_adb_logcat() == "E/App: error\n"
+
+    # Empty fallback buffer
+    responses_empty = iter(
+        [
+            subprocess.CompletedProcess(args=[], returncode=0, stdout="device\n"),
+            subprocess.CompletedProcess(args=[], returncode=0, stdout=""),
+            subprocess.CompletedProcess(args=[], returncode=0, stdout="   \n"),
+        ]
+    )
+    monkeypatch.setattr(
+        "ai_kit.commands.fix.subprocess.run", lambda *_a, **_kw: next(responses_empty)
+    )
+    assert read_adb_logcat() is None
+
+    # Subprocess error
+    def _boom(*_a, **_kw):
+        raise OSError("adb failed")
+
+    monkeypatch.setattr("ai_kit.commands.fix.subprocess.run", _boom)
+    assert read_adb_logcat() is None
+
+
+def test_build_prompt_variants() -> None:
+    assert "Senior Python-разработчик" in _build_prompt("python", "python")
+    assert "Senior software engineer" in _build_prompt("generic", "build")
+    assert "Senior Android-developer" in _build_prompt("android", "jvm")

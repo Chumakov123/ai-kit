@@ -136,3 +136,133 @@ def test_test_main_blocks_secrets(tmp_path: Path, monkeypatch):
 
     assert main(["--stdout", "mod.py"]) == 2
     assert main(["--stdout", "--allow-secrets", "mod.py"]) == 0
+
+
+def test_cli_validation_and_non_git_dir(tmp_path: Path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    assert main(["--max-deps", "-1", "mod.py"]) == 2
+    assert main(["--max-tokens", "0", "mod.py"]) == 2
+    assert main(["mod.py"]) == 1
+    assert "git-репозитория" in capsys.readouterr().err
+
+
+def test_dry_list_existing_and_new_and_kotlin_prompt(tmp_path: Path, monkeypatch, capsys):
+    _init_git(tmp_path)
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nrequires-python=">=3.11"\n', encoding="utf-8"
+    )
+    (tmp_path / "src/pkg/cfg.py").parent.mkdir(parents=True)
+    (tmp_path / "src/pkg/cfg.py").write_text("LIMIT = 1\n", encoding="utf-8")
+    (tmp_path / "src/pkg/svc.py").write_text("from pkg.cfg import LIMIT\n", encoding="utf-8")
+    (tmp_path / "tests/conftest.py").parent.mkdir(parents=True)
+    (tmp_path / "tests/conftest.py").write_text("import pytest\n", encoding="utf-8")
+    (tmp_path / "tests/test_other.py").write_text("def test_x(): pass\n", encoding="utf-8")
+    (tmp_path / "app/src/main/kotlin/com/acme/LoginViewModel.kt").parent.mkdir(parents=True)
+    (tmp_path / "app/src/main/kotlin/com/acme/LoginViewModel.kt").write_text(
+        "package com.acme\nclass LoginViewModel\n", encoding="utf-8"
+    )
+    (tmp_path / "app/src/test/kotlin/com/acme/LoginViewModelTest.kt").parent.mkdir(parents=True)
+    (tmp_path / "app/src/test/kotlin/com/acme/LoginViewModelTest.kt").write_text(
+        "package com.acme\nclass LoginViewModelTest\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "add", "."], check=True, cwd=tmp_path, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], check=True, cwd=tmp_path, capture_output=True)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("ai_kit.core.packer.shutil.which", lambda _name: None)
+    monkeypatch.setattr("ai_kit.core.secrets.shutil.which", lambda _name: None)
+
+    assert main(["--dry-list", "src/pkg/svc.py"]) == 0
+    out_new = capsys.readouterr().out
+    assert "Тест (создать):  tests/test_svc.py" in out_new
+    assert "Хелперы/Rules:" in out_new
+    assert "src/pkg/cfg.py" in out_new
+
+    assert main(["--dry-list", "app/src/main/kotlin/com/acme/LoginViewModel.kt"]) == 0
+    out_kt = capsys.readouterr().out
+    assert "(роль: ViewModel)" in out_kt
+    assert "Тест (обновить): app/src/test/kotlin/com/acme/LoginViewModelTest.kt" in out_kt
+
+    assert main(["--stdout", "app/src/main/kotlin/com/acme/LoginViewModel.kt"]) == 0
+    kt_prompt = capsys.readouterr().out
+    assert "Senior Android-developer" in kt_prompt
+    assert "Существующий тест уже приложен" in kt_prompt
+
+
+def test_task_focus_diff_no_prompt_and_clipboard_hint(tmp_path: Path, monkeypatch, capsys):
+    _init_git(tmp_path)
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nrequires-python=">=3.11"\n', encoding="utf-8"
+    )
+    (tmp_path / "mod.py").write_text("def f() -> int:\n    return 1\n", encoding="utf-8")
+    (tmp_path / "tests/test_other.py").parent.mkdir(parents=True)
+    (tmp_path / "tests/test_other.py").write_text("def test_o(): pass\n", encoding="utf-8")
+    (tmp_path / ".ai/current-task.md").parent.mkdir(parents=True)
+    (tmp_path / ".ai/current-task.md").write_text("Active task note\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], check=True, cwd=tmp_path, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], check=True, cwd=tmp_path, capture_output=True)
+    (tmp_path / "mod.py").write_text("def f() -> int:\n    return 2\n", encoding="utf-8")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("ai_kit.core.packer.shutil.which", lambda _name: None)
+    monkeypatch.setattr("ai_kit.core.secrets.shutil.which", lambda _name: None)
+
+    assert main(["--stdout", "-f", "edge cases", "mod.py"]) == 0
+    out = capsys.readouterr().out
+    assert "Active task note" in out
+    assert "edge cases" in out
+    assert "Есть локальные изменения" in out
+
+    assert main(["--stdout", "--no-prompt", "--no-task", "mod.py"]) == 0
+    out_plain = capsys.readouterr().out
+    assert "Senior Python-разработчик" not in out_plain
+    assert "Active task note" not in out_plain
+
+    monkeypatch.setattr("ai_kit.commands.test.emit_output", lambda *a, **kw: 0)
+    assert main(["mod.py"]) == 0
+    hints = capsys.readouterr().out
+    assert "Эталон стиля: tests/test_other.py" in hints
+    assert "Проверка после Copy: pytest -q tests/test_mod.py" in hints
+
+    monkeypatch.setattr("ai_kit.commands.test.pack_files_markdown", lambda *a, **kw: "")
+    assert main(["--stdout", "mod.py"]) == 1
+
+
+def test_pick_changed_target_and_missing_target(tmp_path: Path, monkeypatch, capsys):
+    _init_git(tmp_path)
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nrequires-python=">=3.11"\n', encoding="utf-8"
+    )
+    (tmp_path / "a.py").write_text("a = 1\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("b = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], check=True, cwd=tmp_path, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], check=True, cwd=tmp_path, capture_output=True)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("ai_kit.core.packer.shutil.which", lambda _name: None)
+    monkeypatch.setattr("ai_kit.core.secrets.shutil.which", lambda _name: None)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+
+    # No changed files, non-tty -> exit 1
+    assert main(["--stdout"]) == 1
+    assert main(["--stdout", "nonexistent"]) == 1
+
+    # Single changed file -> auto-select
+    (tmp_path / "a.py").write_text("a = 2\n", encoding="utf-8")
+    assert main(["--stdout"]) == 0
+    assert "Автовыбор изменённого файла: a.py" in capsys.readouterr().err
+
+    # Multiple changed files: non-tty picks first, fzf picks second, tty cancel returns 0
+    (tmp_path / "b.py").write_text("b = 2\n", encoding="utf-8")
+    monkeypatch.setattr("ai_kit.commands.test.pick_with_fzf", lambda items, **kw: [])
+    assert main(["--stdout"]) == 0
+    assert "беру первый: a.py" in capsys.readouterr().err
+
+    monkeypatch.setattr("ai_kit.commands.test.pick_with_fzf", lambda items, **kw: ["b.py"])
+    assert main(["--stdout", "--dry-list"]) == 0
+    assert "b.py" in capsys.readouterr().out
+
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("ai_kit.commands.test.pick_with_fzf", lambda items, **kw: [])
+    assert main(["--stdout"]) == 0
+    assert "Выбор отменён" in capsys.readouterr().err
