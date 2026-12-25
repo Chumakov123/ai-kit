@@ -1,0 +1,561 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from ai_kit.core import patcher as patcher_mod
+from ai_kit.core.contracts import (
+    BLOCK_SEP_MARKER,
+    CONTENT_END_MARKER,
+    CONTENT_START_MARKER,
+    SEARCH_END_MARKER,
+    SEARCH_START_MARKER,
+)
+from ai_kit.core.git_repo import norm_sha8
+from ai_kit.core.patcher import (
+    _format_link,
+    _load_target,
+    _print_diff_summary,
+    apply_patch_text,
+    find_indent_agnostic_match,
+    find_trimmed_eol_match,
+    parse_patch_ops,
+    read_safe_repo_bytes,
+    reindent_replace,
+)
+
+
+def _patch_block(path: str, search: str, replace: str, *, sha: str | None = None) -> str:
+    header = f"FILE: {path}" + (f" [sha:{sha}]" if sha else "")
+    return (
+        f"{header}\n"
+        f"{SEARCH_START_MARKER}\n"
+        f"{search}\n"
+        f"{BLOCK_SEP_MARKER}\n"
+        f"{replace}\n"
+        f"{SEARCH_END_MARKER}\n"
+    )
+
+
+def _write_block(path: str, content: str, *, directive: str = "WRITE") -> str:
+    return (
+        f"{directive}: {path}\n"
+        f"{CONTENT_START_MARKER}\n"
+        f"{content}\n"
+        f"{CONTENT_END_MARKER}\n"
+    )
+
+
+def _try_symlink(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("symbolic links are not supported in this environment")
+
+
+# ---------------------------------------------------------------------------
+# parse_patch_ops
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("text", ["", "   \n\t\r\n", "just some notes without blocks"])
+def test_parse_patch_ops_empty_or_prose(text: str):
+    assert parse_patch_ops(text) == []
+
+
+def test_parse_patch_ops_crlf_bare_cr_trailing_ws_and_no_final_newline():
+    raw = (
+        "FILE: `src/app.py` [sha:ABCDEF12]   \r\n"
+        f"{SEARCH_START_MARKER}  \t\r\n"
+        "old\r"
+        f"{BLOCK_SEP_MARKER}\t \r\n"
+        "new\r\n"
+        f"{SEARCH_END_MARKER}   "
+    )
+    ops = parse_patch_ops(raw)
+    assert len(ops) == 1
+    op = ops[0]
+    assert op.op_type == "PATCH"
+    assert op.directive == "FILE"
+    assert op.rel_path == "src/app.py"
+    assert op.expected_sha == "abcdef12"
+    assert op.search_block == "old"
+    assert op.replace_block == "new"
+
+
+def test_parse_patch_ops_heading_and_empty_blocks():
+    raw = (
+        "## `src/Main.kt`\n"
+        f"{SEARCH_START_MARKER}\n"
+        "drop_me\n"
+        f"{BLOCK_SEP_MARKER}\n"
+        f"{SEARCH_END_MARKER}\n"
+        "NEW_FILE: empty.txt\n"
+        f"{CONTENT_START_MARKER}\n"
+        f"{CONTENT_END_MARKER}"
+    )
+    ops = parse_patch_ops(raw)
+    assert len(ops) == 2
+    assert ops[0].op_type == "PATCH"
+    assert ops[0].rel_path == "src/Main.kt"
+    assert ops[0].expected_sha is None
+    assert ops[0].replace_block == ""
+    assert ops[1].op_type == "WRITE"
+    assert ops[1].directive == "NEW_FILE"
+    assert ops[1].rel_path == "empty.txt"
+    assert ops[1].replace_block == ""
+
+
+def test_parse_patch_ops_directives_inside_blocks_are_data():
+    raw = (
+        "FILE: outer.py\n"
+        f"{SEARCH_START_MARKER}\n"
+        "FILE: fake.py\n"
+        "## Heading.kt\n"
+        f"{BLOCK_SEP_MARKER}\n"
+        "WRITE: fake2.py\n"
+        "NEW_FILE: fake3.py\n"
+        f"{SEARCH_END_MARKER}\n"
+        "WRITE: doc.md\n"
+        f"{CONTENT_START_MARKER}\n"
+        "FILE: inside_content.py\n"
+        "## InsideHeading.md\n"
+        f"{CONTENT_END_MARKER}\n"
+    )
+    ops = parse_patch_ops(raw)
+    assert len(ops) == 2
+    assert ops[0].rel_path == "outer.py"
+    assert ops[0].search_block == "FILE: fake.py\n## Heading.kt"
+    assert ops[0].replace_block == "WRITE: fake2.py\nNEW_FILE: fake3.py"
+    assert ops[1].rel_path == "doc.md"
+    assert ops[1].replace_block == "FILE: inside_content.py\n## InsideHeading.md"
+
+
+@pytest.mark.parametrize(
+    "bad_text",
+    [
+        f"FILE: a.py\n{SEARCH_START_MARKER}\nold\n",
+        f"FILE: a.py\n{SEARCH_START_MARKER}\nold\n{BLOCK_SEP_MARKER}\nnew\n",
+        f"WRITE: a.py\n{CONTENT_START_MARKER}\nbody\n",
+        f"{BLOCK_SEP_MARKER}\n",
+        f"{SEARCH_END_MARKER}\n",
+        f"{CONTENT_END_MARKER}\n",
+        f"FILE: a.py\n{SEARCH_START_MARKER}\nold\n{SEARCH_END_MARKER}\n",
+        f"FILE: a.py\n{SEARCH_START_MARKER}\nold\n{CONTENT_END_MARKER}\n",
+        (
+            f"FILE: a.py\n{SEARCH_START_MARKER}\nold\n"
+            f"{BLOCK_SEP_MARKER}\n{BLOCK_SEP_MARKER}\n{SEARCH_END_MARKER}\n"
+        ),
+        (
+            f"FILE: a.py\n{SEARCH_START_MARKER}\nold\n"
+            f"{BLOCK_SEP_MARKER}\nnew\n{CONTENT_END_MARKER}\n"
+        ),
+        (
+            f"WRITE: a.py\n{CONTENT_START_MARKER}\nbody\n"
+            f"{BLOCK_SEP_MARKER}\n{CONTENT_END_MARKER}\n"
+        ),
+        f"WRITE: a.py\n{CONTENT_START_MARKER}\nbody\n{SEARCH_END_MARKER}\n",
+        (
+            f"FILE: a.py\n{SEARCH_START_MARKER}\nold\n"
+            f"{SEARCH_START_MARKER}\nx\n{BLOCK_SEP_MARKER}\ny\n{SEARCH_END_MARKER}\n"
+        ),
+        (
+            f"FILE: a.py\n{SEARCH_START_MARKER}\nold\n"
+            f"{CONTENT_START_MARKER}\nb\n{CONTENT_END_MARKER}\n"
+        ),
+        (
+            f"FILE: a.py\n{SEARCH_START_MARKER}\nold\n{BLOCK_SEP_MARKER}\nnew\n"
+            f"{SEARCH_START_MARKER}\nx\n{BLOCK_SEP_MARKER}\ny\n{SEARCH_END_MARKER}\n"
+        ),
+        (
+            f"FILE: a.py\n{SEARCH_START_MARKER}\nold\n{BLOCK_SEP_MARKER}\nnew\n"
+            f"{CONTENT_START_MARKER}\nb\n{CONTENT_END_MARKER}\n"
+        ),
+        (
+            f"WRITE: a.py\n{CONTENT_START_MARKER}\na\n"
+            f"{CONTENT_START_MARKER}\nb\n{CONTENT_END_MARKER}\n"
+        ),
+        (
+            f"WRITE: a.py\n{CONTENT_START_MARKER}\na\n"
+            f"{SEARCH_START_MARKER}\nx\n{BLOCK_SEP_MARKER}\ny\n{SEARCH_END_MARKER}\n"
+        ),
+        "FILE: a.py\n",
+    ],
+)
+def test_parse_patch_ops_malformed_emits_error_op(bad_text: str):
+    ops = parse_patch_ops(bad_text)
+    assert any(op.op_type == "ERROR" for op in ops)
+
+
+def test_parse_patch_ops_consecutive_directives_and_heading_emit_error():
+    raw = (
+        "FILE: orphan.py\n"
+        "## Second.py\n"
+        f"{SEARCH_START_MARKER}\n"
+        "a\n"
+        f"{BLOCK_SEP_MARKER}\n"
+        "b\n"
+        f"{SEARCH_END_MARKER}\n"
+        "FILE: orphan2.py\n"
+        "FILE: real.py\n"
+        f"{SEARCH_START_MARKER}\n"
+        "c\n"
+        f"{BLOCK_SEP_MARKER}\n"
+        "d\n"
+        f"{SEARCH_END_MARKER}\n"
+    )
+    ops = parse_patch_ops(raw)
+    assert len(ops) == 4
+    assert ops[0].op_type == "ERROR"
+    assert ops[0].rel_path == "orphan.py"
+    assert ops[1].op_type == "PATCH"
+    assert ops[1].rel_path == "Second.py"
+    assert ops[2].op_type == "ERROR"
+    assert ops[2].rel_path == "orphan2.py"
+    assert ops[3].op_type == "PATCH"
+    assert ops[3].rel_path == "real.py"
+
+
+# ---------------------------------------------------------------------------
+# read_safe_repo_bytes (SKY-D325)
+# ---------------------------------------------------------------------------
+
+
+def test_read_safe_repo_bytes_validates_bounds_symlinks_type_and_size(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"secret")
+
+    ok = repo / "ok.txt"
+    ok.write_bytes(b"hello")
+    assert read_safe_repo_bytes(repo, ok) == b"hello"
+
+    # Outside repo
+    with pytest.raises(OSError, match="вне репозитория"):
+        read_safe_repo_bytes(repo, outside)
+
+    # Directory
+    subdir = repo / "sub"
+    subdir.mkdir()
+    with pytest.raises(OSError, match="обычным файлом"):
+        read_safe_repo_bytes(repo, subdir)
+
+    # Size limit
+    big = repo / "big.txt"
+    big.write_bytes(b"x" * 20)
+    with pytest.raises(OSError, match="слишком большой"):
+        read_safe_repo_bytes(repo, big, max_bytes=10)
+
+    # Symlink file
+    link = repo / "link.txt"
+    _try_symlink(link, outside)
+    with pytest.raises(OSError, match="небезопасный путь"):
+        read_safe_repo_bytes(repo, link)
+
+
+def test_read_safe_repo_bytes_rejects_oversized_during_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    target = repo / "grow.txt"
+    target.write_bytes(b"0123456789ABCDEF")
+
+    real_fstat = patcher_mod.os.fstat
+
+    class FakeStat:
+        def __init__(self, real: object) -> None:
+            self.st_mode = real.st_mode
+            self.st_size = 5
+
+    monkeypatch.setattr(patcher_mod.os, "fstat", lambda fd: FakeStat(real_fstat(fd)))
+    with pytest.raises(OSError, match="слишком большой"):
+        read_safe_repo_bytes(repo, target, max_bytes=10)
+
+
+def test_load_target_defaults_to_parent_when_repo_root_omitted(tmp_path: Path):
+    f = tmp_path / "a.txt"
+    f.write_text("hi\r\n", encoding="utf-8")
+    states: dict[Path, patcher_mod.FileState] = {}
+    st = _load_target(states, f)
+    assert st.eol == "\r\n"
+    assert st.content == "hi\n"
+
+
+# ---------------------------------------------------------------------------
+# Matchers & reindent
+# ---------------------------------------------------------------------------
+
+
+def test_find_indent_agnostic_match_edge_cases():
+    assert find_indent_agnostic_match("a\nb\n", "   \n")[0] is None
+    assert find_indent_agnostic_match("a\n", "a\nb\nc\n")[0] is None
+    assert find_indent_agnostic_match("  a\n  b\n\n  c\n", "a\nb\nc\n")[0] is None
+    assert find_indent_agnostic_match("  a\n\n  b\n", "a\nx\nb\n")[0] is None
+    assert find_indent_agnostic_match("  a\n  x\n  b\n", "a\n\nb\n")[0] is None
+    assert find_indent_agnostic_match("  a\n    a\n", "a\n") == (None, 2)
+
+
+def test_find_trimmed_eol_match_edge_cases():
+    assert find_trimmed_eol_match("a\n", "") == (None, 0)
+    assert find_trimmed_eol_match("a\n", "a\nb\n") == (None, 0)
+    assert find_trimmed_eol_match("x  \ny\nx\ny   \n", "x\ny") == (None, 2)
+    assert find_trimmed_eol_match("a  \nb\nc\n", "a\nb") == ((0, 2), 1)
+
+
+def test_reindent_replace_variants():
+    assert reindent_replace("", "  ", "    ") == ""
+    assert reindent_replace("a\n\nb", "", "    ") == "    a\n\n    b"
+    assert reindent_replace("    a\n      b", "  ", "      ") == "        a\n          b"
+    assert reindent_replace(" x\n  y", "  ", "    ") == "   x\n    y"
+    assert reindent_replace("    a\n  b", "    ", "  ") == "  a\nb"
+
+
+# ---------------------------------------------------------------------------
+# apply_patch_text
+# ---------------------------------------------------------------------------
+
+
+def test_tier1_exact_patch_with_sha(tmp_path: Path):
+    target = tmp_path / "Foo.kt"
+    target.write_text('fun greet() {\n    println("old")\n}\n', encoding="utf-8")
+    sha = norm_sha8(target.read_text(encoding="utf-8"))
+
+    patch = _patch_block("Foo.kt", '    println("old")', '    println("new")', sha=sha)
+    assert apply_patch_text(patch, tmp_path) == 0
+    assert 'println("new")' in target.read_text(encoding="utf-8")
+
+
+def test_sha_drift_aborts_atomically(tmp_path: Path):
+    a = tmp_path / "A.kt"
+    b = tmp_path / "B.kt"
+    a.write_text("val a = 1\n", encoding="utf-8")
+    b.write_text("val b = 1\n", encoding="utf-8")
+
+    patch = (
+        _patch_block("A.kt", "val a = 1", "val a = 2")
+        + _patch_block("B.kt", "val b = 1", "val b = 2", sha="deadbeef")
+    )
+    assert apply_patch_text(patch, tmp_path) == 1
+    assert a.read_text(encoding="utf-8") == "val a = 1\n"
+    assert b.read_text(encoding="utf-8") == "val b = 1\n"
+
+
+def test_tier1_empty_replace_deletes_line(tmp_path: Path):
+    target = tmp_path / "lines.txt"
+    target.write_text("one\ntwo\nthree\n", encoding="utf-8")
+    assert apply_patch_text(_patch_block("lines.txt", "two", ""), tmp_path) == 0
+    assert target.read_text(encoding="utf-8") == "one\nthree\n"
+
+
+def test_tier2_matches_whole_lines_only_and_deletes(tmp_path: Path):
+    target = tmp_path / "Sample.kt"
+    target.write_text("val max_x = 1   \nval y = 0\nx = 1   \nval y = 0\n", encoding="utf-8")
+
+    patch = _patch_block("Sample.kt", "x = 1\nval y = 0", "x = 2\nval y = 0")
+    assert apply_patch_text(patch, tmp_path) == 0
+    assert target.read_text(encoding="utf-8") == "val max_x = 1   \nval y = 0\nx = 2\nval y = 0\n"
+
+    assert apply_patch_text(_patch_block("Sample.kt", "x = 2\nval y = 0", ""), tmp_path) == 0
+    assert target.read_text(encoding="utf-8") == "val max_x = 1   \nval y = 0\n"
+
+
+def test_tier2_ambiguous_rejected(tmp_path: Path):
+    target = tmp_path / "dup.txt"
+    target.write_text("x = 1  \ny = 2\nx = 1   \ny = 2  \n", encoding="utf-8")
+    assert apply_patch_text(_patch_block("dup.txt", "x = 1\ny = 2", "z = 3"), tmp_path) == 1
+
+
+def test_tier3_indent_agnostic_reindents_replace_and_deletes(tmp_path: Path):
+    target = tmp_path / "Screen.kt"
+    target.write_text(
+        "class Screen {\n        fun render() {\n            val x = 1\n        }\n}\n",
+        encoding="utf-8",
+    )
+
+    patch = _patch_block(
+        "Screen.kt",
+        "fun render() {\n    val x = 1\n}",
+        "fun render() {\n    val x = 2\n}",
+    )
+    assert apply_patch_text(patch, tmp_path) == 0
+    assert (
+        "        fun render() {\n            val x = 2\n        }"
+        in target.read_text(encoding="utf-8")
+    )
+
+    delete_patch = _patch_block("Screen.kt", "fun render() {\n    val x = 2\n}", "")
+    assert apply_patch_text(delete_patch, tmp_path) == 0
+    assert target.read_text(encoding="utf-8") == "class Screen {\n}\n"
+
+
+def test_tier3_reindent_handles_tabs_and_spaces_and_ambiguity(tmp_path: Path):
+    target = tmp_path / "Tabbed.kt"
+    target.write_text("class T {\n\tval a = 1\n\tval b = 2\n}\n", encoding="utf-8")
+
+    patch = _patch_block(
+        "Tabbed.kt",
+        "  val a = 1\n  val b = 2",
+        "  val a = 1\n  val b = 3",
+    )
+    assert apply_patch_text(patch, tmp_path) == 0
+    assert "\tval a = 1\n\tval b = 3\n" in target.read_text(encoding="utf-8")
+
+    amb = tmp_path / "Amb.kt"
+    amb.write_text("  val a = 1\n  val b = 2\n    val a = 1\n    val b = 2\n", encoding="utf-8")
+    amb_patch = _patch_block("Amb.kt", "val a = 1\nval b = 2", "val a = 9\nval b = 9")
+    assert apply_patch_text(amb_patch, tmp_path) == 1
+
+
+def test_write_protects_existing_outside_ai_dir(tmp_path: Path):
+    target = tmp_path / "Main.kt"
+    target.write_text("original", encoding="utf-8")
+
+    patch = _write_block("Main.kt", "overwritten")
+    assert apply_patch_text(patch, tmp_path) == 1
+    assert target.read_text(encoding="utf-8") == "original"
+    assert apply_patch_text(patch, tmp_path, force_write=True) == 0
+    assert target.read_text(encoding="utf-8") == "overwritten\n"
+
+
+def test_apply_content_requires_write_or_new_file_directive(tmp_path: Path):
+    patch = _write_block("a.py", "print(1)", directive="FILE")
+    assert apply_patch_text(patch, tmp_path) == 1
+    assert not (tmp_path / "a.py").exists()
+
+
+def test_apply_mixed_request_and_watch_prompt_and_missing_header(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    prompt = (
+        "Ты Senior Python.\nПравила вывода:\n"
+        f"{SEARCH_START_MARKER}\nx\n{BLOCK_SEP_MARKER}\ny\n{SEARCH_END_MARKER}\n"
+    )
+    assert apply_patch_text(prompt, tmp_path, mode="watch") == 2
+    assert capsys.readouterr().err == ""
+
+    mixed = (
+        "<<<<<<< REQUEST\nREAD: a.py\n>>>>>>> END\n"
+        + _patch_block("a.py", "old", "new")
+    )
+    assert apply_patch_text(mixed, tmp_path) == 1
+    assert "Смешанный" in capsys.readouterr().err
+
+    no_header = f"{SEARCH_START_MARKER}\na\n{BLOCK_SEP_MARKER}\nb\n{SEARCH_END_MARKER}\n"
+    assert apply_patch_text(no_header, tmp_path) == 1
+
+
+def test_apply_multiple_ops_same_file_write_then_patch_and_line_shift(tmp_path: Path):
+    target = tmp_path / "multi.py"
+    target.write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8")
+
+    # Patch bottom first, then expand top so prev.line shifts
+    patch = (
+        _patch_block("multi.py", "c = 3", "c = 30")
+        + _patch_block("multi.py", "a = 1", "a = 10\na2 = 11")
+    )
+    assert apply_patch_text(patch, tmp_path) == 0
+    assert target.read_text(encoding="utf-8") == "a = 10\na2 = 11\nb = 2\nc = 30\n"
+
+    # Two consecutive WRITE ops on same file
+    two_writes = _write_block("new.txt", "first", directive="NEW_FILE") + _write_block(
+        "new.txt", "second", directive="WRITE"
+    )
+    assert apply_patch_text(two_writes, tmp_path) == 0
+    assert (tmp_path / "new.txt").read_text(encoding="utf-8") == "second\n"
+
+
+def test_apply_rejects_oversized_file_on_patch_and_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    target = tmp_path / "big.txt"
+    target.write_text("hello world 1234567890\n", encoding="utf-8")
+    monkeypatch.setattr(patcher_mod, "MAX_PATCH_FILE_BYTES", 8)
+
+    assert apply_patch_text(_patch_block("big.txt", "hello", "hi"), tmp_path) == 1
+    assert apply_patch_text(_write_block("big.txt", "hi"), tmp_path, force_write=True) == 1
+
+
+def test_apply_snapshot_writer_and_write_os_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    target = tmp_path / "x.txt"
+    target.write_text("old\n", encoding="utf-8")
+    fake_snap = tmp_path / ".ai" / "undo" / "snap1"
+    out: list[Path] = []
+
+    def ok_writer(root: Path, pending: list[object]) -> Path:
+        assert len(pending) == 1
+        return fake_snap
+
+    rc = apply_patch_text(
+        _patch_block("x.txt", "old", "new"),
+        tmp_path,
+        out_snapshot=out,
+        snapshot_writer=ok_writer,
+    )
+    assert rc == 0
+    assert out == [fake_snap]
+
+    def fail_writer(root: Path, pending: list[object]) -> Path:
+        raise OSError("snap fail")
+
+    assert (
+        apply_patch_text(
+            _patch_block("x.txt", "new", "newer"),
+            tmp_path,
+            snapshot_writer=fail_writer,
+        )
+        == 1
+    )
+    assert target.read_text(encoding="utf-8") == "new\n"
+
+    real_write_bytes = Path.write_bytes
+
+    def fail_write(self: Path, data: bytes) -> int:
+        if self == target.resolve():
+            raise OSError("ro fs")
+        return real_write_bytes(self, data)
+
+    monkeypatch.setattr(Path, "write_bytes", fail_write)
+    assert apply_patch_text(_patch_block("x.txt", "new", "newer"), tmp_path) == 1
+
+
+def test_apply_dry_run_partial_and_diff_summary_helpers(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    target = tmp_path / "app.py"
+    target.write_text("def f():\n    if True:\n        x = 1\n", encoding="utf-8")
+
+    # dry-run with T3 + partial error returns 1 without modifying disk
+    patch = _patch_block("app.py", "if True:\n    x = 1", "if True:\n    x = 2") + _patch_block(
+        "missing.py", "a", "b"
+    )
+    assert apply_patch_text(patch, tmp_path, dry_run=True, partial=True) == 1
+    assert "T3-indent" in capsys.readouterr().out
+    assert target.read_text(encoding="utf-8") == "def f():\n    if True:\n        x = 1\n"
+
+    # miss hint is printed on stderr
+    assert apply_patch_text(_patch_block("app.py", "def f():\n    x = 99", "pass"), tmp_path) == 1
+    assert "SEARCH-блок не найден" in capsys.readouterr().err
+
+    # diff summary for long new file (>40 lines) and modified file without trailing newline
+    long_body = "\n".join(f"line_{i}" for i in range(45))
+    states = {
+        tmp_path / "long.txt": patcher_mod.FileState(
+            content=long_body, orig=None, eol="\n", existed=False, written=True
+        ),
+        tmp_path / "notrail.txt": patcher_mod.FileState(
+            content="b", orig="a", eol="\n", existed=True, written=True
+        ),
+    }
+    _print_diff_summary(tmp_path, states)
+    out = capsys.readouterr().out
+    assert "... ещё 5 строк" in out
+    assert "notrail.txt" in out
+
+    # _format_link plain label for jetbrains / non-tty
+    assert _format_link(target, 12, is_jetbrains=True) == "app.py:12"
+    assert _format_link(target, 12, is_jetbrains=False) == "app.py:12"

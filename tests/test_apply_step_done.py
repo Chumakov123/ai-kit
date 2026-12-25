@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from ai_kit.commands import apply as apply_mod
+from ai_kit.core import watcher as watcher_mod
 from ai_kit.core.config import AiKitConfig
 from ai_kit.core.contracts import (
     BLOCK_SEP_MARKER,
@@ -84,7 +85,7 @@ def test_done_flag_marks_intermediate_step_and_prints_new_chat_hint(
     capsys: pytest.CaptureFixture[str],
 ):
     task_file = _setup_repo(tmp_path, monkeypatch, PLAN_TWO_STEPS)
-    monkeypatch.setattr(apply_mod, "run_verify", lambda root, cmd: 0)
+    monkeypatch.setattr(watcher_mod, "run_verify", lambda root, cmd: 0)
     monkeypatch.setattr(sys, "stdin", io.StringIO(_write_block("app.py", "x = 1")))
 
     assert apply_mod.main(["--verify", "--done"]) == 0
@@ -106,7 +107,7 @@ def test_done_flag_on_last_step_marks_checked_and_archives_plan(
     capsys: pytest.CaptureFixture[str],
 ):
     task_file = _setup_repo(tmp_path, monkeypatch, PLAN_LAST_STEP)
-    monkeypatch.setattr(apply_mod, "run_verify", lambda root, cmd: 0)
+    monkeypatch.setattr(watcher_mod, "run_verify", lambda root, cmd: 0)
     monkeypatch.setattr(sys, "stdin", io.StringIO(_write_block("tests.py", "assert True")))
 
     assert apply_mod.main(["--verify", "--done"]) == 0
@@ -143,7 +144,7 @@ def test_tty_prompt_handles_enter_yes_no_and_eof(
     expected_marked: bool,
 ):
     task_file = _setup_repo(tmp_path, monkeypatch, PLAN_TWO_STEPS)
-    monkeypatch.setattr(apply_mod, "run_verify", lambda root, cmd: 0)
+    monkeypatch.setattr(watcher_mod, "run_verify", lambda root, cmd: 0)
     monkeypatch.setattr(apply_mod, "read_clipboard", lambda: _write_block("app.py", "x = 1"))
     monkeypatch.setattr(sys, "stdin", _FakeTTYInput(user_input))
 
@@ -174,7 +175,7 @@ def test_tty_prompt_ctrl_c_skips_cleanly(
     monkeypatch: pytest.MonkeyPatch,
 ):
     task_file = _setup_repo(tmp_path, monkeypatch, PLAN_TWO_STEPS)
-    monkeypatch.setattr(apply_mod, "run_verify", lambda root, cmd: 0)
+    monkeypatch.setattr(watcher_mod, "run_verify", lambda root, cmd: 0)
     monkeypatch.setattr(apply_mod, "read_clipboard", lambda: _write_block("app.py", "x = 1"))
     monkeypatch.setattr(sys, "stdin", _FakeTTYInput(""))
 
@@ -193,7 +194,7 @@ def test_non_tty_without_flag_prints_hint_to_stderr_only(
     capsys: pytest.CaptureFixture[str],
 ):
     task_file = _setup_repo(tmp_path, monkeypatch, PLAN_TWO_STEPS)
-    monkeypatch.setattr(apply_mod, "run_verify", lambda root, cmd: 0)
+    monkeypatch.setattr(watcher_mod, "run_verify", lambda root, cmd: 0)
     monkeypatch.setattr(sys, "stdin", io.StringIO(_write_block("app.py", "x = 1")))
 
     assert apply_mod.main(["--verify"]) == 0
@@ -209,7 +210,7 @@ def test_no_done_suppresses_prompt_hint_and_done_flag(
     capsys: pytest.CaptureFixture[str],
 ):
     task_file = _setup_repo(tmp_path, monkeypatch, PLAN_TWO_STEPS)
-    monkeypatch.setattr(apply_mod, "run_verify", lambda root, cmd: 0)
+    monkeypatch.setattr(watcher_mod, "run_verify", lambda root, cmd: 0)
 
     # Non-TTY with --no-done: no stderr hint
     monkeypatch.setattr(sys, "stdin", io.StringIO(_write_block("a.py", "a = 1")))
@@ -235,7 +236,7 @@ def test_patch_touching_current_task_skips_auto_done_even_on_noop(
     capsys: pytest.CaptureFixture[str],
 ):
     task_file = _setup_repo(tmp_path, monkeypatch, PLAN_TWO_STEPS)
-    monkeypatch.setattr(apply_mod, "run_verify", lambda root, cmd: 0)
+    monkeypatch.setattr(watcher_mod, "run_verify", lambda root, cmd: 0)
 
     # Case 1: patch explicitly updates .ai/current-task.md (step 1) -> step 2 must NOT be marked
     patch_task = _patch_block(
@@ -264,7 +265,7 @@ def test_legacy_missing_empty_and_skip_conditions(
 ):
     # Missing .ai/current-task.md
     _setup_repo(tmp_path, monkeypatch, None)
-    monkeypatch.setattr(apply_mod, "run_verify", lambda root, cmd: 0)
+    monkeypatch.setattr(watcher_mod, "run_verify", lambda root, cmd: 0)
     monkeypatch.setattr(sys, "stdin", io.StringIO(_write_block("a.py", "1")))
     assert apply_mod.main(["--verify", "--done"]) == 0
 
@@ -308,7 +309,7 @@ def test_verify_with_ruff_pipeline_gates_step_done(
     pytest_bin.write_text("", encoding="utf-8")
     ruff_bin.write_text("", encoding="utf-8")
 
-    monkeypatch.setattr(apply_mod, "write_clipboard", lambda _t: True)
+    monkeypatch.setattr(watcher_mod, "write_clipboard", lambda _t: True)
 
     ruff_rc = {"code": 1}
     ran: list[list[str]] = []
@@ -375,17 +376,21 @@ def test_watch_loop_done_with_auto_diff_syncs_last_hash_and_archives(
         fake_write("diff-clipboard-output")
         return 0
 
-    monkeypatch.setattr(apply_mod, "read_clipboard", fake_read)
-    monkeypatch.setattr(apply_mod, "write_clipboard", fake_write)
-    monkeypatch.setattr(apply_mod, "notify_user", lambda *a, **k: None)
-    monkeypatch.setattr(apply_mod, "run_verify", lambda root, cmd: 0)
-    monkeypatch.setattr(apply_mod.diff_mod, "main", fake_diff_main)
-    monkeypatch.setattr(apply_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(watcher_mod, "read_clipboard", fake_read)
+    monkeypatch.setattr(watcher_mod, "write_clipboard", fake_write)
+    monkeypatch.setattr(watcher_mod, "notify_user", lambda *a, **k: None)
+    monkeypatch.setattr(watcher_mod, "run_verify", lambda root, cmd: 0)
+    monkeypatch.setattr(watcher_mod.time, "sleep", lambda _s: None)
 
     args = apply_mod.build_parser().parse_args(
         ["--watch", "--verify", "--done", "--diff", "review"]
     )
-    assert apply_mod._watch_loop(tmp_path, args, None, 16000, "review") == 0
+    assert (
+        watcher_mod._watch_loop(
+            tmp_path, args, None, 16000, "review", auto_diff_runner=lambda _r, _m: fake_diff_main()
+        )
+        == 0
+    )
 
     assert diff_saw_task_before_archive == [True]
     assert clipboard_state["text"] == "diff-clipboard-output"
@@ -413,10 +418,10 @@ def test_watch_loop_tty_ctrl_c_at_prompt_skips_step_and_continues_watch(
             raise KeyboardInterrupt
         return clipboard_state["text"]
 
-    monkeypatch.setattr(apply_mod, "read_clipboard", fake_read)
-    monkeypatch.setattr(apply_mod, "notify_user", lambda *a, **k: None)
-    monkeypatch.setattr(apply_mod, "run_verify", lambda root, cmd: 0)
-    monkeypatch.setattr(apply_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(watcher_mod, "read_clipboard", fake_read)
+    monkeypatch.setattr(watcher_mod, "notify_user", lambda *a, **k: None)
+    monkeypatch.setattr(watcher_mod, "run_verify", lambda root, cmd: 0)
+    monkeypatch.setattr(watcher_mod.time, "sleep", lambda _s: None)
     monkeypatch.setattr(sys, "stdin", _FakeTTYInput(""))
 
     prompted: list[str] = []
@@ -428,7 +433,7 @@ def test_watch_loop_tty_ctrl_c_at_prompt_skips_step_and_continues_watch(
     monkeypatch.setattr(builtins, "input", raise_ctrl_c)
 
     args = apply_mod.build_parser().parse_args(["--watch", "--verify"])
-    assert apply_mod._watch_loop(tmp_path, args, None, 16000, "") == 0
+    assert watcher_mod._watch_loop(tmp_path, args, None, 16000, "") == 0
 
     assert prompted == ["Отметить шаг 1/2 выполненным? [Y/n] "]
     assert reads == 4

@@ -5,18 +5,17 @@ from pathlib import Path
 import pytest
 
 from ai_kit.commands import ctx
-from ai_kit.commands.ctx import (
-    PLAN_WRITE_EXAMPLE,
-    _build_project_meta,
-    _collect_paired_tests,
-    _infer_lazy_paths,
-    builtin_prompt,
-)
+from ai_kit.commands.ctx import PLAN_WRITE_EXAMPLE, builtin_prompt
 from ai_kit.core.contracts import (
     PATCH_BLOCK_INSTRUCTIONS,
     PROMPT_OUTPUT_MARKER,
     PROTOCOL_REQUEST_INSTRUCTIONS,
     WRITE_BLOCK_INSTRUCTIONS,
+)
+from ai_kit.core.ctx_builder import (
+    build_project_meta,
+    collect_paired_tests,
+    infer_lazy_paths,
 )
 from ai_kit.core.task_plan import parse_task_plan
 
@@ -361,7 +360,7 @@ def test_ctx_code_no_task_ignores_active_plan(
 
 def test_infer_lazy_paths_respects_active_and_completed_plans(tmp_path: Path) -> None:
     repo = _make_py_repo(tmp_path)
-    paths, src = _infer_lazy_paths(repo, "", use_git=False)
+    paths, src = infer_lazy_paths(repo, "", use_git=False)
     assert src == "current-task.md"
     assert paths == ["src/demo/active_mod.py", "tests/test_active_mod.py"]
 
@@ -371,34 +370,34 @@ def test_infer_lazy_paths_respects_active_and_completed_plans(tmp_path: Path) ->
         task_file.read_text(encoding="utf-8").replace("[ ]", "[x]"),
         encoding="utf-8",
     )
-    done_paths, done_src = _infer_lazy_paths(repo, "", use_git=False)
+    done_paths, done_src = infer_lazy_paths(repo, "", use_git=False)
     assert done_paths == []
     assert done_src == ""
 
     # Legacy plan without checkboxes -> still works.
     task_file.write_text("Обновить `src/demo/done_mod.py`\n", encoding="utf-8")
-    legacy_paths, legacy_src = _infer_lazy_paths(repo, "", use_git=False)
+    legacy_paths, legacy_src = infer_lazy_paths(repo, "", use_git=False)
     assert legacy_src == "current-task.md"
     assert legacy_paths == ["src/demo/done_mod.py"]
 
 
 def test_collect_paired_tests_deduplicates_and_excludes_existing(tmp_path: Path) -> None:
     repo = _make_py_repo(tmp_path)
-    paired = _collect_paired_tests(repo, ["src/demo/active_mod.py"])
+    paired = collect_paired_tests(repo, ["src/demo/active_mod.py"])
     assert paired == ["tests/test_active_mod.py"]
-    assert _collect_paired_tests(repo, ["src/demo/active_mod.py", "tests/test_active_mod.py"]) == []
+    assert collect_paired_tests(repo, ["src/demo/active_mod.py", "tests/test_active_mod.py"]) == []
 
 
 def test_build_project_meta_stacks_and_broken_configs(tmp_path: Path) -> None:
     # Generic -> empty.
-    assert _build_project_meta(tmp_path, "generic") == ""
+    assert build_project_meta(tmp_path, "generic") == ""
 
     # Missing pyproject.toml -> empty.
-    assert _build_project_meta(tmp_path, "python") == ""
+    assert build_project_meta(tmp_path, "python") == ""
 
     # Broken pyproject.toml -> empty.
     py_toml = _write(tmp_path / "pyproject.toml", "[project\nbroken = true\n")
-    assert _build_project_meta(tmp_path, "python") == ""
+    assert build_project_meta(tmp_path, "python") == ""
 
     # Valid Python pyproject with deps.
     py_toml.write_text(
@@ -411,7 +410,7 @@ line-length = 88
 """,
         encoding="utf-8",
     )
-    assert _build_project_meta(tmp_path, "python") == (
+    assert build_project_meta(tmp_path, "python") == (
         "Проект (python): requires-python >=3.12 | deps: click>=8.1, httpx>=0.27 | tools: ruff (line-length=88)"
     )
 
@@ -433,12 +432,29 @@ android {
         android_dir / "gradle/libs.versions.toml",
         '[versions]\nkotlin = "2.0.21"\n',
     )
-    assert _build_project_meta(android_dir, "android") == (
+    assert build_project_meta(android_dir, "android") == (
         "Проект (android): minSdk=26 | compileSdk=35 | targetSdk=35 | kotlin=2.0.21"
     )
 
     # Android with broken catalog still skips error gracefully.
     _write(android_dir / "gradle/libs.versions.toml", "[versions\nbroken")
-    assert _build_project_meta(android_dir, "android") == (
+    assert build_project_meta(android_dir, "android") == (
         "Проект (android): minSdk=26 | compileSdk=35 | targetSdk=35"
     )
+
+
+def test_ctx_code_active_step_without_paths_falls_back_to_lazy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write(tmp_path / "src/demo/only.py", "X = 1\n")
+    _write(
+        tmp_path / ".ai/current-task.md",
+        "# Задача\n\n## Шаги\n- [ ] Шаг 1: Без путей и новых файлов\n",
+    )
+    monkeypatch.setattr(ctx, "infer_lazy_paths", lambda *_a, **_kw: (["src/demo/only.py"], "git log"))
+    rc, out, err = _run_ctx(monkeypatch, capsys, tmp_path, ["code", "--stdout"])
+    assert rc == 0
+    assert "Автовыбор файлов (git log)" in err
+    assert "## File: src/demo/only.py" in out

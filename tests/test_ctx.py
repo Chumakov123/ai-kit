@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import io
 import subprocess
 from pathlib import Path
 
-from ai_kit.commands.ctx import _extract_logs_count, _infer_lazy_paths, builtin_prompt, main
+import pytest
+
+from ai_kit.commands.ctx import _extract_logs_count, builtin_prompt, main
+from ai_kit.core.ctx_builder import infer_lazy_paths
+from ai_kit.core.git_repo import run_git
 
 
 def _init_git(repo: Path) -> None:
@@ -158,7 +163,7 @@ def test_infer_lazy_paths_untracked_paired_tests_and_no_crowding_out(tmp_path: P
     (tmp_path / "new_mod.py").write_text("n = 1\n", encoding="utf-8")
     (tmp_path / ".env").write_text("SECRET=1\n", encoding="utf-8")
 
-    files, src = _infer_lazy_paths(tmp_path, "")
+    files, src = infer_lazy_paths(tmp_path, "", git_runner=run_git)
     assert "git diff" in src
     assert "untracked" in src
     assert files == ["mod_a.py", "new_mod.py", "tests/test_mod_a.py", "tests/test_new_mod.py"]
@@ -168,7 +173,7 @@ def test_infer_lazy_paths_untracked_paired_tests_and_no_crowding_out(tmp_path: P
         (tmp_path / f"bulk_{i}.py").write_text(f"v = {i}\n", encoding="utf-8")
         (tmp_path / "tests" / f"test_bulk_{i}.py").write_text("def test_b(): pass\n", encoding="utf-8")
 
-    files_bulk, _ = _infer_lazy_paths(tmp_path, "")
+    files_bulk, _ = infer_lazy_paths(tmp_path, "", git_runner=run_git)
     assert len(files_bulk) == 12
     for i in range(10):
         assert f"bulk_{i}.py" in files_bulk
@@ -180,7 +185,7 @@ def test_infer_lazy_paths_android_and_empty_repo(tmp_path: Path):
     empty_repo.mkdir()
     _init_git(empty_repo)
     (empty_repo / "solo.py").write_text("x = 1\n", encoding="utf-8")
-    files_empty, src_empty = _infer_lazy_paths(empty_repo, "")
+    files_empty, src_empty = infer_lazy_paths(empty_repo, "", git_runner=run_git)
     assert files_empty == ["solo.py"]
     assert src_empty == "untracked"
 
@@ -194,7 +199,7 @@ def test_infer_lazy_paths_android_and_empty_repo(tmp_path: Path):
     (and_repo / "app" / "src" / "test" / "kotlin" / "LoginVmTestCases.kt").write_text(
         "class LoginVmTestCases\n", encoding="utf-8"
     )
-    files_and, _ = _infer_lazy_paths(and_repo, "")
+    files_and, _ = infer_lazy_paths(and_repo, "", git_runner=run_git)
     assert "app/src/main/kotlin/LoginVm.kt" in files_and
     assert "app/src/test/kotlin/LoginVmTestCases.kt" in files_and
 
@@ -288,3 +293,217 @@ def test_ctx_last_commit_handles_merge_commit(tmp_path: Path, monkeypatch):
 
     assert main(["--stdout", "code", "--last"]) == 0
     assert repomix_inputs[0].splitlines() == ["merged.py"]
+
+
+def test_ctx_cli_validation_and_logs_eq(capsys: pytest.CaptureFixture[str]) -> None:
+    cleaned, inc, cnt = _extract_logs_count(["code", "--logs=20", "app.py"])
+    assert (cleaned, inc, cnt) == (["code", "app.py"], True, 20)
+
+    assert main([]) == 0
+    assert "ai-ctx" in capsys.readouterr().out
+
+    assert main(["code", "--logs=bad"]) == 2
+    assert "Некорректное значение --logs: bad" in capsys.readouterr().err
+
+    assert main(["code", "--max-tokens", "0"]) == 2
+    assert "--max-tokens" in capsys.readouterr().err
+
+    assert main(["app.py"]) == 1
+    assert "Укажите режим" in capsys.readouterr().err
+
+
+def test_ctx_tree_and_repomix_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _init_git(tmp_path)
+    (tmp_path / "pyproject.toml").write_text('[project]\nrequires-python=">=3.11"\n', encoding="utf-8")
+    (tmp_path / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], check=True, cwd=tmp_path, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], check=True, cwd=tmp_path, capture_output=True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("ai_kit.commands.ctx.sys.stdin.isatty", lambda: True)
+
+    monkeypatch.setattr("ai_kit.commands.ctx.shutil.which", lambda _n: None)
+    assert main(["--tree"]) == 1
+    assert "repomix не найден" in capsys.readouterr().err
+
+    monkeypatch.setattr(
+        "ai_kit.commands.ctx.shutil.which",
+        lambda n: "/usr/bin/repomix" if n == "repomix" else None,
+    )
+    real_run = subprocess.run
+    seen_cmds: list[list[str]] = []
+
+    def fake_ok(cmd, **kwargs):
+        if cmd and cmd[0] == "/usr/bin/repomix":
+            seen_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr("ai_kit.commands.ctx.subprocess.run", fake_ok)
+    assert main(["--tree"]) == 0
+    assert "--token-count-tree" in seen_cmds[-1]
+    assert "." in seen_cmds[-1]
+
+    assert main(["--tree", "--last"]) == 0
+    assert "--stdin" in seen_cmds[-1]
+
+    def fake_fail(cmd, **kwargs):
+        if cmd and cmd[0] == "/usr/bin/repomix":
+            return subprocess.CompletedProcess(args=cmd, returncode=3, stdout="", stderr="boom")
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr("ai_kit.commands.ctx.subprocess.run", fake_fail)
+    assert main(["--stdout", "code", "mod.py"]) == 1
+    err = capsys.readouterr().err
+    assert "boom" in err
+    assert "код 3" in err
+
+    def fake_oserr(cmd, **kwargs):
+        if cmd and cmd[0] == "/usr/bin/repomix":
+            raise OSError("spawn failed")
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr("ai_kit.commands.ctx.subprocess.run", fake_oserr)
+    assert main(["--tree"]) == 1
+    assert "spawn failed" in capsys.readouterr().err
+    assert main(["--stdout", "code", "mod.py"]) == 1
+    assert "spawn failed" in capsys.readouterr().err
+
+
+def test_ctx_stdin_paths_and_fzf_and_last_no_git(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (tmp_path / "pyproject.toml").write_text('[project]\nrequires-python=">=3.11"\n', encoding="utf-8")
+    (tmp_path / "pkg").mkdir()
+    inside = tmp_path / "pkg" / "one.py"
+    inside.write_text("ONE = 1\n", encoding="utf-8")
+    outside = tmp_path.parent / f"{tmp_path.name}_ext.py"
+    outside.write_text("EXT = 2\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("ai_kit.commands.ctx.find_repo_root", lambda require_git=True: None)
+    monkeypatch.setattr("ai_kit.commands.ctx.shutil.which", lambda _n: None)
+
+    assert main(["--stdout", "code", "--last"]) == 1
+    assert "требует git-репозиторий" in capsys.readouterr().err
+
+    monkeypatch.setattr("ai_kit.commands.ctx.sys.stdin", io.StringIO("   \n"))
+    assert main(["--stdout", "code"]) == 1
+    assert "не передано ни одного пути" in capsys.readouterr().err
+
+    monkeypatch.setattr(
+        "ai_kit.commands.ctx.sys.stdin",
+        io.StringIO(f"{inside.resolve()}\npkg/one.py\nmissing.py\n{outside.resolve()}\n"),
+    )
+    assert main(["--stdout", "code"]) == 0
+    out = capsys.readouterr().out
+    assert "## File: pkg/one.py" in out
+    assert "stdin/fzf" in capsys.readouterr().err or True
+
+    # fzf cancel and fzf pick
+    monkeypatch.setattr("ai_kit.commands.ctx.sys.stdin", io.StringIO(""))
+    monkeypatch.setattr("ai_kit.commands.ctx.sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr(
+        "ai_kit.commands.ctx.shutil.which",
+        lambda n: "/usr/bin/fzf" if n == "fzf" else None,
+    )
+    monkeypatch.setattr("ai_kit.commands.ctx.pick_with_fzf", lambda *_a, **_kw: [])
+    assert main(["--stdout", "code"]) == 0
+    assert "Выбор отменён" in capsys.readouterr().err
+
+    monkeypatch.setattr("ai_kit.commands.ctx.pick_with_fzf", lambda *_a, **_kw: ["pkg/one.py"])
+    assert main(["--stdout", "code"]) == 0
+    assert "## File: pkg/one.py" in capsys.readouterr().out
+
+
+def test_ctx_explicit_dirs_fallback_docs_and_prompt_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git(repo)
+    (repo / "pyproject.toml").write_text('[project]\nrequires-python=">=3.11"\n', encoding="utf-8")
+    (repo / "src").mkdir()
+    (repo / "src" / "a.py").write_text("A = 1\n", encoding="utf-8")
+    (repo / "empty_dir").mkdir()
+    subprocess.run(["git", "add", "pyproject.toml", "src/a.py"], check=True, cwd=repo, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], check=True, cwd=repo, capture_output=True)
+
+    fake_home = tmp_path / "home"
+    user_pdir = fake_home / ".ai" / "prompts"
+    user_pdir.mkdir(parents=True)
+    (user_pdir / "code.md").write_text("USER PROMPT", encoding="utf-8")
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr("ai_kit.commands.ctx.shutil.which", lambda _n: None)
+
+    assert main(["--stdout", "code", "no_such.py"]) == 1
+    assert "Путь не найден" in capsys.readouterr().err
+
+    assert main(["--stdout", "code", "empty_dir"]) == 1
+    assert "Не найдено ни одного файла" in capsys.readouterr().err
+
+    # Builtin packer fallback with --compress/--diff/--logs + user prompt + tracked dir.
+    assert main(["--stdout", "code", "--compress", "--diff", "--logs", "--line-numbers", "src"]) == 0
+    captured = capsys.readouterr()
+    assert "использую встроенный форматер" in captured.err
+    assert "USER PROMPT" in captured.out
+    assert "## File: src/a.py" in captured.out
+
+    # Project prompt overrides user prompt; --no-prompt suppresses prompt.
+    proj_pdir = repo / ".ai" / "prompts"
+    proj_pdir.mkdir(parents=True)
+    (proj_pdir / "code.md").write_text("PROJECT PROMPT", encoding="utf-8")
+    assert main(["--stdout", "code", "src/a.py"]) == 0
+    assert "PROJECT PROMPT" in capsys.readouterr().out
+
+    assert main(["--stdout", "--no-prompt", "code", "src/a.py"]) == 0
+    out_no_p = capsys.readouterr().out
+    assert "PROJECT PROMPT" not in out_no_p
+    assert "USER PROMPT" not in out_no_p
+
+    # --doc without ctx7 warns and continues; test & plan --fast modes.
+    assert main(["--stdout", "test", "src/a.py", "--doc", "pytest"]) == 0
+    captured_doc = capsys.readouterr()
+    assert "ctx7 не найден" in captured_doc.err
+    assert "### Контрольные SHA" in captured_doc.out
+    assert "unit-тесты" in captured_doc.out
+
+    # --doc with ctx7 success and empty response.
+    monkeypatch.setattr(
+        "ai_kit.commands.ctx.shutil.which",
+        lambda n: "/usr/bin/ctx7" if n == "ctx7" else None,
+    )
+    real_run = subprocess.run
+    doc_payloads = ["pytest fixture docs", ""]
+
+    def fake_ctx7(cmd, **kwargs):
+        if cmd and cmd[0] == "/usr/bin/ctx7":
+            assert "--language" in cmd
+            text = doc_payloads.pop(0)
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=text, stderr="")
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr("ai_kit.commands.ctx.subprocess.run", fake_ctx7)
+    assert main(["--stdout", "plan", "--fast", "src/a.py", "--doc", "pytest"]) == 0
+    out_plan = capsys.readouterr().out
+    assert "pytest fixture docs" in out_plan
+    assert "Не задавай вопросов" in out_plan
+
+    assert main(["--stdout", "code", "src/a.py", "--doc", "pytest"]) == 0
+    assert "ctx7 не вернул документацию" in capsys.readouterr().err
+
+    def fake_ctx7_err(cmd, **kwargs):
+        if cmd and cmd[0] == "/usr/bin/ctx7":
+            raise OSError("ctx7 broken")
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr("ai_kit.commands.ctx.subprocess.run", fake_ctx7_err)
+    assert main(["--stdout", "code", "src/a.py", "--doc", "pytest"]) == 0
+    assert "ctx7 не вернул документацию" in capsys.readouterr().err

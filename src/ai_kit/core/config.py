@@ -18,7 +18,7 @@ class AiKitConfig:
     auto_diff: str = ""
 
 
-def _read_toml(path: Path) -> dict:
+def _read_toml(path: Path) -> dict[str, object]:
     if not path.is_file():
         return {}
     try:
@@ -48,7 +48,7 @@ def _parse_auto_diff(value: object) -> str | None:
     return None
 
 
-def _merge_config_data(cfg: AiKitConfig, data: dict) -> None:
+def _merge_config_data(cfg: AiKitConfig, data: dict[str, object]) -> None:
     if (max_tokens := _parse_positive_int(data.get("max_tokens"))) is not None:
         cfg.max_tokens = max_tokens
     if (max_tokens_ctx := _parse_positive_int(data.get("max_tokens_ctx"))) is not None:

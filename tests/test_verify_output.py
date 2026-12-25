@@ -7,8 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from ai_kit.commands import apply as apply_mod
+from ai_kit.core import watcher as watcher_mod
 from ai_kit.core.git_repo import norm_sha8
+from ai_kit.core.patcher import apply_patch_text
 from ai_kit.core.verify_output import (
     _extract_wrapped_title,
     check_python_syntax,
@@ -55,7 +56,7 @@ def test_run_verify_syntax_error_skips_pytest_and_reports_exact_location(
     )
 
     captured_clip: list[str] = []
-    monkeypatch.setattr(apply_mod, "write_clipboard", lambda text: captured_clip.append(text) or True)
+    monkeypatch.setattr(watcher_mod, "write_clipboard", lambda text: captured_clip.append(text) or True)
 
     called_cmds: list[list[str]] = []
 
@@ -65,7 +66,7 @@ def test_run_verify_syntax_error_skips_pytest_and_reports_exact_location(
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    rc = apply_mod.run_verify(tmp_path, None, undo_snapshot=snap_dir)
+    rc = watcher_mod.run_verify(tmp_path, None, undo_snapshot=snap_dir)
     assert rc == 1
     assert called_cmds == []
     err = capsys.readouterr().err
@@ -186,7 +187,7 @@ def test_format_search_miss_hint_and_strict_apply_failure(
         ">>>>>>> REPLACE"
     )
 
-    rc = apply_mod.apply_patch_text(patch, tmp_path)
+    rc = apply_patch_text(patch, tmp_path)
     assert rc == 1
     assert target.read_text(encoding="utf-8") == orig
 

@@ -247,6 +247,7 @@ def _build_excludes(stack: StackKind, extra_excludes: list[str], *, compact: boo
 
 def _run_git_diff(
     repo_root: Path,
+    *,
     context_flag: str,
     common_diff_flags: list[str],
     revs: list[str],
@@ -273,6 +274,7 @@ def _run_git_diff(
 
 def _collect_untracked(
     repo_root: Path,
+    *,
     args: argparse.Namespace,
     include_untracked: bool | None,
     revs: list[str],
@@ -445,54 +447,17 @@ def _print_empty_diff(untracked: str, *, use_untracked: bool) -> int:
     return 1
 
 
-def main(
-    argv: list[str] | None = None,
+def _build_diff_context_blocks(
+    repo_root: Path,
     *,
-    include_untracked: bool | None = None,
-    force_clipboard: bool = False,
-    repo_root: Path | None = None,
-) -> int:
-    args = build_parser().parse_args(argv)
-    mode, use_cached, enrich, context_flag = _resolve_mode_and_context(args)
-
-    resolved_repo = repo_root.resolve() if repo_root is not None else find_repo_root(require_git=True)
-    if resolved_repo is None:
-        print("❌ Текущая директория не является git-репозиторием.", file=sys.stderr)
-        return 1
-    repo_root = resolved_repo
-
-    cfg = load_config(repo_root)
-    max_tokens = args.max_tokens if args.max_tokens is not None else cfg.max_tokens
-    stack = detect_stack(repo_root)
-    revs, paths = _partition_targets(args.targets, Path.cwd().resolve(), repo_root)
-    excludes = _build_excludes(stack, cfg.extra_excludes, compact=args.compact)
-
-    common_diff_flags = ["-M", "-C", "--no-color", "--no-ext-diff", "--no-textconv"]
-    if use_cached:
-        common_diff_flags.append("--cached")
-
-    diff_body, diff_rc = _run_git_diff(repo_root, context_flag, common_diff_flags, revs, paths, excludes)
-    if diff_body is None:
-        return diff_rc
-
-    use_untracked, untracked, untracked_diff, untracked_included, untracked_stats = _collect_untracked(
-        repo_root, args, include_untracked, revs, paths, excludes, context_flag
-    )
-    if untracked_diff:
-        diff_body = f"{diff_body}\n{untracked_diff}" if diff_body else untracked_diff
-    if not diff_body:
-        return _print_empty_diff(untracked, use_untracked=use_untracked)
-    if not check_secrets(diff_body, allow_secrets=args.allow_secrets, git_diff=True):
-        return 2
-
-    diff_stat = _append_untracked_stat(
-        run_git(repo_root, ["diff", "--stat", *common_diff_flags, *revs, "--", *paths, *excludes]),
-        untracked_stats,
-    )
-    changed_raw = run_git(repo_root, ["diff", "--name-only", *common_diff_flags, *revs, "--", *paths, *excludes])
-    changed_files = list(dict.fromkeys([*(f for f in changed_raw.splitlines() if f.strip()), *untracked_included]))
-    branch_name = run_git(repo_root, ["branch", "--show-current"]) or "detached"
-
+    diff_body: str,
+    changed_files: list[str],
+    branch_name: str,
+    stack: StackKind,
+    mode: str,
+    enrich: bool,
+    args: argparse.Namespace,
+) -> tuple[str, str, str]:
     lint_hint = _run_lint_hints(repo_root, stack, changed_files) if args.lint else ""
     intent_block = build_intent_block(
         repo_root,
@@ -526,7 +491,85 @@ def main(
         else ""
     )
     if mode != "commit" and not intent_block:
-        print('ℹ️  Блок «Намерение» пуст (передайте -i "..." или создайте .ai/current-task.md).', file=sys.stderr)
+        print(
+            'ℹ️  Блок «Намерение» пуст (передайте -i "..." или создайте .ai/current-task.md).',
+            file=sys.stderr,
+        )
+    return intent_block, enrichment_block, sha_block
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    include_untracked: bool | None = None,
+    force_clipboard: bool = False,
+    repo_root: Path | None = None,
+) -> int:
+    args = build_parser().parse_args(argv)
+    mode, use_cached, enrich, context_flag = _resolve_mode_and_context(args)
+
+    resolved_repo = repo_root.resolve() if repo_root is not None else find_repo_root(require_git=True)
+    if resolved_repo is None:
+        print("❌ Текущая директория не является git-репозиторием.", file=sys.stderr)
+        return 1
+    repo_root = resolved_repo
+
+    cfg = load_config(repo_root)
+    max_tokens = args.max_tokens if args.max_tokens is not None else cfg.max_tokens
+    stack = detect_stack(repo_root)
+    revs, paths = _partition_targets(args.targets, Path.cwd().resolve(), repo_root)
+    excludes = _build_excludes(stack, cfg.extra_excludes, compact=args.compact)
+
+    common_diff_flags = ["-M", "-C", "--no-color", "--no-ext-diff", "--no-textconv"]
+    if use_cached:
+        common_diff_flags.append("--cached")
+
+    diff_body, diff_rc = _run_git_diff(
+        repo_root,
+        context_flag=context_flag,
+        common_diff_flags=common_diff_flags,
+        revs=revs,
+        paths=paths,
+        excludes=excludes,
+    )
+    if diff_body is None:
+        return diff_rc
+
+    use_untracked, untracked, untracked_diff, untracked_included, untracked_stats = (
+        _collect_untracked(
+            repo_root,
+            args=args,
+            include_untracked=include_untracked,
+            revs=revs,
+            paths=paths,
+            excludes=excludes,
+            context_flag=context_flag,
+        )
+    )
+    diff_body = "\n".join(filter(None, (diff_body, untracked_diff)))
+    if not diff_body:
+        return _print_empty_diff(untracked, use_untracked=use_untracked)
+    if not check_secrets(diff_body, allow_secrets=args.allow_secrets, git_diff=True):
+        return 2
+
+    diff_stat = _append_untracked_stat(
+        run_git(repo_root, ["diff", "--stat", *common_diff_flags, *revs, "--", *paths, *excludes]),
+        untracked_stats,
+    )
+    changed_raw = run_git(repo_root, ["diff", "--name-only", *common_diff_flags, *revs, "--", *paths, *excludes])
+    changed_files = list(dict.fromkeys([*(f for f in changed_raw.splitlines() if f.strip()), *untracked_included]))
+    branch_name = run_git(repo_root, ["branch", "--show-current"]) or "detached"
+
+    intent_block, enrichment_block, sha_block = _build_diff_context_blocks(
+        repo_root,
+        diff_body=diff_body,
+        changed_files=changed_files,
+        branch_name=branch_name,
+        stack=stack,
+        mode=mode,
+        enrich=enrich,
+        args=args,
+    )
 
     output = _assemble_output(
         args=args,

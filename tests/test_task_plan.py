@@ -403,11 +403,10 @@ def test_read_current_task_ignores_completed_plan(tmp_path: Path) -> None:
 
 def test_read_current_task_completed_plan_does_not_leak_to_ctx_lazy_paths(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from ai_kit.commands import ctx as ctx_mod
+    from ai_kit.core.ctx_builder import infer_lazy_paths
 
-    monkeypatch.setattr(ctx_mod, "run_git", lambda *args, **kwargs: "")
+    no_git = lambda *args, **kwargs: ""
     _write_bytes(tmp_path / "src" / "stale.py", b"x = 1\n")
 
     task_file = tmp_path / ".ai" / "current-task.md"
@@ -415,7 +414,7 @@ def test_read_current_task_completed_plan_does_not_leak_to_ctx_lazy_paths(
         task_file,
         "# Задача: Завершено\n- [x] Обновить `src/stale.py`\n".encode(),
     )
-    paths_done, source_done = ctx_mod._infer_lazy_paths(tmp_path, "")
+    paths_done, source_done = infer_lazy_paths(tmp_path, "", git_runner=no_git)
     assert "current-task.md" not in source_done
     assert "src/stale.py" not in paths_done
 
@@ -423,7 +422,7 @@ def test_read_current_task_completed_plan_does_not_leak_to_ctx_lazy_paths(
         task_file,
         "# Задача: Активно\n- [ ] Обновить `src/stale.py`\n".encode(),
     )
-    paths_active, source_active = ctx_mod._infer_lazy_paths(tmp_path, "")
+    paths_active, source_active = infer_lazy_paths(tmp_path, "", git_runner=no_git)
     assert "current-task.md" in source_active
     assert "src/stale.py" in paths_active
 

@@ -1,0 +1,164 @@
+from __future__ import annotations
+
+import ast
+import os
+from pathlib import Path
+
+from ai_kit.core.ctx_deps import (
+    build_step_context_block,
+    collect_kt_defs,
+    collect_py_defs,
+    extract_backtick_identifiers,
+    format_py_node_sig,
+    is_test_rel_path,
+    read_code_file_safe,
+    resolve_1hop_dependencies,
+    sig_contains_symbol,
+)
+
+
+def test_extract_backtick_identifiers_filters_and_limits() -> None:
+    text = (
+        "Check `alpha_fn()`, `pkg.mod.BetaClass`, `src/app.py`, `ctx.py`, "
+        "`--flag`, `a:b`, `python`, `xy`, `gamma_sym`, `alpha_fn`.\n"
+        "```python\n`ignored_inside_fence`\n```\n"
+    )
+    assert extract_backtick_identifiers(text) == [
+        "alpha_fn",
+        "mod",
+        "BetaClass",
+        "gamma_sym",
+    ]
+    assert extract_backtick_identifiers(text, limit=2) == ["alpha_fn", "mod"]
+    assert extract_backtick_identifiers("") == []
+
+
+def test_read_code_file_safe_guards(tmp_path: Path) -> None:
+    good = tmp_path / "ok.py"
+    good.write_text("x = 1\n", encoding="utf-8")
+    loaded = read_code_file_safe(tmp_path, "ok.py")
+    assert loaded is not None
+    assert loaded[1] == "ok.py"
+    assert loaded[2] == "x = 1\n"
+
+    assert read_code_file_safe(tmp_path, "ok.py", ignore_pattern="*.py") is None
+    assert read_code_file_safe(tmp_path, "ok.py", max_bytes=2) is None
+    assert read_code_file_safe(tmp_path, "../escape.py") is None
+
+    bad_utf8 = tmp_path / "bad.bin"
+    bad_utf8.write_bytes(b"\xff\xfe")
+    assert read_code_file_safe(tmp_path, "bad.bin", errors="strict") is None
+
+    link = tmp_path / "link.py"
+    try:
+        os.symlink(good, link)
+    except OSError:
+        return
+    assert read_code_file_safe(tmp_path, "link.py") is None
+
+
+def test_resolve_1hop_dependencies_python_and_jvm(tmp_path: Path) -> None:
+    pkg = tmp_path / "src" / "demo"
+    sub = pkg / "sub"
+    sub.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (sub / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "helper.py").write_text("def help_me() -> int:\n    return 1\n", encoding="utf-8")
+    (pkg / "extra.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (sub / "mod.py").write_text("def run() -> None:\n    pass\n", encoding="utf-8")
+    (pkg / "main.py").write_text(
+        "import demo.helper\n"
+        "from demo.sub import mod\n"
+        "from . import extra\n",
+        encoding="utf-8",
+    )
+    (pkg / "broken.py").write_text("def oops(:\n", encoding="utf-8")
+
+    deps = resolve_1hop_dependencies(tmp_path, ["src/demo/main.py", "src/demo/broken.py"])
+    assert deps == ["src/demo/helper.py", "src/demo/sub/mod.py", "src/demo/extra.py"]
+    assert len(resolve_1hop_dependencies(tmp_path, ["src/demo/main.py"], max_deps=1)) == 1
+
+    kt_dir = tmp_path / "app" / "src" / "main" / "kotlin" / "com" / "ex"
+    kt_dir.mkdir(parents=True)
+    (tmp_path / "app" / "build.gradle.kts").write_text("", encoding="utf-8")
+    (kt_dir / "Repo.kt").write_text("class Repo {}\n", encoding="utf-8")
+    (kt_dir / "Vm.kt").write_text(
+        "import com.ex.Repo\nimport com.ex.*\nclass Vm(val r: Repo)\n",
+        encoding="utf-8",
+    )
+    assert resolve_1hop_dependencies(tmp_path, ["app/src/main/kotlin/com/ex/Vm.kt"]) == [
+        "app/src/main/kotlin/com/ex/Repo.kt"
+    ]
+
+
+def test_format_and_collect_defs() -> None:
+    src = (
+        "CONST: int = 1\n"
+        "PLAIN = 2\n"
+        "def single(): return 1\n"
+        "async def multi(\n"
+        "    alpha: str,\n"
+        "    beta: int = 0,\n"
+        ") -> str:\n"
+        "    return alpha\n"
+        "class Box:\n"
+        "    def method(self) -> None:\n"
+        "        pass\n"
+    )
+    defs = collect_py_defs(src)
+    assert defs["CONST"][0] == 1
+    assert defs["PLAIN"][0] == 2
+    assert defs["single"][1] == "def single(): return 1"
+    assert defs["multi"][1] == "async def multi( alpha: str, beta: int = 0, ) -> str: ..."
+    assert "Box" in defs
+    assert "method" in defs
+    assert collect_py_defs("def broken(:") == {}
+
+    long_fn = "def f(" + ", ".join(f"arg{i}: int" for i in range(30)) + "):\n    pass\n"
+    tree = ast.parse(long_fn)
+    sig = format_py_node_sig(long_fn.splitlines(), tree.body[0])
+    assert sig.endswith("...")
+    assert len(sig) == 163
+
+    kt_src = "class Service {\n    suspend fun load(id: String) {\n    }\n    val ignored = 1\n}\n"
+    kt_defs = collect_kt_defs(kt_src, {"Service", "load"})
+    assert kt_defs["Service"] == (1, "class Service { ... }")
+    assert kt_defs["load"] == (2, "suspend fun load(id: String) { ... }")
+    assert "ignored" not in kt_defs
+
+
+def test_predicates_and_build_step_context_block(tmp_path: Path) -> None:
+    assert is_test_rel_path("tests/test_mod.py") is True
+    assert is_test_rel_path("app/src/test/kotlin/FooTest.kt") is True
+    assert is_test_rel_path("src/mod.py") is False
+    assert sig_contains_symbol("def helper(x: int) -> None: ...", "helper") is True
+    assert sig_contains_symbol("API: str = ...", "API") is True
+    assert sig_contains_symbol("def other(): ...", "helper") is False
+
+    src_dir = tmp_path / "src"
+    tests_dir = tmp_path / "tests"
+    src_dir.mkdir()
+    tests_dir.mkdir()
+    (src_dir / "dep.py").write_text("def dep_fn() -> int:\n    return 1\n", encoding="utf-8")
+    (src_dir / "target.py").write_text(
+        "import dep\n\ndef local_sym() -> None:\n    pass\n",
+        encoding="utf-8",
+    )
+    (src_dir / "other.py").write_text("def external_sym() -> None:\n    pass\n", encoding="utf-8")
+    (tests_dir / "test_other.py").write_text(
+        "def external_sym() -> None:\n    pass\n",
+        encoding="utf-8",
+    )
+
+    block = build_step_context_block(
+        tmp_path,
+        ["src/target.py"],
+        "Use `local_sym`, `dep_fn`, and `external_sym`.",
+    )
+    assert "### Зависимости и символы активного шага" in block
+    assert "#### `src/dep.py` (1-hop)" in block
+    assert "def dep_fn() -> int: ..." in block
+    assert "`external_sym` (`src/other.py:1`)" in block
+    assert "`local_sym`" not in block
+
+    assert build_step_context_block(tmp_path, [], "No backticks here") == ""

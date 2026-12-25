@@ -654,6 +654,7 @@ def _find_kotlin_deps(
 
 def _kotlin_verify_cmd(
     mod_rel: str,
+    *,
     src_set: str,
     pkg_name: str,
     target_stem: str,
@@ -695,6 +696,7 @@ def _collect_kotlin_tests(
 
 def _expected_kotlin_test_path(
     target_rel: str,
+    *,
     src_set: str,
     mod_rel: str,
     test_src_set: str,
@@ -759,7 +761,14 @@ def _analyze_kotlin(
         lambda f: Path(f).stem,
     )
     expected_test_path = _expected_kotlin_test_path(
-        target_rel, src_set, mod_rel, test_src_set, lang_dir, pkg_dir, target_stem, suffix
+        target_rel,
+        src_set=src_set,
+        mod_rel=mod_rel,
+        test_src_set=test_src_set,
+        lang_dir=lang_dir,
+        pkg_dir=pkg_dir,
+        target_stem=target_stem,
+        suffix=suffix,
     )
     target_role = _detect_kotlin_role(target_stem)
     sample_pool = [
@@ -791,7 +800,12 @@ def _analyze_kotlin(
         dep_extractor=extract_kotlin_signatures,
         dep_comment_prefix="//",
         verify_cmd=_kotlin_verify_cmd(
-            mod_rel, src_set, pkg_name, target_stem, suffix, android_test
+            mod_rel,
+            src_set=src_set,
+            pkg_name=pkg_name,
+            target_stem=target_stem,
+            suffix=suffix,
+            android_test=android_test,
         ),
     )
     return _execute_analysis_plan(repo_root, target_rel, plan, sample_override=sample_override)
