@@ -1,113 +1,24 @@
 from __future__ import annotations
 
 import ast
-import re
-from dataclasses import dataclass
 from pathlib import Path
 
-_KT_TYPE_RE = re.compile(
-    r"^(?:(?:public|internal|open|abstract|sealed|data|value|enum|annotation|fun)\s+)*"
-    r"(?:class|interface|object)\s+[A-Z]"
-)
-_KT_VISIBILITY_RE = re.compile(r"^(?:private|protected)\b")
-_KT_MEMBER_RE = re.compile(
-    r"^(?:(?:override|suspend|inline|operator|infix|open|abstract|internal|public|const)\s+)*"
-    r"(?:fun|val|var)\s+"
-)
-_KT_ENUM_ENTRY_RE = re.compile(r"^[A-Z][A-Z0-9_]*\s*[,(;]?")
-_KT_FUN_RE = re.compile(r"\bfun\s+")
+from ai_kit.core.kotlin_compress import compress_kotlin_source
 
 
-@dataclass
-class _KotlinScanState:
-    in_multiline_comment: bool = False
-    in_header_params: bool = False
-    paren_depth: int = 0
-    brace_depth: int = 0
-
-
-def _should_skip_kotlin_line(st: str, state: _KotlinScanState) -> bool:
-    if state.in_multiline_comment:
-        if "*/" in st:
-            state.in_multiline_comment = False
-        return True
-    if st.startswith("/*"):
-        state.in_multiline_comment = "*/" not in st
-        return True
-    return not st or st.startswith(("//", "import "))
-
-
-def _clean_kotlin_decl(ln: str, st: str) -> str:
-    clean_ln = ln.rstrip()
-    if not _KT_FUN_RE.search(st):
-        return clean_ln
-    if "{" in clean_ln:
-        return clean_ln[: clean_ln.index("{")].rstrip() + " { ... }"
-    if "=" in clean_ln and "->" not in clean_ln.split("=", 1)[1][:10]:
-        return clean_ln[: clean_ln.index("=")].rstrip() + " = ..."
-    return clean_ln
-
-
-def _is_kotlin_signature_line(st: str, brace_depth: int, out: list[str]) -> bool:
-    if _KT_TYPE_RE.match(st):
-        return True
-    if (
-        brace_depth <= 1
-        and not _KT_VISIBILITY_RE.match(st)
-        and _KT_MEMBER_RE.match(st)
-    ):
-        return True
-    return (
-        brace_depth == 1
-        and bool(_KT_ENUM_ENTRY_RE.match(st))
-        and any("enum class" in line for line in out)
-    )
-
-
-def _process_kotlin_line(
-    ln: str,
-    st: str,
-    state: _KotlinScanState,
-    out: list[str],
-) -> None:
-    if state.in_header_params:
-        out.append(ln.rstrip())
-        state.paren_depth += st.count("(") - st.count(")")
-        state.brace_depth += st.count("{") - st.count("}")
-        if state.paren_depth <= 0:
-            state.in_header_params = False
-        return
-
-    brace_delta = st.count("{") - st.count("}")
-    if _is_kotlin_signature_line(st, state.brace_depth, out):
-        out.append(_clean_kotlin_decl(ln, st))
-        paren_delta = st.count("(") - st.count(")")
-        if "(" in st and paren_delta > 0:
-            state.in_header_params = True
-            state.paren_depth = paren_delta
-        state.brace_depth += brace_delta
-        return
-
-    state.brace_depth = max(state.brace_depth + brace_delta, 0)
+def _read_text_normalized(file_path: Path) -> str | None:
+    try:
+        raw = file_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    return raw.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def extract_kotlin_signatures(file_path: Path, max_lines: int = 38) -> str:
-    raw = file_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-    out: list[str] = []
-    state = _KotlinScanState()
-
-    for ln in raw:
-        st = ln.strip()
-        if _should_skip_kotlin_line(st, state):
-            continue
-        if st.startswith("package "):
-            out.append(st)
-            continue
-        _process_kotlin_line(ln, st, state, out)
-        if len(out) >= max_lines:
-            out.append("// ... [сигнатуры обрезаны]")
-            break
-    return "\n".join(out)
+    raw = _read_text_normalized(file_path)
+    if raw is None:
+        return ""
+    return compress_kotlin_source(raw, mode="api", max_lines=max_lines)
 
 
 def _format_py_arg(arg: ast.arg, default: ast.expr | None = None, prefix: str = "") -> str:
@@ -190,7 +101,9 @@ def _format_py_top_node(node: ast.stmt) -> list[str]:
 
 
 def extract_python_signatures(file_path: Path, max_lines: int = 45) -> str:
-    raw = file_path.read_text(encoding="utf-8", errors="ignore")
+    raw = _read_text_normalized(file_path)
+    if raw is None:
+        return ""
     try:
         tree = ast.parse(raw)
     except SyntaxError:

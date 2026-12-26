@@ -7,8 +7,10 @@ from pathlib import Path
 import pytest
 
 from ai_kit.commands.ctx import _extract_logs_count, builtin_prompt, main
+from ai_kit.core.cli_io import emit_output as real_emit_output
 from ai_kit.core.ctx_builder import infer_lazy_paths
 from ai_kit.core.git_repo import run_git
+from ai_kit.core.kotlin_compress import compress_kotlin_markdown_sections
 
 
 def _init_git(repo: Path) -> None:
@@ -507,3 +509,307 @@ def test_ctx_explicit_dirs_fallback_docs_and_prompt_overrides(
     monkeypatch.setattr("ai_kit.commands.ctx.subprocess.run", fake_ctx7_err)
     assert main(["--stdout", "code", "src/a.py", "--doc", "pytest"]) == 0
     assert "ctx7 не вернул документацию" in capsys.readouterr().err
+
+
+def test_compress_kotlin_markdown_sections_fences_and_skipping() -> None:
+    packed = (
+        "# Files\n"
+        "## File: app/Raw.kt\n"
+        "````kotlin\n"
+        "class Raw {\n"
+        "    val md = \"\"\"\n"
+        "```kotlin\n"
+        "## File: Fake.kt\n"
+        "fun fake(): Int = 1\n"
+        "```\n"
+        "\"\"\"\n"
+        "    fun real(): Int = 42\n"
+        "}\n"
+        "````\n"
+        "## File: app/Empty.kt\n"
+        "```kotlin\n"
+        "// comment only\n"
+        "```\n"
+        "## File: app/Already.kts\n"
+        "```kotlin\n"
+        "val x: Int\n"
+        "⋮----\n"
+        "```\n"
+        "## File: app/helper.py\n"
+        "~~~python\n"
+        "def hi():\n"
+        "    return 1\n"
+        "~~~\n"
+    )
+    out, kt_total, kt_fallback, other_total = compress_kotlin_markdown_sections(packed)
+    assert (kt_total, kt_fallback, other_total) == (2, 1, 1)
+    assert "fun real(): Int" in out
+    assert "= 42" not in out
+    assert "fun fake()" not in out
+    assert "// comment only" in out
+    assert "return 1" in out
+    assert "⋮----" in out
+
+    marker_in_literal = (
+        "# Files\n"
+        "## File: app/Marker.kt\n"
+        "```kotlin\n"
+        "class Marker {\n"
+        '    val sep = "⋮----"\n'
+        "    fun compute(): Int {\n"
+        "        return 99\n"
+        "    }\n"
+        "}\n"
+        "```\n"
+    )
+    out2, kt_total2, kt_fallback2, other_total2 = compress_kotlin_markdown_sections(
+        marker_in_literal
+    )
+    assert (kt_total2, kt_fallback2, other_total2) == (1, 1, 0)
+    assert "fun compute(): Int" in out2
+    assert "return 99" not in out2
+
+
+def test_ctx_kotlin_repomix_fallback_stderr_and_statuses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _init_git(tmp_path)
+    (tmp_path / "build.gradle.kts").write_text("plugins {}\n", encoding="utf-8")
+    kt_file = tmp_path / "Service.kt"
+    kt_src = (
+        "class Service {\n"
+        "    private fun helper(): Int = 9\n"
+        "    fun run(): Int {\n"
+        "        return 7\n"
+        "    }\n"
+        "}\n"
+    )
+    kt_file.write_text(kt_src, encoding="utf-8")
+    py_file = tmp_path / "util.py"
+    py_file.write_text("def util():\n    return 1\n", encoding="utf-8")
+    empty_kt = tmp_path / "Empty.kt"
+    empty_kt.write_text("/* comment only */\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], check=True, cwd=tmp_path, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], check=True, cwd=tmp_path, capture_output=True)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "ai_kit.commands.ctx.shutil.which",
+        lambda n: "/usr/bin/repomix" if n == "repomix" else None,
+    )
+    real_run = subprocess.run
+    next_res: dict[str, object] = {}
+
+    def fake_repomix(cmd, **kwargs):
+        if cmd and cmd[0] == "/usr/bin/repomix":
+            if "exc" in next_res:
+                raise next_res["exc"]  # type: ignore[misc]
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=int(next_res.get("rc", 0)),
+                stdout=str(next_res["stdout"]),
+                stderr=str(next_res.get("stderr", "")),
+            )
+        return real_run(cmd, **kwargs)
+
+    summaries: list[str] = []
+
+    def capture_emit(
+        output: str,
+        *,
+        to_stdout: bool,
+        max_tokens: int,
+        summary_line: str = "",
+        large_hint: str = "",
+    ) -> int:
+        summaries.append(summary_line)
+        return real_emit_output(
+            output,
+            to_stdout=to_stdout,
+            max_tokens=max_tokens,
+            summary_line=summary_line,
+            large_hint=large_hint,
+        )
+
+    monkeypatch.setattr("ai_kit.commands.ctx.emit_output", capture_emit)
+    monkeypatch.setattr("ai_kit.commands.ctx.subprocess.run", fake_repomix)
+
+    # 1. Zero compression on .kt -> fallback + warning + repomix stderr + compress + no SHA
+    next_res = {
+        "stdout": f"# Files\n## File: Service.kt\n```kotlin\n{kt_src}```\n",
+        "stderr": "kotlin wasm load failed",
+    }
+    assert main(["--stdout", "code", "--compress", "Service.kt"]) == 0
+    cap = capsys.readouterr()
+    assert "не сжал .kt/.kts" in cap.err
+    assert "kotlin wasm load failed" in cap.err
+    assert "code | compress" in summaries[-1]
+    assert "### Контрольные SHA" not in cap.out
+    assert "> Код сжат" in cap.out
+    assert "fun run(): Int" in cap.out
+    assert "return 7" not in cap.out
+
+    # 2. Mixed .kt + .py with uncompressed .kt -> partial + no SHA
+    next_res = {
+        "stdout": (
+            f"# Files\n## File: Service.kt\n```kotlin\n{kt_src}```\n"
+            "## File: util.py\n```python\ndef util():\n    return 1\n```\n"
+        ),
+        "stderr": "partial tree-sitter warning",
+    }
+    assert main(["--stdout", "code", "--compress", "Service.kt", "util.py"]) == 0
+    cap = capsys.readouterr()
+    assert "partial tree-sitter warning" in cap.err
+    assert "code | partial" in summaries[-1]
+    assert "### Контрольные SHA" not in cap.out
+    assert "return 7" not in cap.out
+    assert "return 1" in cap.out
+
+    # 3. All .kt already compressed -> compress, no fallback warning, no stderr dump, no SHA
+    next_res = {
+        "stdout": (
+            "# Files\n## File: Service.kt\n```kotlin\n"
+            "class Service {\n    fun run(): Int\n⋮----\n}\n```\n"
+        ),
+        "stderr": "should not be echoed",
+    }
+    assert main(["--stdout", "map", "Service.kt"]) == 0
+    cap = capsys.readouterr()
+    assert "не сжал .kt/.kts" not in cap.err
+    assert "should not be echoed" not in cap.err
+    assert "map | compress" in summaries[-1]
+    assert "### Контрольные SHA" not in cap.out
+
+    # 4. Comment-only/empty .kt -> skipped, no warning, no stderr dump
+    next_res = {
+        "stdout": "# Files\n## File: Empty.kt\n```kotlin\n/* comment only */\n```\n",
+        "stderr": "ignored stderr",
+    }
+    assert main(["--stdout", "map", "Empty.kt"]) == 0
+    cap = capsys.readouterr()
+    assert "не сжал .kt/.kts" not in cap.err
+    assert "ignored stderr" not in cap.err
+    assert "map | compress" in summaries[-1]
+
+    # 5. External .kt outside repo_root -> fallback compresses cleanly
+    ext_dir = tmp_path.parent / f"{tmp_path.name}_ext_kt"
+    ext_dir.mkdir(exist_ok=True)
+    ext_kt = ext_dir / "Ext.kt"
+    ext_kt.write_text("class Ext {\n    fun ping(): Boolean = true\n}\n", encoding="utf-8")
+    next_res = {
+        "stdout": (
+            f"# Files\n## File: {ext_kt.resolve()}\n```kotlin\n"
+            "class Ext {\n    fun ping(): Boolean = true\n}\n```\n"
+        ),
+        "stderr": "",
+    }
+    assert main(["--stdout", "code", "--compress", str(ext_kt)]) == 0
+    cap = capsys.readouterr()
+    assert "code | compress" in summaries[-1]
+    assert "fun ping(): Boolean" in cap.out
+    assert "= true" not in cap.out
+    assert "### Контрольные SHA" not in cap.out
+
+    # 6. Repomix error/timeout -> exit 1
+    next_res = {"rc": 2, "stdout": "", "stderr": "repomix crashed"}
+    assert main(["--stdout", "map", "Service.kt"]) == 1
+    assert "repomix crashed" in capsys.readouterr().err
+
+    next_res = {"exc": subprocess.TimeoutExpired(cmd="repomix", timeout=60)}
+    assert main(["--stdout", "map", "Service.kt"]) == 1
+    assert "Ошибка запуска repomix" in capsys.readouterr().err
+
+    # 7. --compress --line-numbers with uncompressed .kt -> skip stdlib fallback, keep full + SHA
+    numbered_kt = "\n".join(f"{i:4d}: {ln}" for i, ln in enumerate(kt_src.splitlines(), 1))
+    next_res = {
+        "stdout": f"# Files\n## File: Service.kt\n```kotlin\n{numbered_kt}\n```\n",
+        "stderr": "line-numbers mode stderr",
+    }
+    assert main(["--stdout", "code", "--compress", "--line-numbers", "Service.kt"]) == 0
+    cap = capsys.readouterr()
+    assert "--line-numbers" in cap.err
+    assert "line-numbers mode stderr" in cap.err
+    assert "code | full" in summaries[-1]
+    assert "### Контрольные SHA" in cap.out
+    assert "   1: class Service {" in cap.out
+    assert "return 7" in cap.out
+
+
+def test_ctx_kotlin_without_repomix_statuses_and_sha(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _init_git(tmp_path)
+    (tmp_path / "build.gradle.kts").write_text("plugins {}\n", encoding="utf-8")
+    (tmp_path / "App.kt").write_text(
+        "class App {\n"
+        "    private fun setup(): Unit {\n        println(0)\n    }\n"
+        "    fun start(): Unit {\n        println(1)\n    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "helper.py").write_text("def helper():\n    return 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], check=True, cwd=tmp_path, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], check=True, cwd=tmp_path, capture_output=True)
+
+    summaries: list[str] = []
+
+    def capture_emit(
+        output: str,
+        *,
+        to_stdout: bool,
+        max_tokens: int,
+        summary_line: str = "",
+        large_hint: str = "",
+    ) -> int:
+        summaries.append(summary_line)
+        return real_emit_output(
+            output,
+            to_stdout=to_stdout,
+            max_tokens=max_tokens,
+            summary_line=summary_line,
+            large_hint=large_hint,
+        )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("ai_kit.commands.ctx.emit_output", capture_emit)
+    monkeypatch.setattr("ai_kit.commands.ctx.shutil.which", lambda _n: None)
+
+    # .kt only with --compress -> compress, no SHA
+    assert main(["--stdout", "code", "--compress", "App.kt"]) == 0
+    cap = capsys.readouterr()
+    assert "code | compress" in summaries[-1]
+    assert "stdlib-сжатие .kt/.kts" in cap.err
+    assert "### Контрольные SHA" not in cap.out
+    assert "> Код сжат" in cap.out
+    assert "fun start(): Unit" in cap.out
+    assert "println(1)" not in cap.out
+
+    # .kt + .py with --compress -> partial, no SHA
+    assert main(["--stdout", "code", "--compress", "App.kt", "helper.py"]) == 0
+    cap = capsys.readouterr()
+    assert "code | partial" in summaries[-1]
+    assert "частичное сжатие" in cap.err
+    assert "### Контрольные SHA" not in cap.out
+    assert "println(1)" not in cap.out
+    assert "return 2" in cap.out
+
+    # .py only with --compress -> full, SHA included
+    assert main(["--stdout", "code", "--compress", "helper.py"]) == 0
+    cap = capsys.readouterr()
+    assert "code | full" in summaries[-1]
+    assert "без --compress/--diff/--logs" in cap.err
+    assert "### Контрольные SHA" in cap.out
+    assert "return 2" in cap.out
+
+    # .kt with --compress --line-numbers -> skip stdlib compression, full, SHA included
+    assert main(["--stdout", "code", "--compress", "--line-numbers", "App.kt"]) == 0
+    cap = capsys.readouterr()
+    assert "code | full" in summaries[-1]
+    assert "--line-numbers" in cap.err
+    assert "### Контрольные SHA" in cap.out
+    assert "   1: class App {" in cap.out
+    assert "println(1)" in cap.out

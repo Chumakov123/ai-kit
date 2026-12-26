@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Literal
 
@@ -690,7 +691,8 @@ def _step_header(
 ) -> tuple[int, tuple[int, str] | None]:
     tok = tokens[idx]
     if tok.kind == "symbol":
-        return idx, _update_header_depth(tok.text, depth, spec, idx)
+        term = _update_header_depth(tok.text, depth, spec, idx)
+        return (last_sig_idx if term is not None else idx), term
     if tok.kind == "newline" and not any(depth):
         return last_sig_idx, _header_newline_term(tokens, idx, last_sig_idx, spec)
     return (last_sig_idx if tok.kind in ("comment", "newline") else idx), None
@@ -1205,3 +1207,102 @@ def compress_kotlin_source(
 
     result = _Compressor(source=normalized, mode=mode, tokens=tokens).run()
     return _apply_max_lines(result, max_lines)
+
+
+_FILE_HEADER_RE = re.compile(r"^## File:[ \t]+(.+?)[ \t]*$")
+_OPEN_FENCE_RE = re.compile(r"^(`{3,}|~{3,}).*$")
+
+
+def _is_closing_fence(line: str, fence_char: str, fence_len: int) -> bool:
+    stripped = line.rstrip(" \t")
+    return len(stripped) >= fence_len and stripped == fence_char * len(stripped)
+
+
+def _collect_fenced_block(
+    lines: list[str], start: int, fence_char: str, fence_len: int
+) -> tuple[list[str], int | None]:
+    i = start
+    n = len(lines)
+    while i < n:
+        if _is_closing_fence(lines[i], fence_char, fence_len):
+            return lines[start:i], i
+        i += 1
+    return lines[start:n], None
+
+
+def _process_kotlin_section(body_lines: list[str]) -> tuple[list[str], int, int]:
+    """Compress a single Kotlin section body.
+
+    Returns (result_lines, kt_total_delta, kt_fallback_delta).
+    """
+    if any(ln.strip() == _SEPARATOR_MARKER for ln in body_lines):
+        return body_lines, 1, 0
+    body = "\n".join(body_lines)
+    compressed = compress_kotlin_source(body, mode="skeleton")
+    if not compressed:
+        return body_lines, 0, 0
+    if compressed != body.strip("\n"):
+        return compressed.split("\n"), 1, 1
+    return body_lines, 1, 0
+
+
+def _handle_fenced_section(
+    lines: list[str],
+    open_idx: int,
+    fence: str,
+    pending_path: str | None,
+    out: list[str],
+) -> tuple[int, int, int, int]:
+    """Append one fenced block to out. Returns (next_idx, dt_kt, df_kt, dt_other)."""
+    body_lines, close_idx = _collect_fenced_block(lines, open_idx + 1, fence[0], len(fence))
+    out.append(lines[open_idx])
+    if close_idx is None:
+        out.extend(body_lines)
+        return len(lines), 0, 0, 0
+    dt = df = other = 0
+    if pending_path is not None:
+        if pending_path.lower().endswith((".kt", ".kts")):
+            body_lines, dt, df = _process_kotlin_section(body_lines)
+        else:
+            other = 1
+    out.extend(body_lines)
+    out.append(lines[close_idx])
+    return close_idx + 1, dt, df, other
+
+
+def compress_kotlin_markdown_sections(packed: str) -> tuple[str, int, int, int]:
+    """Compress uncompressed .kt/.kts fenced markdown sections using skeleton mode.
+
+    Returns (updated_packed, kt_total, kt_fallback, other_total).
+    Empty or comment-only Kotlin files are skipped and not counted.
+    """
+    if not packed:
+        return "", 0, 0, 0
+
+    lines = packed.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out: list[str] = []
+    kt_total = kt_fallback = other_total = 0
+    pending_path: str | None = None
+    i = 0
+
+    while i < len(lines):
+        line = lines[i]
+        fence_m = _OPEN_FENCE_RE.match(line)
+        if fence_m is not None:
+            i, dt, df, do = _handle_fenced_section(
+                lines, i, fence_m.group(1), pending_path, out
+            )
+            kt_total += dt
+            kt_fallback += df
+            other_total += do
+            pending_path = None
+            continue
+        header_m = _FILE_HEADER_RE.match(line)
+        if header_m is not None:
+            pending_path = header_m.group(1)
+        elif line.strip():
+            pending_path = None
+        out.append(line)
+        i += 1
+
+    return "\n".join(out), kt_total, kt_fallback, other_total

@@ -8,6 +8,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from ai_kit.core.android import get_repomix_ignores, is_ignored_repo_path
 from ai_kit.core.cli_io import emit_output, pick_with_fzf
@@ -32,6 +33,7 @@ from ai_kit.core.git_repo import (
     run_git,
     walk_repo_files,
 )
+from ai_kit.core.kotlin_compress import compress_kotlin_markdown_sections
 from ai_kit.core.packer import pack_files_markdown
 from ai_kit.core.secrets import check_secrets
 from ai_kit.core.stack import StackKind, detect_stack
@@ -43,6 +45,9 @@ from ai_kit.core.task_plan import (
 )
 
 MODES = ("map", "plan", "code", "test", "audit")
+CompressStatus = Literal["full", "partial", "compress"]
+_COMPRESSED_MARKER = "⋮----"
+_COMPRESSED_LEGEND = "> Код сжат (⋮---- = скрытое тело). Для полного файла: READ: путь"
 FZF_PREVIEW = 'bat --style=numbers --color=always --line-range :120 {} 2>/dev/null || sed -n "1,120p" {}'
 
 PLAN_WRITE_EXAMPLE = "\n".join([
@@ -305,8 +310,12 @@ def _strip_repomix_preamble(packed: str, *, compressed: bool = False) -> str:
             cleaned = cleaned[ds_m.end():]
 
     cleaned = cleaned.strip("\n")
-    if compressed and "⋮----" in cleaned:
-        cleaned = "> Код сжат (⋮---- = скрытое тело). Для полного файла: READ: путь\n\n" + cleaned
+    return _ensure_compressed_legend(cleaned) if compressed else cleaned
+
+
+def _ensure_compressed_legend(cleaned: str) -> str:
+    if _COMPRESSED_MARKER in cleaned and not cleaned.startswith(_COMPRESSED_LEGEND):
+        return f"{_COMPRESSED_LEGEND}\n\n{cleaned}"
     return cleaned
 
 
@@ -721,6 +730,43 @@ def _handle_tree_mode(req: _RunRequest, repomix_bin: str | None) -> int:
     return _run_repomix_tree(repomix_bin, repomix_args, req.repo_root, selection)
 
 
+def _warn_repomix_stderr(message: str, stderr_text: str) -> None:
+    print(message, file=sys.stderr)
+    err = stderr_text.strip()
+    if err:
+        print(err, file=sys.stderr)
+
+
+def _finalize_repomix_compressed(
+    cleaned: str,
+    stderr_text: str,
+    stdin_files: list[str],
+    *,
+    line_numbers: bool,
+) -> tuple[str, CompressStatus]:
+    if line_numbers:
+        has_kt = any(p.lower().endswith((".kt", ".kts")) for p in stdin_files)
+        if has_kt and _COMPRESSED_MARKER not in cleaned:
+            _warn_repomix_stderr(
+                "⚠️  --line-numbers несовместим со встроенным stdlib-сжатием .kt/.kts "
+                "— оставлен вывод repomix.",
+                stderr_text,
+            )
+            return cleaned, "full"
+        return cleaned, "compress"
+
+    cleaned, _kt_total, kt_fallback, other_total = compress_kotlin_markdown_sections(cleaned)
+    if kt_fallback > 0:
+        _warn_repomix_stderr(
+            "⚠️  repomix не сжал .kt/.kts — применяю встроенное stdlib-сжатие.",
+            stderr_text,
+        )
+        cleaned = _ensure_compressed_legend(cleaned)
+        status: CompressStatus = "partial" if other_total > 0 else "compress"
+        return cleaned, status
+    return cleaned, "compress"
+
+
 def _pack_via_repomix(
     repomix_bin: str,
     repomix_args: list[str],
@@ -728,7 +774,7 @@ def _pack_via_repomix(
     stdin_files: list[str],
     *,
     do_compress: bool,
-) -> tuple[str, int | None]:
+) -> tuple[str, CompressStatus, int | None]:
     try:
         rm_res = subprocess.run(
             [repomix_bin, "--stdin", "--stdout", *repomix_args],
@@ -743,7 +789,7 @@ def _pack_via_repomix(
         )
     except (subprocess.SubprocessError, OSError) as exc:
         print(f"❌ Ошибка запуска repomix ({exc}).", file=sys.stderr)
-        return "", 1
+        return "", "full", 1
 
     packed = rm_res.stdout.rstrip("\n")
     if rm_res.returncode != 0 or not packed:
@@ -751,8 +797,82 @@ def _pack_via_repomix(
         if err:
             print(err, file=sys.stderr)
         print(f"❌ repomix завершился с ошибкой (код {rm_res.returncode}).", file=sys.stderr)
-        return "", 1
-    return _strip_repomix_preamble(packed, compressed=do_compress), None
+        return "", "full", 1
+
+    cleaned = _strip_repomix_preamble(packed, compressed=do_compress)
+    if not do_compress:
+        return cleaned, "full", None
+    cleaned, status = _finalize_repomix_compressed(
+        cleaned,
+        rm_res.stderr,
+        stdin_files,
+        line_numbers="--output-show-line-numbers" in repomix_args,
+    )
+    return cleaned, status, None
+
+
+def _pack_builtin_fallback(
+    repo_root: Path,
+    stdin_files: list[str],
+    args: argparse.Namespace,
+    *,
+    ignore_pattern: str,
+    include_logs: bool,
+    do_compress: bool,
+) -> tuple[str, CompressStatus, int | None]:
+    packed = pack_files_markdown(
+        repo_root,
+        stdin_files,
+        line_numbers=args.line_numbers,
+        ignore_pattern=ignore_pattern,
+    )
+    if not packed:
+        print("❌ Не удалось упаковать файлы.", file=sys.stderr)
+        return "", "full", 1
+
+    if not do_compress:
+        if args.diff or include_logs:
+            print(
+                "⚠️  repomix не найден — использую встроенный форматер (без --diff/--logs).",
+                file=sys.stderr,
+            )
+        return packed, "full", None
+
+    if args.line_numbers:
+        if any(p.lower().endswith((".kt", ".kts")) for p in stdin_files):
+            print(
+                "⚠️  repomix не найден — --line-numbers несовместим со встроенным "
+                "stdlib-сжатием .kt/.kts (без --compress/--diff/--logs).",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "⚠️  repomix не найден — использую встроенный форматер (без --compress/--diff/--logs).",
+                file=sys.stderr,
+            )
+        return packed, "full", None
+
+    packed, kt_total, _kt_fallback, other_total = compress_kotlin_markdown_sections(packed)
+    missing_flags = ", без --diff/--logs" if (args.diff or include_logs) else ""
+    if kt_total > 0 and other_total == 0:
+        print(
+            f"⚠️  repomix не найден — использую встроенный форматер "
+            f"(stdlib-сжатие .kt/.kts{missing_flags}).",
+            file=sys.stderr,
+        )
+        return _ensure_compressed_legend(packed), "compress", None
+    if kt_total > 0 and other_total > 0:
+        print(
+            f"⚠️  repomix не найден — использую встроенный форматер "
+            f"(частичное сжатие: только .kt/.kts{missing_flags}).",
+            file=sys.stderr,
+        )
+        return _ensure_compressed_legend(packed), "partial", None
+    print(
+        "⚠️  repomix не найден — использую встроенный форматер (без --compress/--diff/--logs).",
+        file=sys.stderr,
+    )
+    return packed, "full", None
 
 
 def _pack_target_files(
@@ -765,38 +885,34 @@ def _pack_target_files(
     ignore_pattern: str,
     include_logs: bool,
     do_compress: bool,
-) -> tuple[str, bool, int | None]:
+) -> tuple[str, CompressStatus, int | None]:
     if not stdin_files:
-        return "", do_compress, None
+        return "", "full", None
     if repomix_bin:
-        packed, err_rc = _pack_via_repomix(
+        return _pack_via_repomix(
             repomix_bin,
             repomix_args,
             repo_root,
             stdin_files,
             do_compress=do_compress,
         )
-        return packed, do_compress, err_rc
-    if do_compress or args.diff or include_logs:
-        print(
-            "⚠️  repomix не найден — использую встроенный форматер (без --compress/--diff/--logs).",
-            file=sys.stderr,
-        )
-        do_compress = False
-    packed = pack_files_markdown(
+    return _pack_builtin_fallback(
         repo_root,
         stdin_files,
-        line_numbers=args.line_numbers,
+        args,
         ignore_pattern=ignore_pattern,
+        include_logs=include_logs,
+        do_compress=do_compress,
     )
-    if not packed:
-        print("❌ Не удалось упаковать файлы.", file=sys.stderr)
-        return "", do_compress, 1
-    return packed, do_compress, None
 
 
-def _build_sha_block(repo_root: Path, stdin_files: list[str], *, do_compress: bool) -> str:
-    if do_compress or not stdin_files:
+def _build_sha_block(
+    repo_root: Path,
+    stdin_files: list[str],
+    *,
+    compress_status: CompressStatus,
+) -> str:
+    if compress_status != "full" or not stdin_files:
         return ""
     return format_sha_block(repo_root, stdin_files, limit=30, skip_if_over_limit=True)
 
@@ -809,7 +925,7 @@ def _handle_code_mode(
     selection: _TargetSelection,
     task_plan: TaskPlan | None,
     *,
-    do_compress: bool,
+    compress_status: CompressStatus,
 ) -> _ModeExtras:
     deps_block = ""
     new_files_block = ""
@@ -828,7 +944,9 @@ def _handle_code_mode(
     return _ModeExtras(
         deps_block=deps_block,
         new_files_block=new_files_block,
-        sha_block=_build_sha_block(repo_root, selection.stdin_files, do_compress=do_compress),
+        sha_block=_build_sha_block(
+            repo_root, selection.stdin_files, compress_status=compress_status
+        ),
         project_meta_block=f"### Метаданные проекта\n{meta_line}" if meta_line else "",
     )
 
@@ -842,7 +960,7 @@ def _build_mode_extras(
     selection: _TargetSelection,
     task_plan: TaskPlan | None,
     *,
-    do_compress: bool,
+    compress_status: CompressStatus,
 ) -> _ModeExtras:
     if mode == "code":
         return _handle_code_mode(
@@ -852,11 +970,13 @@ def _build_mode_extras(
             ignore_pattern,
             selection,
             task_plan,
-            do_compress=do_compress,
+            compress_status=compress_status,
         )
     if mode in ("test", "audit"):
         return _ModeExtras(
-            sha_block=_build_sha_block(repo_root, selection.stdin_files, do_compress=do_compress),
+            sha_block=_build_sha_block(
+                repo_root, selection.stdin_files, compress_status=compress_status
+            ),
         )
     return _ModeExtras()
 
@@ -969,14 +1089,14 @@ def _assemble_output(
 def _format_summary_line(
     mode: str,
     *,
-    do_compress: bool,
+    compress_status: CompressStatus,
     is_last: bool,
     auto_focused_step: bool,
     use_stdin: bool,
     has_docs: bool,
     output_len: int,
 ) -> str:
-    flags = [mode, "compress" if do_compress else "full"]
+    flags = [mode, compress_status]
     if is_last:
         flags.append("last")
     elif auto_focused_step:
@@ -1007,7 +1127,7 @@ def _emit_packed_context(
         selection.stdin_files = expanded
         selection.use_stdin = True
 
-    packed, do_compress, err_rc = _pack_target_files(
+    packed, compress_status, err_rc = _pack_target_files(
         repomix_bin,
         repomix_args,
         req.repo_root,
@@ -1028,7 +1148,7 @@ def _emit_packed_context(
         ignore_pattern,
         selection,
         task_plan,
-        do_compress=do_compress,
+        compress_status=compress_status,
     )
     secret_target = "\n\n".join(part for part in (packed, extras.deps_block) if part)
     if secret_target and not check_secrets(secret_target, allow_secrets=args.allow_secrets):
@@ -1051,7 +1171,7 @@ def _emit_packed_context(
     )
     summary = _format_summary_line(
         req.mode,
-        do_compress=do_compress,
+        compress_status=compress_status,
         is_last=args.last,
         auto_focused_step=selection.auto_focused_step,
         use_stdin=selection.use_stdin,

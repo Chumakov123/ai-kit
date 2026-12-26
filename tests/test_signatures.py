@@ -16,15 +16,15 @@ def test_extract_signatures_dispatch(tmp_path: Path) -> None:
 
     kt_file = tmp_path / "Sample.KT"
     kt_file.write_text("class Sample {\n    fun run() {\n    }\n}\n", encoding="utf-8")
-    assert extract_signatures(kt_file) == "class Sample {\n    fun run() { ... }"
+    assert extract_signatures(kt_file) == "class Sample {\n    fun run()\n}"
 
     java_file = tmp_path / "Sample.java"
     java_file.write_text("class JavaBox {}\n", encoding="utf-8")
-    assert extract_signatures(java_file) == "class JavaBox {}"
+    assert extract_signatures(java_file) == "class JavaBox {\n}"
 
     kts_file = tmp_path / "build.gradle.kts"
     kts_file.write_text("val versionName = \"1.0\"\n", encoding="utf-8")
-    assert extract_signatures(kts_file) == "val versionName = \"1.0\""
+    assert extract_signatures(kts_file) == "val versionName"
 
     md_file = tmp_path / "README.md"
     md_file.write_text("# Title\n", encoding="utf-8")
@@ -171,17 +171,20 @@ class Service {
         "enum class Status {",
         "    READY,",
         "    FAILED,",
+        "}",
         "sealed interface Event {",
         "    data class Loaded(val items: List<String>) : Event",
+        "}",
         "class Service {",
-        "    val publicVal: Int = 1",
+        "    val publicVal: Int",
         "    suspend fun load(",
         "        id: String,",
         "        retry: Boolean = true,",
-        "    ) {",
-        "    fun exprBody(x: Int) = ...",
-        "    fun arrowAttr(x: Int = 1) /* -> */",
+        "    )",
+        "    fun exprBody(x: Int)",
+        "    fun arrowAttr(x: Int = 1)",
         "    fun abstractSig(name: String): Unit",
+        "}",
     ]
 
 
@@ -193,8 +196,29 @@ def test_extract_kotlin_signatures_truncation(tmp_path: Path) -> None:
     )
     out = extract_kotlin_signatures(kt_file, max_lines=3).splitlines()
     assert out == [
-        "fun f0() { ... }",
-        "fun f1() { ... }",
-        "fun f2() { ... }",
+        "fun f0()",
+        "fun f1()",
         "// ... [сигнатуры обрезаны]",
     ]
+
+
+def test_extract_signatures_invalid_utf8_crlf_and_oserror(tmp_path: Path) -> None:
+    kt_file = tmp_path / "Utf8.kt"
+    kt_file.write_bytes(b'class Utf8 {\r\n    fun ok(label: String = "\xff"): Int = 1\r}\r\n')
+    kt_out = extract_kotlin_signatures(kt_file)
+    assert "\r" not in kt_out
+    assert kt_out == 'class Utf8 {\n    fun ok(label: String = "\ufffd"): Int\n}'
+
+    py_file = tmp_path / "utf8.py"
+    py_file.write_bytes(b"def ok(x: str = '\xff') -> None:\r\n    pass\r")
+    py_out = extract_python_signatures(py_file)
+    assert "\r" not in py_out
+    assert py_out == "def ok(x: str = '\ufffd') -> None: ..."
+
+    comments_only = tmp_path / "Comments.kt"
+    comments_only.write_text("/* only comment */\n// line comment\n", encoding="utf-8")
+    assert extract_kotlin_signatures(comments_only) == ""
+
+    assert extract_kotlin_signatures(tmp_path / "missing.kt") == ""
+    assert extract_python_signatures(tmp_path / "missing.py") == ""
+    assert extract_signatures(tmp_path / "missing.kts") == ""
