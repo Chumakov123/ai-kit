@@ -16,6 +16,7 @@ from ai_kit.core.verify_output import (
     collect_snapshot_py_files,
     compact_verify_error,
     format_search_miss_hint,
+    write_last_test_log,
 )
 
 
@@ -265,11 +266,19 @@ def test_compact_verify_error_non_pytest_branches(tmp_path: Path):
     app_py = tmp_path / "app.py"
     app_py.write_text("def run():\n    raise RuntimeError('fail')\n", encoding="utf-8")
 
+    no_log_out = compact_verify_error(
+        "app.py:2: boom\nplain error", fallback_tail=10, repo_root=tmp_path, write_log=False
+    )
+    assert "plain error" in no_log_out
+    assert not (tmp_path / ".ai" / "last-test.log").exists()
+
     short_log = "app.py:2: boom\nplain error"
     short_out = compact_verify_error(short_log, fallback_tail=10, repo_root=tmp_path)
     assert "plain error" in short_out
     assert "--- app.py:2" in short_out
-    assert not (tmp_path / ".ai" / "last-test.log").exists()
+    log_path = tmp_path / ".ai" / "last-test.log"
+    assert log_path.is_file()
+    assert log_path.read_text(encoding="utf-8") == short_log
 
     long_plain = "\n".join(f"line {i}" for i in range(25))
     long_out = compact_verify_error(long_plain, fallback_tail=5, repo_root=tmp_path)
@@ -430,3 +439,162 @@ def test_wrapped_title_parsing_edge_cases_and_custom_final_section(tmp_path: Pat
     assert "skipped non-last warning" not in out
     assert "custom final info" in out
     assert "1 failed in 0.05s" in out
+
+
+def test_compact_verify_error_filters_noise_statuses_passes_and_warnings(tmp_path: Path):
+    warn_src = tmp_path / "src" / "warn_mod.py"
+    err_src = tmp_path / "src" / "err_mod.py"
+    warn_src.parent.mkdir(parents=True)
+    warn_src.write_text("x = 1\n", encoding="utf-8")
+    err_src.write_text("def run():\n    return 1 / 0\n", encoding="utf-8")
+
+    pytest_out = (
+        "=================================== FAILURES ===================================\n"
+        "__________________________________ test_fail ___________________________________\n"
+        '  File "src/err_mod.py", line 2, in run\n'
+        "E   ZeroDivisionError: division by zero\n"
+        "==================================== PASSES ====================================\n"
+        "___________________________________ test_ok ____________________________________\n"
+        "---------------------------- Captured stdout call ------------------------------\n"
+        "noisy passed stdout\n"
+        "=========================== short test summary info ============================\n"
+        "PASSED tests/test_a.py::test_ok\n"
+        "SKIPPED [1] tests/test_a.py:3: skip me\n"
+        "XFAIL tests/test_a.py::test_xf\n"
+        "FAILED tests/test_a.py::test_fail - ZeroDivisionError: division by zero\n"
+        "============================== warnings summary ================================\n"
+        "tests/test_a.py::test_ok\n"
+        "  src/warn_mod.py:1: DeprecationWarning: legacy\n"
+        "    x = 1\n"
+        "-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n"
+        "1 failed, 1 passed, 1 skipped, 1 xfailed, 1 warning in 0.25s"
+    )
+
+    out = compact_verify_error(pytest_out, repo_root=tmp_path)
+    assert "noisy passed stdout" not in out
+    assert "PASSED tests/test_a.py" not in out
+    assert "SKIPPED [1]" not in out
+    assert "XFAIL tests/test_a.py" not in out
+    assert "DeprecationWarning" not in out
+    assert "capture-warnings.html" not in out
+    assert "FAILED tests/test_a.py::test_fail" in out
+    assert "1 failed, 1 passed, 1 skipped, 1 xfailed, 1 warning in 0.25s" in out
+    assert "--- src/err_mod.py:2" in out
+    assert (tmp_path / ".ai" / "last-test.log").is_file()
+
+    # Non-pytest combined output filters status tokens, warning lines, and passed sections.
+    combined = (
+        "tests/test_a.py::test_1 PASSED [ 50%]\n"
+        "tests/test_a.py::test_2 SKIPPED (win) [ 75%]\n"
+        "tests/test_a.py::test_3 XFAIL [100%]\n"
+        "src/warn_mod.py: UP-TO-DATE\n"
+        "src/warn_mod.py: FROM-CACHE\n"
+        "src/warn_mod.py: NO-SOURCE\n"
+        "============================== warnings summary ================================\n"
+        "  src/warn_mod.py:1: UserWarning: noisy\n"
+        "-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n"
+        "1 passed, 1 warning in 0.05s\n"
+        "src/warn_mod.py:1: Warning: ignore me\n"
+        "  indented_warning_code()\n"
+        "src/err_mod.py:2: error: division by zero\n"
+        "FAILED tests/test_a.py::test_PASSED - DeprecationWarning: strict failure\n"
+        "1 failed, 1 passed in 0.10s"
+    )
+    non_pytest_out = compact_verify_error(combined, repo_root=tmp_path)
+    for unwanted in (
+        "PASSED [ 50%]",
+        "SKIPPED (win)",
+        "XFAIL [100%]",
+        "UP-TO-DATE",
+        "FROM-CACHE",
+        "NO-SOURCE",
+        "UserWarning",
+        "Warning: ignore me",
+        "indented_warning_code()",
+        "1 passed, 1 warning in 0.05s",
+        "--- src/warn_mod.py",
+    ):
+        assert unwanted not in non_pytest_out
+    assert "src/err_mod.py:2: error: division by zero" in non_pytest_out
+    assert "FAILED tests/test_a.py::test_PASSED - DeprecationWarning: strict failure" in (
+        non_pytest_out
+    )
+    assert "1 failed, 1 passed in 0.10s" in non_pytest_out
+    assert "--- src/err_mod.py:2" in non_pytest_out
+
+
+def test_write_last_test_log_and_write_log_flag(tmp_path: Path):
+    assert write_last_test_log(None, "abc") is None
+    rel = write_last_test_log(tmp_path, "first\r\nsecond\r\n")
+    assert rel == ".ai/last-test.log"
+    log_file = tmp_path / ".ai" / "last-test.log"
+    assert log_file.read_text(encoding="utf-8") == "first\nsecond\n"
+
+    # write_log=False leaves existing log untouched; write_log=True overwrites stale log.
+    compact_verify_error("new failure", repo_root=tmp_path, write_log=False)
+    assert log_file.read_text(encoding="utf-8") == "first\nsecond\n"
+
+    compact_verify_error("new failure", repo_root=tmp_path, write_log=True)
+    assert log_file.read_text(encoding="utf-8") == "new failure"
+
+    # Reject symlinked .ai/last-test.log
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep", encoding="utf-8")
+    log_file.unlink()
+    try:
+        log_file.symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks unavailable on this platform")
+    assert write_last_test_log(tmp_path, "blocked") is None
+    assert outside.read_text(encoding="utf-8") == "keep"
+
+
+def test_compact_verify_error_edge_cases_gradle_tb_warnings_passes_and_all_noise(tmp_path: Path):
+    app_py = tmp_path / "src" / "app.py"
+    app_py.parent.mkdir(parents=True)
+    app_py.write_text("import warnings\ndef run():\n    warnings.warn('boom')\n", encoding="utf-8")
+
+    # Gradle > Task UP-TO-DATE/FROM-CACHE/NO-SOURCE are filtered while > Task ... FAILED stays.
+    gradle_out = (
+        "> Task :app:compileKotlin UP-TO-DATE\n"
+        "> Task :app:compileTestKotlin FROM-CACHE\n"
+        "> Task :app:processResources NO-SOURCE\n"
+        "> Task :app:test FAILED\n"
+        "FAILURE: Build failed with an exception.\n"
+    )
+    compacted_gradle = compact_verify_error(gradle_out, repo_root=tmp_path)
+    assert "UP-TO-DATE" not in compacted_gradle
+    assert "FROM-CACHE" not in compacted_gradle
+    assert "NO-SOURCE" not in compacted_gradle
+    assert "> Task :app:test FAILED" in compacted_gradle
+
+    # Traceback ending in a Warning subclass + compiler error mentioning Warning: are preserved.
+    tb_warning = (
+        "Traceback (most recent call last):\n"
+        '  File "src/app.py", line 3, in run\n'
+        "    warnings.warn('boom')\n"
+        "DeprecationWarning: boom\n"
+        "src/app.py:3: error: Unhandled DeprecationWarning: boom\n"
+    )
+    compacted_tb = compact_verify_error(tb_warning, repo_root=tmp_path)
+    assert "DeprecationWarning: boom" in compacted_tb
+    assert "src/app.py:3: error: Unhandled DeprecationWarning: boom" in compacted_tb
+
+    # ERROR: inside PASSES stdout must not disable skip_section for remaining PASSES lines.
+    passes_leak = (
+        "==================================== PASSES ====================================\n"
+        "___________________________________ test_ok ____________________________________\n"
+        "ERROR: expected log from passing test\n"
+        "leaked passing stdout line\n"
+        "1 failed, 1 passed in 0.05s\n"
+    )
+    compacted_passes = compact_verify_error(passes_leak, repo_root=tmp_path)
+    assert "leaked passing stdout line" not in compacted_passes
+    assert "1 failed, 1 passed in 0.05s" in compacted_passes
+
+    # Non-pytest output where every line looks like noise still falls back to tail lines.
+    all_noise = "\n".join(f"WARNING: noisy line {i}" for i in range(10))
+    compacted_noise = compact_verify_error(all_noise, fallback_tail=3, repo_root=tmp_path)
+    assert "WARNING: noisy line 9" in compacted_noise
+    assert "WARNING: noisy line 0" not in compacted_noise
+    assert ".ai/last-test.log" in compacted_noise

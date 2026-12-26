@@ -40,8 +40,27 @@ _PYTEST_FINAL_LINE_RE = re.compile(
     r"^(?:\d+\s+(?:failed|passed|error|errors|skipped|xfailed|xpassed|deselected|warnings?)\b"
     r"|!+\s*Interrupted:)"
 )
+_PYTEST_FAILED_SUMMARY_RE = re.compile(r"^(?:.*\b\d+\s+(?:failed|errors?)\b|!+\s*Interrupted:)")
 _PY_TB_FILE_RE = re.compile(r'^\s*File "([^"]+)", line (\d+)(?:, in .*)?$')
 _PYTEST_FRAME_RE = re.compile(r"^([^\s].*?):(\d+):(?:\s+in\s+.*|(?:\d+:)?\s+.*)$")
+_PYTEST_IN_FRAME_RE = re.compile(r"^[^\s].*?:\d+:\s+in\s+")
+_GRADLE_TASK_RE = re.compile(r"^>\s+Task\s+")
+_TB_EXCEPTION_LINE_RE = re.compile(
+    r"^(?:\w*(?:Warning|Error|Exception)|SystemExit|KeyboardInterrupt)(?::|$|\s)"
+)
+_NOISE_STATUS_TOKEN_RE = re.compile(
+    r"(?:^|[\s:|(\[])(?:PASSED|SKIPPED|XFAIL|UP-TO-DATE|FROM-CACHE|NO-SOURCE)"
+    r"(?:$|[\s:|\])(\[\-,;])"
+)
+_WARNING_LINE_RE = re.compile(
+    r"^(?:"
+    r"--\s+Docs:\s+https?://\S*warning\S*"
+    r"|WARNING(?:\s*[:\-\[]|\s+)"
+    r"|(?:Warning|warning)\s*[:\-\[]"
+    r"|\[(?:WARNING|Warning|warning)\]"
+    r"|[^\s].*?:\d+(?::\d+)?:\s*(?:\w*Warning|WARNING|warning)\b[:\s]?"
+    r")"
+)
 _STDLIB_PATH_RE = re.compile(
     r"(?:^|/)(?:usr/(?:local/)?lib/python\d+(?:\.\d+)?|"
     r"python\d+(?:\.\d+)?/lib|Python\d+/Lib)(?:/|$)",
@@ -406,7 +425,7 @@ def _collect_source_windows(
     return snippets
 
 
-def _write_last_test_log(repo_root: Path | None, stdout: str) -> str | None:
+def write_last_test_log(repo_root: Path | None, stdout: str) -> str | None:
     if repo_root is None:
         return None
     resolved = safe_resolve_repo_path(repo_root, LAST_TEST_LOG_REL, reject_symlinks=True)
@@ -415,7 +434,7 @@ def _write_last_test_log(repo_root: Path | None, stdout: str) -> str | None:
     target, posix_rel = resolved
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(normalize_newlines(stdout), encoding="utf-8")
+        target.write_text(normalize_newlines(stdout), encoding="utf-8", errors="replace")
     except OSError:
         return None
     return posix_rel.as_posix()
@@ -467,11 +486,123 @@ def _split_pytest_failure_items(
     return blocks
 
 
+def _is_preserved_failure_line(line: str, stripped: str) -> bool:
+    if _is_error_line(line):
+        return not (_GRADLE_TASK_RE.match(line) and _NOISE_STATUS_TOKEN_RE.search(stripped))
+    if stripped.startswith(("FAILED ", "ERROR ", "FAIL:", "ERROR:")) or stripped in (
+        "FAILED",
+        "ERROR",
+    ):
+        return True
+    return bool(_PYTEST_FAILED_SUMMARY_RE.match(stripped))
+
+
+def _is_noise_line(line: str, stripped: str) -> bool:
+    if not stripped or _is_preserved_failure_line(line, stripped):
+        return False
+    if _PYTEST_FINAL_LINE_RE.match(stripped) or _WARNING_LINE_RE.match(stripped):
+        return True
+    if _PY_TB_FILE_RE.match(line) or _PYTEST_IN_FRAME_RE.match(line):
+        return False
+    return bool(_NOISE_STATUS_TOKEN_RE.search(stripped))
+
+
+def _banner_action(stripped: str) -> tuple[bool, bool] | None:
+    title = _extract_wrapped_title(stripped, "=", _PYTEST_BANNER_MIN_BORDER)
+    if title is None:
+        return None
+    lowered = title.lower()
+    if lowered in ("warnings summary", "passes"):
+        return False, True
+    if _PYTEST_FINAL_LINE_RE.match(lowered) and not _PYTEST_FAILED_SUMMARY_RE.match(lowered):
+        return False, False
+    return True, False
+
+
+def _should_skip_indented_warning(
+    line: str,
+    stripped: str,
+    *,
+    skip_warning_indented: bool,
+    after_tb_file: bool,
+) -> bool:
+    if after_tb_file or not skip_warning_indented:
+        return False
+    if not stripped:
+        return True
+    return line.startswith((" ", "\t")) and not _is_preserved_failure_line(line, stripped)
+
+
+def _ends_skipped_section(stripped: str) -> bool:
+    return bool(_PYTEST_FINAL_LINE_RE.match(stripped) or stripped.startswith("-- Docs:"))
+
+
+def _is_traceback_exception_line(line: str, stripped: str, in_traceback: bool) -> bool:
+    if not in_traceback or not stripped or line.startswith((" ", "\t")):
+        return False
+    return bool(_TB_EXCEPTION_LINE_RE.match(stripped))
+
+
+def _step_noise_filter(
+    line: str,
+    *,
+    skip_section: bool,
+    skip_warning: bool,
+    after_tb: bool,
+    in_traceback: bool,
+) -> tuple[bool, bool, bool, bool, bool]:
+    stripped = line.strip()
+    banner = _banner_action(stripped)
+    if banner is not None:
+        return banner[0], banner[1], False, False, False
+    if skip_section:
+        if _PYTEST_FAILED_SUMMARY_RE.match(stripped) and _PYTEST_FINAL_LINE_RE.match(stripped):
+            return True, False, False, False, False
+        return False, not _ends_skipped_section(stripped), False, False, False
+    if _is_traceback_exception_line(line, stripped, in_traceback):
+        return True, False, False, False, False
+    next_tb = (in_traceback and (not stripped or line.startswith((" ", "\t")))) or line.startswith(
+        "Traceback (most recent call last):"
+    )
+    if _is_preserved_failure_line(line, stripped):
+        return True, False, False, False, next_tb
+    if _should_skip_indented_warning(
+        line, stripped, skip_warning_indented=skip_warning, after_tb_file=after_tb
+    ):
+        return False, False, True, False, next_tb
+    if not after_tb and _is_noise_line(line, stripped):
+        return False, False, bool(_WARNING_LINE_RE.match(stripped)), False, False
+    return True, False, False, bool(_PY_TB_FILE_RE.match(line)), next_tb
+
+
+def _filter_noise_lines(lines: list[str]) -> list[str]:
+    out: list[str] = []
+    skip_section = False
+    skip_warning = False
+    after_tb = False
+    in_traceback = False
+    for line in lines:
+        keep, skip_section, skip_warning, after_tb, in_traceback = _step_noise_filter(
+            line,
+            skip_section=skip_section,
+            skip_warning=skip_warning,
+            after_tb=after_tb,
+            in_traceback=in_traceback,
+        )
+        if keep:
+            out.append(line)
+    return out
+
+
 def _extract_warnings_tail(body: list[str]) -> list[str]:
     trailing: list[str] = []
     for ln in reversed(body):
         stripped = ln.strip()
-        if not stripped or stripped.startswith("-- Docs:"):
+        if not stripped:
+            if trailing:
+                break
+            continue
+        if not _PYTEST_FAILED_SUMMARY_RE.match(stripped):
             break
         trailing.append(ln)
     trailing.reverse()
@@ -508,12 +639,14 @@ def _extract_pytest_blocks(
             detail_blocks.extend(
                 _split_pytest_failure_items(banner, body, repo_root, stdlib_dirs)
             )
-        elif title == "warnings summary":
+        elif title in ("warnings summary", "passes"):
             if is_last:
                 trailing_lines = _extract_warnings_tail(body)
         elif title == "short test summary info" or is_last:
-            summary_lines.append(banner)
-            summary_lines.extend(ln for ln in body if ln.strip())
+            filtered_body = [ln for ln in _filter_noise_lines(body) if ln.strip()]
+            if filtered_body or (is_last and title != "short test summary info"):
+                summary_lines.append(banner)
+                summary_lines.extend(filtered_body)
 
     summary_lines.extend(trailing_lines)
     if not summary_lines:
@@ -573,28 +706,26 @@ def _append_snippets_and_log(
     snippets: list[str],
     *,
     overflow: bool,
-    repo_root: Path | None,
-    normalized: str,
+    log_rel: str | None,
 ) -> list[str]:
     out = [*lines, *snippets]
-    if overflow:
-        log_rel = _write_last_test_log(repo_root, normalized)
-        if log_rel:
-            out.append(f"📄 Полный лог сохранён: {log_rel}")
+    if overflow and log_rel:
+        out.append(f"📄 Полный лог сохранён: {log_rel}")
     return out
 
 
 def _compact_non_pytest_output(
     lines: list[str],
-    normalized: str,
     *,
     max_total_lines: int,
     fallback_tail: int,
     repo_root: Path | None,
     stdlib_dirs: tuple[Path, ...],
+    log_rel: str | None,
 ) -> str:
-    if any("Traceback (most recent call last):" in ln for ln in lines):
-        filtered = _filter_noisy_frames(lines, repo_root, stdlib_dirs)
+    cleaned = _filter_noise_lines(lines)
+    if any("Traceback (most recent call last):" in ln for ln in cleaned):
+        filtered = _filter_noisy_frames(cleaned, repo_root, stdlib_dirs)
         clipped, omitted = _clip_item_error_aware(
             filtered, max(fallback_tail, max_total_lines)
         )
@@ -603,19 +734,18 @@ def _compact_non_pytest_output(
             clipped,
             snippets,
             overflow=omitted > 0,
-            repo_root=repo_root,
-            normalized=normalized,
+            log_rel=log_rel,
         )
         return "\n".join(out)
 
-    out = list(lines[-fallback_tail:])
-    snippets = _collect_source_windows([lines], repo_root)
+    effective = cleaned or lines
+    out = list(effective[-fallback_tail:])
+    snippets = _collect_source_windows([effective], repo_root)
     out = _append_snippets_and_log(
         out,
         snippets,
-        overflow=len(lines) > fallback_tail,
-        repo_root=repo_root,
-        normalized=normalized,
+        overflow=len(effective) > fallback_tail,
+        log_rel=log_rel,
     )
     return "\n".join(out)
 
@@ -627,6 +757,7 @@ def compact_verify_error(
     max_total_lines: int = _DEFAULT_MAX_TOTAL_LINES,
     fallback_tail: int = _DEFAULT_FALLBACK_TAIL,
     repo_root: Path | None = None,
+    write_log: bool = True,
 ) -> str:
     """Format verification errors preserving failures, local frames, source windows and full log."""
     normalized = normalize_newlines(stdout)
@@ -634,16 +765,18 @@ def compact_verify_error(
     if not lines:
         return ""
 
+    log_rel = write_last_test_log(repo_root, normalized) if write_log else None
+
     stdlib_dirs = _stdlib_dirs()
     sections = _parse_pytest_sections(lines)
     if not any(title in ("failures", "errors") for title, _, _ in sections):
         return _compact_non_pytest_output(
             lines,
-            normalized,
             max_total_lines=max_total_lines,
             fallback_tail=fallback_tail,
             repo_root=repo_root,
             stdlib_dirs=stdlib_dirs,
+            log_rel=log_rel,
         )
 
     detail_blocks, raw_summary = _extract_pytest_blocks(sections, repo_root, stdlib_dirs)
@@ -657,8 +790,7 @@ def compact_verify_error(
         [*rendered_details, *summary_lines],
         snippets,
         overflow=summary_overflow or details_overflow,
-        repo_root=repo_root,
-        normalized=normalized,
+        log_rel=log_rel,
     )
     return "\n".join(result_lines) if result_lines else "\n".join(lines[-fallback_tail:])
 
