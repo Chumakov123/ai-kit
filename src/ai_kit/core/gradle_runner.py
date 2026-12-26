@@ -207,7 +207,7 @@ def _prepend_java_to_env(env: dict[str, str], java_home: Path) -> dict[str, str]
 
 def _is_macos_java_stub(java_in_path: str | None, platform: str) -> bool:
     return (
-        bool(java_in_path)
+        java_in_path is not None
         and platform == "darwin"
         and Path(java_in_path) == Path("/usr/bin/java")
     )

@@ -65,43 +65,83 @@ PLAN_WRITE_EXAMPLE = "\n".join([
 ])
 
 
-def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = False) -> str:
+def _stack_prompt_profile(
+    stack: StackKind,
+) -> tuple[str, str, str, str, str, str, list[str]]:
     if stack == "python":
-        architect = "Ты Senior Python-архитектор (Python 3.11+, CLI, stdlib, pytest, ruff)."
-        developer = "Ты Senior Python-разработчик (CLI, stdlib, pytest, ruff)."
-        plan_edges = "пустой ввод, кодировки, Windows/CRLF, пути вне корня, отсутствие внешних CLI-утилит"
-        code_checks = "Учитывай обработку ошибок, кросс-платформенность путей/подпроцессов, типы и совместимость CLI-флагов."
-        test_sample_path = "путь/от/корня/репозитория/tests/test_foo.py"
-        lint_name = "ruff/mypy"
-        audit_focus = [
-            "  1. Логические баги, гонки, утечки ресурсов/файловых дескрипторов, зависания subprocess.",
-            "  2. Граничные случаи: пустой stdin, невалидный UTF-8, пути с пробелами, traversal за пределы корня.",
-            "  3. Безопасность: shell=True / инъекции в команды, утечки секретов, несоответствие контрактов CLI.",
-        ]
-    elif stack == "generic":
-        architect = "Ты Senior software architect."
-        developer = "Ты Senior software engineer."
-        plan_edges = "граничные случаи, совместимость, обработка ошибок, производительность"
-        code_checks = "Учитывай обработку ошибок, граничные случаи, читаемость и обратную совместимость."
-        test_sample_path = "путь/от/корня/репозитория/tests/test_foo"
-        lint_name = "линтер"
-        audit_focus = [
-            "  1. Логические баги, гонки, утечки ресурсов и граничные случаи.",
-            "  2. Безопасность, обработка ошибок и несоответствие контрактов.",
-            "  3. Архитектурные узкие места и регрессии.",
-        ]
-    else:
-        architect = "Ты Senior Android-архитектор (Kotlin, Jetpack Compose, Coroutines)."
-        developer = "Ты Senior Android-developer (Kotlin, Jetpack Compose, Coroutines)."
-        plan_edges = "rotation / process death / offline / minSdk / ошибки сети"
-        code_checks = "Учитывай Coroutines/Lifecycle (CancellationException, Main-safety, lifecycle-aware Flow), стабильность Compose-состояния и minSdk."
-        test_sample_path = "путь/от/корня/репозитория/src/test/.../FooTest.kt"
-        lint_name = "ktlint/detekt"
-        audit_focus = [
+        return (
+            "Ты Senior Python-архитектор (Python 3.11+, CLI, stdlib, pytest, ruff).",
+            "Ты Senior Python-разработчик (CLI, stdlib, pytest, ruff).",
+            "пустой ввод, кодировки, Windows/CRLF, пути вне корня, отсутствие внешних CLI-утилит",
+            "Учитывай обработку ошибок, кросс-платформенность путей/подпроцессов, типы и совместимость CLI-флагов.",
+            "путь/от/корня/репозитория/tests/test_foo.py",
+            "ruff/mypy",
+            [
+                "  1. Логические баги, гонки, утечки ресурсов/файловых дескрипторов, зависания subprocess.",
+                "  2. Граничные случаи: пустой stdin, невалидный UTF-8, пути с пробелами, traversal за пределы корня.",
+                "  3. Безопасность: shell=True / инъекции в команды, утечки секретов, несоответствие контрактов CLI.",
+            ],
+        )
+    if stack == "generic":
+        return (
+            "Ты Senior software architect.",
+            "Ты Senior software engineer.",
+            "граничные случаи, совместимость, обработка ошибок, производительность",
+            "Учитывай обработку ошибок, граничные случаи, читаемость и обратную совместимость.",
+            "путь/от/корня/репозитория/tests/test_foo",
+            "линтер",
+            [
+                "  1. Логические баги, гонки, утечки ресурсов и граничные случаи.",
+                "  2. Безопасность, обработка ошибок и несоответствие контрактов.",
+                "  3. Архитектурные узкие места и регрессии.",
+            ],
+        )
+    return (
+        "Ты Senior Android-архитектор (Kotlin, Jetpack Compose, Coroutines).",
+        "Ты Senior Android-developer (Kotlin, Jetpack Compose, Coroutines).",
+        "rotation / process death / offline / minSdk / ошибки сети",
+        "Учитывай Coroutines/Lifecycle (CancellationException, Main-safety, lifecycle-aware Flow), стабильность Compose-состояния и minSdk.",
+        "путь/от/корня/репозитория/src/test/.../FooTest.kt",
+        "ktlint/detekt",
+        [
             "  1. Утечки памяти / CoroutineScope / CancellationException / race conditions / process death.",
             "  2. Jetpack Compose: лишние рекомпозиции, нестабильные параметры/лямбды, сайд-эффекты вне *Effect.",
             "  3. Безопасность и конфиг: exported-компоненты, секреты, небезопасные WebView/Intent, ошибки Gradle / ProGuard / minSdk.",
-        ]
+        ],
+    )
+
+
+def _render_plan_prompt(architect: str, plan_edges: str, *, fast: bool) -> str:
+    if fast:
+        return "\n".join([
+            f"{architect} Помоги спроектировать изменение/фичу на основе кода ниже.",
+            "",
+            PROMPT_OUTPUT_MARKER,
+            "- КОД И ПАТЧИ НА ЭТОМ ЭТАПЕ НЕ ПИШИ.",
+            "- Не задавай вопросов — прими разумные дефолты для очевидных деталей.",
+            "- Сразу выдай ТОЛЬКО компактное ТЗ и атомарные шаги-чеклист (1–3 файла на шаг, явные пути файлов и ключевые символы в заголовке/теле шага) внутри ОДНОГО блока ```text (или ````text, если внутри есть ```) в формате:",
+            PLAN_WRITE_EXAMPLE,
+            "",
+            PROTOCOL_REQUEST_INSTRUCTIONS,
+        ])
+    return "\n".join([
+        f"{architect} Помоги спроектировать изменение/фичу на основе кода ниже.",
+        "",
+        PROMPT_OUTPUT_MARKER,
+        "- КОД И ПАТЧИ НА ЭТОМ ЭТАПЕ НЕ ПИШИ.",
+        "- Кратко перечисли ключевые факты о текущем коде (только то, что видно в контексте).",
+        f"- Предложи разумные дефолты (учитывая: {plan_edges}). Задавай до 3 вопросов ТОЛЬКО при реальной неоднозначности; если всё очевидно — напиши «Если дефолты ок — ответь save».",
+        '- Когда пользователь ответит и напишет "save", выдай ТОЛЬКО компактное ТЗ и атомарные шаги-чеклист (1–3 файла на шаг, явные пути файлов и ключевые символы в заголовке/теле шага) внутри ОДНОГО блока ```text (или ````text, если внутри есть ```) в формате:',
+        PLAN_WRITE_EXAMPLE,
+        "",
+        PROTOCOL_REQUEST_INSTRUCTIONS,
+    ])
+
+
+def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = False) -> str:
+    architect, developer, plan_edges, code_checks, test_sample_path, lint_name, audit_focus = (
+        _stack_prompt_profile(stack)
+    )
 
     if mode == "map":
         return "\n".join([
@@ -120,30 +160,7 @@ def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = Fals
         ])
 
     if mode == "plan":
-        if fast:
-            return "\n".join([
-                f"{architect} Помоги спроектировать изменение/фичу на основе кода ниже.",
-                "",
-                PROMPT_OUTPUT_MARKER,
-                "- КОД И ПАТЧИ НА ЭТОМ ЭТАПЕ НЕ ПИШИ.",
-                "- Не задавай вопросов — прими разумные дефолты для очевидных деталей.",
-                "- Сразу выдай ТОЛЬКО компактное ТЗ и атомарные шаги-чеклист (1–3 файла на шаг, явные пути файлов и ключевые символы в заголовке/теле шага) внутри ОДНОГО блока ```text (или ````text, если внутри есть ```) в формате:",
-                PLAN_WRITE_EXAMPLE,
-                "",
-                PROTOCOL_REQUEST_INSTRUCTIONS,
-            ])
-        return "\n".join([
-            f"{architect} Помоги спроектировать изменение/фичу на основе кода ниже.",
-            "",
-            PROMPT_OUTPUT_MARKER,
-            "- КОД И ПАТЧИ НА ЭТОМ ЭТАПЕ НЕ ПИШИ.",
-            "- Кратко перечисли ключевые факты о текущем коде (только то, что видно в контексте).",
-            f"- Предложи разумные дефолты (учитывая: {plan_edges}). Задавай до 3 вопросов ТОЛЬКО при реальной неоднозначности; если всё очевидно — напиши «Если дефолты ок — ответь save».",
-            '- Когда пользователь ответит и напишет "save", выдай ТОЛЬКО компактное ТЗ и атомарные шаги-чеклист (1–3 файла на шаг, явные пути файлов и ключевые символы в заголовке/теле шага) внутри ОДНОГО блока ```text (или ````text, если внутри есть ```) в формате:',
-            PLAN_WRITE_EXAMPLE,
-            "",
-            PROTOCOL_REQUEST_INSTRUCTIONS,
-        ])
+        return _render_plan_prompt(architect, plan_edges, fast=fast)
 
     if mode == "code":
         return "\n".join([
@@ -659,7 +676,7 @@ def _run_repomix_tree(
 ) -> int:
     try:
         if selection.use_stdin:
-            res = subprocess.run(
+            return subprocess.run(
                 [repomix_bin, "--stdin", *repomix_args, "--token-count-tree", "100"],
                 check=False,
                 cwd=str(repo_root),
@@ -668,18 +685,16 @@ def _run_repomix_tree(
                 encoding="utf-8",
                 errors="replace",
                 timeout=60,
-            )
-        else:
-            res = subprocess.run(
-                [repomix_bin, *repomix_args, "--token-count-tree", "100", *selection.paths],
-                check=False,
-                stdin=subprocess.DEVNULL,
-                timeout=60,
-            )
+            ).returncode
+        return subprocess.run(
+            [repomix_bin, *repomix_args, "--token-count-tree", "100", *selection.paths],
+            check=False,
+            stdin=subprocess.DEVNULL,
+            timeout=60,
+        ).returncode
     except (subprocess.SubprocessError, OSError) as exc:
         print(f"❌ Ошибка запуска repomix ({exc}).", file=sys.stderr)
         return 1
-    return res.returncode
 
 
 def _handle_tree_mode(req: _RunRequest, repomix_bin: str | None) -> int:

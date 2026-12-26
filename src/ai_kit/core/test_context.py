@@ -140,6 +140,8 @@ def is_kotlin_main_file(rel: str) -> bool:
 
 
 def all_repo_source_files(repo_root: Path, stack: StackKind) -> list[str]:
+    exts: tuple[str, ...]
+    skip: tuple[str, ...]
     if stack == "python":
         patterns, exts, skip = ["*.py"], (".py",), _PY_FALLBACK_SKIP
     else:

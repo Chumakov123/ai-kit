@@ -53,7 +53,7 @@ def _pick_with_fzf_in_repo(
             os.chdir(prev_cwd)
 
 
-def _pick_changed_target(repo_root: Path, stack: StackKind) -> str | None:
+def _collect_target_pools(repo_root: Path, stack: StackKind) -> tuple[list[str], list[str], str]:
     diff_raw = run_git(repo_root, ["diff", "--name-only"])
     cached_raw = run_git(repo_root, ["diff", "--cached", "--name-only"])
     changed = list(dict.fromkeys([*diff_raw.splitlines(), *cached_raw.splitlines()]))
@@ -63,15 +63,19 @@ def _pick_changed_target(repo_root: Path, stack: StackKind) -> str | None:
         all_pool = [
             f for f in all_repo_source_files(repo_root, "python") if is_python_source_file(f)
         ]
-        hint = "ai-test apply"
-    else:
-        candidates = [f for f in changed if f.endswith(".kt") and is_kotlin_main_file(f)]
-        all_pool = [
-            f
-            for f in all_repo_source_files(repo_root, "android")
-            if f.endswith(".kt") and is_kotlin_main_file(f)
-        ]
-        hint = "ai-test AuthViewModel"
+        return candidates, all_pool, "ai-test apply"
+
+    candidates = [f for f in changed if f.endswith(".kt") and is_kotlin_main_file(f)]
+    all_pool = [
+        f
+        for f in all_repo_source_files(repo_root, "android")
+        if f.endswith(".kt") and is_kotlin_main_file(f)
+    ]
+    return candidates, all_pool, "ai-test AuthViewModel"
+
+
+def _pick_changed_target(repo_root: Path, stack: StackKind) -> str | None:
+    candidates, all_pool, hint = _collect_target_pools(repo_root, stack)
 
     if candidates:
         if len(candidates) == 1:
