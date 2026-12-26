@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import os
 import shlex
 import subprocess
@@ -525,3 +526,230 @@ def test_notify_user_suppresses_errors(
 
     monkeypatch.setattr(clipboard.subprocess, "run", fake_run)
     assert clipboard.notify_user("Title", "Message") is None
+
+
+def test_confirm_step_notification_no_tool_returns_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(clipboard.shutil, "which", _which_only())
+    monkeypatch.setattr(clipboard.subprocess, "run", _fail_if_called)
+    assert clipboard.confirm_step_notification("Title", "Message") is None
+
+
+@pytest.mark.parametrize("timeout_sec", [0, -5])
+def test_confirm_step_notification_non_positive_timeout_returns_none(
+    monkeypatch: pytest.MonkeyPatch,
+    timeout_sec: int,
+) -> None:
+    monkeypatch.setattr(clipboard.shutil, "which", _which_only("notify-send"))
+    monkeypatch.setattr(clipboard.subprocess, "run", _fail_if_called)
+    assert (
+        clipboard.confirm_step_notification("Title", "Message", timeout_sec=timeout_sec)
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("stdout", "returncode", "expected"),
+    [
+        ("yes\n", 0, True),
+        ("no\n", 0, False),
+        ("", 0, None),
+        ("dismissed\n", 0, None),
+        ("yes\n", 1, None),
+    ],
+)
+def test_confirm_step_notification_notify_send(
+    monkeypatch: pytest.MonkeyPatch,
+    stdout: str,
+    returncode: int,
+    expected: bool | None,
+) -> None:
+    monkeypatch.setattr(
+        clipboard.shutil,
+        "which",
+        _which_only("notify-send", "osascript", "powershell.exe"),
+    )
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def fake_run(
+        cmd: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append((cmd, kwargs))
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=returncode, stdout=stdout, stderr=""
+        )
+
+    monkeypatch.setattr(clipboard.subprocess, "run", fake_run)
+
+    result = clipboard.confirm_step_notification(
+        "Шаг 3", "Подтвердить шаг?", timeout_sec=5
+    )
+    assert result is expected
+    assert calls == [
+        (
+            [
+                "notify-send",
+                "-t",
+                "5000",
+                "--wait",
+                "--action=yes=Yes",
+                "--action=no=No",
+                "Шаг 3",
+                "Подтвердить шаг?",
+            ],
+            {
+                "check": False,
+                "stdin": subprocess.DEVNULL,
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "timeout": 8,
+            },
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    ("stdout", "returncode", "expected"),
+    [
+        ("button returned:Yes, gave up:false\n", 0, True),
+        ("button returned:No, gave up:false\n", 0, False),
+        ("button returned:, gave up:true\n", 0, None),
+        ("", 1, None),
+    ],
+)
+def test_confirm_step_notification_osascript(
+    monkeypatch: pytest.MonkeyPatch,
+    stdout: str,
+    returncode: int,
+    expected: bool | None,
+) -> None:
+    monkeypatch.setattr(
+        clipboard.shutil, "which", _which_only("osascript", "powershell.exe")
+    )
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def fake_run(
+        cmd: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append((cmd, kwargs))
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=returncode, stdout=stdout, stderr=""
+        )
+
+    monkeypatch.setattr(clipboard.subprocess, "run", fake_run)
+
+    result = clipboard.confirm_step_notification(
+        'Say "Hi"\\', 'Confirm "step"?', timeout_sec=10
+    )
+    assert result is expected
+    assert calls == [
+        (
+            [
+                "osascript",
+                "-e",
+                (
+                    'display dialog "Confirm \\"step\\"?" with title "Say \\"Hi\\"\\\\" '
+                    'buttons {"No", "Yes"} default button "Yes" giving up after 10'
+                ),
+            ],
+            {
+                "check": False,
+                "stdin": subprocess.DEVNULL,
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "timeout": 13,
+            },
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    ("os_name", "ps_bin"),
+    [
+        ("nt", "powershell"),
+        ("posix", "powershell.exe"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("stdout", "returncode", "expected"),
+    [
+        ("6\r\n", 0, True),
+        ("7\r\n", 0, False),
+        ("-1\r\n", 0, None),
+        ("", 1, None),
+    ],
+)
+def test_confirm_step_notification_powershell(
+    monkeypatch: pytest.MonkeyPatch,
+    os_name: str,
+    ps_bin: str,
+    stdout: str,
+    returncode: int,
+    expected: bool | None,
+) -> None:
+    monkeypatch.setattr(clipboard.os, "name", os_name)
+    monkeypatch.setattr(clipboard.shutil, "which", _which_only(ps_bin))
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def fake_run(
+        cmd: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append((cmd, kwargs))
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=returncode, stdout=stdout, stderr=""
+        )
+
+    monkeypatch.setattr(clipboard.subprocess, "run", fake_run)
+
+    title = "Заголовок"
+    message = 'Подтвердить "шаг"?'
+    result = clipboard.confirm_step_notification(title, message, timeout_sec=12)
+    assert result is expected
+
+    title_b64 = base64.b64encode(title.encode("utf-8")).decode("ascii")
+    msg_b64 = base64.b64encode(message.encode("utf-8")).decode("ascii")
+    assert len(calls) == 1
+    cmd, kwargs = calls[0]
+    assert cmd[:3] == [ps_bin, "-NoProfile", "-Command"]
+    assert "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8" in cmd[3]
+    assert title_b64 in cmd[3]
+    assert msg_b64 in cmd[3]
+    assert "$ws.Popup($m, 12, $t, 36)" in cmd[3]
+    assert kwargs == {
+        "check": False,
+        "stdin": subprocess.DEVNULL,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 15,
+    }
+
+
+@pytest.mark.parametrize("tool", ["notify-send", "osascript", "powershell.exe"])
+@pytest.mark.parametrize(
+    "exc",
+    [
+        subprocess.TimeoutExpired(cmd=["cmd"], timeout=18),
+        subprocess.SubprocessError("boom"),
+        OSError("fail"),
+    ],
+)
+def test_confirm_step_notification_suppresses_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    exc: Exception,
+) -> None:
+    monkeypatch.setattr(clipboard.os, "name", "posix")
+    monkeypatch.setattr(clipboard.shutil, "which", _which_only(tool))
+
+    def fake_run(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise exc
+
+    monkeypatch.setattr(clipboard.subprocess, "run", fake_run)
+    assert clipboard.confirm_step_notification("Title", "Message") is None

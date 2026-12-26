@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import base64
 import contextlib
 import os
 import shutil
 import subprocess
 
 _CLIPBOARD_TIMEOUT_SEC = 3
+
+
+def _escape_applescript(text: str) -> str:
+    return text.replace("\\", "\\\\").replace('"', '\\"')
 
 
 def _powershell_bin() -> str | None:
@@ -105,8 +110,8 @@ def notify_user(title: str, message: str) -> None:
     if shutil.which("notify-send"):
         cmd = ["notify-send", title, message]
     elif shutil.which("osascript"):
-        safe_title = title.replace("\\", "\\\\").replace('"', '\\"')
-        safe_msg = message.replace("\\", "\\\\").replace('"', '\\"')
+        safe_title = _escape_applescript(title)
+        safe_msg = _escape_applescript(message)
         cmd = [
             "osascript",
             "-e",
@@ -122,3 +127,99 @@ def notify_user(title: str, message: str) -> None:
             stderr=subprocess.DEVNULL,
             timeout=_CLIPBOARD_TIMEOUT_SEC,
         )
+
+
+def _build_confirm_cmd(
+    title: str,
+    message: str,
+    timeout_sec: int,
+) -> tuple[str, list[str]] | None:
+    if shutil.which("notify-send"):
+        return (
+            "notify-send",
+            [
+                "notify-send",
+                "-t",
+                str(timeout_sec * 1000),
+                "--wait",
+                "--action=yes=Yes",
+                "--action=no=No",
+                title,
+                message,
+            ],
+        )
+    if shutil.which("osascript"):
+        safe_title = _escape_applescript(title)
+        safe_msg = _escape_applescript(message)
+        script = (
+            f'display dialog "{safe_msg}" with title "{safe_title}" '
+            'buttons {"No", "Yes"} default button "Yes" '
+            f"giving up after {timeout_sec}"
+        )
+        return ("osascript", ["osascript", "-e", script])
+    if ps := _powershell_bin():
+        title_b64 = base64.b64encode(title.encode("utf-8")).decode("ascii")
+        msg_b64 = base64.b64encode(message.encode("utf-8")).decode("ascii")
+        ps_script = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "$t = [System.Text.Encoding]::UTF8.GetString("
+            f"[Convert]::FromBase64String('{title_b64}')); "
+            "$m = [System.Text.Encoding]::UTF8.GetString("
+            f"[Convert]::FromBase64String('{msg_b64}')); "
+            "$ws = New-Object -ComObject WScript.Shell; "
+            f"$ws.Popup($m, {timeout_sec}, $t, 36)"
+        )
+        return ("powershell", [ps, "-NoProfile", "-Command", ps_script])
+    return None
+
+
+def _parse_confirm_result(
+    backend: str,
+    res: subprocess.CompletedProcess[str],
+) -> bool | None:
+    if res.returncode != 0:
+        return None
+    out = res.stdout.strip()
+    if backend == "osascript":
+        if "gave up:true" in out:
+            return None
+        if "button returned:Yes" in out:
+            return True
+        if "button returned:No" in out:
+            return False
+        return None
+    mapping = {
+        ("notify-send", "yes"): True,
+        ("notify-send", "no"): False,
+        ("powershell", "6"): True,
+        ("powershell", "7"): False,
+    }
+    return mapping.get((backend, out))
+
+
+def confirm_step_notification(
+    title: str,
+    message: str,
+    *,
+    timeout_sec: int = 15,
+) -> bool | None:
+    if timeout_sec <= 0:
+        return None
+    resolved = _build_confirm_cmd(title, message, timeout_sec)
+    if resolved is None:
+        return None
+    backend, cmd = resolved
+    try:
+        res = subprocess.run(
+            cmd,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec + _CLIPBOARD_TIMEOUT_SEC,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    return _parse_confirm_result(backend, res)
