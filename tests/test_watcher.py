@@ -88,11 +88,19 @@ def test_run_verify_failure_copies_last_45_lines_to_clipboard(
 
 
 def test_run_verify_subprocess_error_returns_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    captured: list[str] = []
+    monkeypatch.setattr(watcher_mod, "write_clipboard", lambda text: captured.append(text) or True)
+
     def boom(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
         raise OSError("missing binary")
 
     monkeypatch.setattr(subprocess, "run", boom)
     assert watcher_mod.run_verify(tmp_path, "bad-cmd") == 1
+    assert len(captured) == 1
+    assert "missing binary" in captured[0]
+    log_file = tmp_path / ".ai" / "last-test.log"
+    assert log_file.is_file()
+    assert "missing binary" in log_file.read_text(encoding="utf-8")
 
 
 def test_run_verify_pyproject_runs_detected_pytest_and_ruff(
@@ -347,3 +355,158 @@ def test_watch_loop_branches_and_handle_request_fallbacks(
         req, tmp_path, max_req_tokens=1000, allow_test=False, force_clipboard=False
     ) == (0, "stdout-ctx")
     assert "stdout-ctx" in capsys.readouterr().out
+
+
+def test_run_verify_runs_all_commands_aggregates_only_failures_and_caps_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pytest_bin, ruff_bin = _make_py_project(tmp_path)
+    captured: list[str] = []
+    monkeypatch.setattr(watcher_mod, "write_clipboard", lambda text: captured.append(text) or True)
+    log_writes: list[str] = []
+    orig_write_log = watcher_mod.write_last_test_log
+
+    def spy_write_log(root: Path | None, text: str) -> str | None:
+        log_writes.append(text)
+        return orig_write_log(root, text)
+
+    monkeypatch.setattr(watcher_mod, "write_last_test_log", spy_write_log)
+
+    ran: list[list[str]] = []
+    pytest_err = "\n".join(f"pytest-fail-{i}" for i in range(70))
+    ruff_err = "\n".join(f"src/a.py:{i}:1: F821 undef_{i}" for i in range(70))
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        ran.append(cmd)
+        if cmd == [str(pytest_bin), "-q", "--tb=short"]:
+            return subprocess.CompletedProcess(cmd, returncode=2, stdout=pytest_err)
+        if cmd == [str(ruff_bin), "check", "."]:
+            return subprocess.CompletedProcess(cmd, returncode=1, stdout=ruff_err)
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    rc = watcher_mod.run_verify(tmp_path, None, allow_autofix=False)
+    assert rc == 2
+    assert ran == [[str(pytest_bin), "-q", "--tb=short"], [str(ruff_bin), "check", "."]]
+    assert len(log_writes) == 1
+    assert len(captured) == 1
+    feedback = captured[0]
+    assert "pytest -q --tb=short, ruff check ." in feedback
+    assert "pytest-fail-69" in feedback
+    assert "undef_69" in feedback
+    assert ".ai/last-test.log" in feedback
+
+    fence_start = feedback.index("text\n") + len("text\n")
+    fence_end = feedback.rindex("\n")
+    fenced_body = feedback[fence_start:fence_end].rsplit("\n", 1)[0]
+    assert len(fenced_body.splitlines()) <= watcher_mod._MAX_VERIFY_ERROR_LINES
+
+    log_text = (tmp_path / ".ai" / "last-test.log").read_text(encoding="utf-8")
+    assert "pytest-fail-0" in log_text
+    assert "undef_0" in log_text
+
+    captured.clear()
+    log_writes.clear()
+
+    def fake_run_one_pass(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if cmd == [str(pytest_bin), "-q", "--tb=short"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="10 passed in 0.1s")
+        return subprocess.CompletedProcess(cmd, returncode=1, stdout="src/a.py:1:1: F401 unused")
+
+    monkeypatch.setattr(subprocess, "run", fake_run_one_pass)
+    assert watcher_mod.run_verify(tmp_path, None, allow_autofix=False) == 1
+    assert len(log_writes) == 1
+    assert "10 passed" not in log_writes[0]
+    assert "10 passed" not in captured[0]
+    assert "F401 unused" in captured[0]
+
+
+def test_run_verify_timeout_partial_stdout_empty_output_and_syntax_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    captured: list[str] = []
+    monkeypatch.setattr(watcher_mod, "write_clipboard", lambda text: captured.append(text) or True)
+
+    def timeout_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(
+            cmd, 180, output=b"partial line 1\r\n\x1b[31mpartial line 2\x1b[0m\r\n"
+        )
+
+    monkeypatch.setattr(subprocess, "run", timeout_run)
+    assert watcher_mod.run_verify(tmp_path, "slow-cmd") == 1
+    assert len(captured) == 1
+    assert "partial line 1" in captured[0]
+    assert "partial line 2" in captured[0]
+    assert "\x1b[" not in captured[0]
+    assert "timed out" in captured[0]
+    log_file = tmp_path / ".ai" / "last-test.log"
+    assert log_file.is_file()
+    log_text = log_file.read_text(encoding="utf-8")
+    assert "partial line 1" in log_text
+    assert "\x1b[" not in log_text
+
+    captured.clear()
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, returncode=3, stdout=""),
+    )
+    assert watcher_mod.run_verify(tmp_path, "silent-fail") == 3
+    assert len(captured) == 1
+    assert "без вывода" in captured[0]
+    assert "без вывода" in log_file.read_text(encoding="utf-8")
+
+    captured.clear()
+    broken = tmp_path / "broken.py"
+    broken.write_text("def bad(:\n    pass\n", encoding="utf-8")
+    assert not watcher_mod._check_syntax_before_pytest(tmp_path, ["broken.py"], None)
+    assert len(captured) == 1
+    assert "broken.py:1:" in log_file.read_text(encoding="utf-8")
+
+
+def test_watch_dry_run_vs_no_verify_notifications(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    notes: list[tuple[str, str]] = []
+    verify_calls: list[Path] = []
+    monkeypatch.setattr(watcher_mod, "notify_user", lambda title, msg: notes.append((title, msg)))
+    monkeypatch.setattr(
+        watcher_mod,
+        "_invoke_verify",
+        lambda root, *_a, **_k: verify_calls.append(root) or 0,
+    )
+    patch = _write_block("demo.txt", "hello", directive="WRITE")
+
+    dry_args = apply_mod.build_parser().parse_args(["--watch", "--dry-run"])
+    dry_ctx = watcher_mod._WatchCtx(
+        repo_root=tmp_path,
+        args=dry_args,
+        verify_cmd=None,
+        max_req_tokens=16000,
+        auto_diff_mode="",
+        auto_diff_runner=None,
+        last_hash="",
+    )
+    watcher_mod._handle_watch_patch(dry_ctx, patch)
+    assert verify_calls == []
+    assert not (tmp_path / "demo.txt").exists()
+    assert len(notes) == 1
+    assert "Dry-run" in notes[0][1]
+    assert "Фиксы применены" not in notes[0][1]
+
+    notes.clear()
+    no_verify_args = apply_mod.build_parser().parse_args(["--watch"])
+    no_verify_ctx = watcher_mod._WatchCtx(
+        repo_root=tmp_path,
+        args=no_verify_args,
+        verify_cmd=None,
+        max_req_tokens=16000,
+        auto_diff_mode="",
+        auto_diff_runner=None,
+        last_hash="",
+    )
+    watcher_mod._handle_watch_patch(no_verify_ctx, patch)
+    assert verify_calls == []
+    assert (tmp_path / "demo.txt").read_text(encoding="utf-8") == "hello\n"
+    assert len(notes) == 1
+    assert "Фиксы применены" in notes[0][1]

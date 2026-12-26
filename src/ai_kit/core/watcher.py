@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -14,7 +15,12 @@ from pathlib import Path
 
 from ai_kit.core.cli_io import estimate_tokens, should_use_stdout
 from ai_kit.core.clipboard import notify_user, read_clipboard, write_clipboard
-from ai_kit.core.contracts import fence_for_text, is_patch_payload, is_request_payload
+from ai_kit.core.contracts import (
+    fence_for_text,
+    is_patch_payload,
+    is_request_payload,
+    normalize_newlines,
+)
 from ai_kit.core.git_repo import safe_resolve_repo_path
 from ai_kit.core.patcher import apply_patch_text, parse_patch_ops
 from ai_kit.core.request import execute_request_text
@@ -25,7 +31,11 @@ from ai_kit.core.verify_output import (
     check_python_syntax,
     collect_snapshot_py_files,
     compact_verify_error,
+    write_last_test_log,
 )
+
+_MAX_VERIFY_ERROR_LINES = 75
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 AutoDiffRunner = Callable[[Path, str], int]
 
@@ -97,6 +107,25 @@ def _build_verify_commands(
     return commands, bool(pytest_exe), ruff_exe
 
 
+@dataclass(frozen=True, slots=True)
+class _VerifyFailure:
+    cmd_label: str
+    returncode: int
+    cleaned_stdout: str
+
+
+def _decode_subprocess_output(raw: str | bytes | None) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, bytes):
+        return normalize_newlines(raw.decode("utf-8", errors="replace"))
+    return normalize_newlines(raw)
+
+
+def _clean_verify_output(text: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", normalize_newlines(text)).strip("\n")
+
+
 def _check_syntax_before_pytest(
     repo_root: Path, changed_py: list[str], undo_snapshot: Path | None
 ) -> bool:
@@ -106,6 +135,7 @@ def _check_syntax_before_pytest(
     short_err = "\n\n".join(syntax_errors)
     print("❌ SyntaxError перед запуском pytest:", file=sys.stderr)
     print(short_err, file=sys.stderr)
+    write_last_test_log(repo_root, f"=== ast.parse (exit 1) ===\n{short_err}")
     _send_verify_feedback("ast.parse", 1, short_err, repo_root, undo_snapshot)
     return False
 
@@ -143,7 +173,7 @@ def _maybe_run_ruff_autofix(
 
 def _run_single_verify_cmd(
     repo_root: Path, cmd_label: str, cmd: list[str]
-) -> subprocess.CompletedProcess[str] | None:
+) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
             cmd,
@@ -158,8 +188,130 @@ def _run_single_verify_cmd(
             timeout=180,
         )
     except (subprocess.SubprocessError, OSError) as exc:
-        print(f"❌ Verify не завершился ({cmd_label}): {exc}", file=sys.stderr)
-        return None
+        err_msg = f"Verify не завершился ({cmd_label}): {exc}"
+        print(f"❌ {err_msg}", file=sys.stderr)
+        raw_out = (
+            exc.stdout
+            if isinstance(exc, (subprocess.TimeoutExpired, subprocess.CalledProcessError))
+            else None
+        )
+        partial = _decode_subprocess_output(raw_out)
+        combined = f"{partial.rstrip()}\n{err_msg}" if partial.strip() else err_msg
+        return subprocess.CompletedProcess(cmd, returncode=1, stdout=combined)
+
+
+def _empty_output_placeholder(returncode: int) -> str:
+    return f"(команда завершилась с кодом {returncode} без вывода)"
+
+
+def _build_combined_verify_log(failures: list[_VerifyFailure]) -> str:
+    sections: list[str] = []
+    for item in failures:
+        body = (
+            item.cleaned_stdout
+            if item.cleaned_stdout.strip()
+            else _empty_output_placeholder(item.returncode)
+        )
+        sections.append(f"=== {item.cmd_label} (exit {item.returncode}) ===\n{body}")
+    return "\n\n".join(sections)
+
+
+def _render_failure_section(
+    item: _VerifyFailure,
+    *,
+    repo_root: Path,
+    per_cmd_budget: int,
+    include_header: bool,
+) -> list[str]:
+    header = f"=== {item.cmd_label} (exit {item.returncode}) ==="
+    if not item.cleaned_stdout.strip():
+        body_lines = [_empty_output_placeholder(item.returncode)]
+    else:
+        compacted = compact_verify_error(
+            item.cleaned_stdout,
+            max_lines_per_test=max(6, min(15, per_cmd_budget // 2)),
+            max_total_lines=per_cmd_budget,
+            fallback_tail=min(45, per_cmd_budget),
+            repo_root=repo_root,
+            write_log=False,
+        )
+        body_lines = (
+            compacted.splitlines()
+            if compacted.strip()
+            else [_empty_output_placeholder(item.returncode)]
+        )
+    return [header, *body_lines] if include_header else body_lines
+
+
+def _allocate_section_budgets(lengths: list[int], total_budget: int) -> list[int]:
+    n = len(lengths)
+    if n == 0 or sum(lengths) <= total_budget:
+        return list(lengths)
+    budgets = [0] * n
+    rem = total_budget
+    remaining = n
+    for idx, length in sorted(enumerate(lengths), key=lambda pair: pair[1]):
+        share = max(2, rem // remaining)
+        alloc = min(length, share)
+        budgets[idx] = alloc
+        rem -= alloc
+        remaining -= 1
+    return budgets
+
+
+def _clip_body_lines(body: list[str], limit: int) -> list[str]:
+    if len(body) <= limit:
+        return body
+    if limit <= 2:
+        return body[-limit:] if limit > 0 else []
+    head_n = limit // 2
+    tail_n = limit - head_n - 1
+    omitted = len(body) - head_n - tail_n
+    tail = body[-tail_n:] if tail_n > 0 else []
+    return [*body[:head_n], f"... (+{omitted} строк)", *tail]
+
+
+def _clip_section_lines(
+    lines: list[str], limit: int, *, keep_first: bool
+) -> tuple[list[str], bool]:
+    if len(lines) <= limit:
+        return lines, False
+    if keep_first and limit >= 1:
+        return [lines[0], *_clip_body_lines(lines[1:], limit - 1)], True
+    return _clip_body_lines(lines, limit), True
+
+
+def _aggregate_verify_failures(
+    repo_root: Path, failures: list[_VerifyFailure]
+) -> tuple[str, str | None]:
+    combined_log = _build_combined_verify_log(failures)
+    log_rel = write_last_test_log(repo_root, combined_log)
+    n = len(failures)
+    content_budget = max(n * 2, _MAX_VERIFY_ERROR_LINES - (1 if log_rel else 0))
+    per_cmd_budget = _MAX_VERIFY_ERROR_LINES if n == 1 else max(6, (content_budget - n) // n)
+    include_header = n > 1
+    sections = [
+        _render_failure_section(
+            item,
+            repo_root=repo_root,
+            per_cmd_budget=per_cmd_budget,
+            include_header=include_header,
+        )
+        for item in failures
+    ]
+    budgets = _allocate_section_budgets([len(s) for s in sections], content_budget)
+    clipped_sections: list[list[str]] = []
+    was_clipped = False
+    for section, limit in zip(sections, budgets, strict=True):
+        clipped, did_clip = _clip_section_lines(section, limit, keep_first=include_header)
+        clipped_sections.append(clipped)
+        was_clipped = was_clipped or did_clip
+    raw_lines = sum(len(item.cleaned_stdout.splitlines()) for item in failures)
+    shown_body_lines = sum(len(sec) - (1 if include_header else 0) for sec in clipped_sections)
+    out_lines = [ln for section in clipped_sections for ln in section]
+    if log_rel and (was_clipped or shown_body_lines < raw_lines):
+        out_lines.append(f"📄 Полный лог сохранён: {log_rel}")
+    return "\n".join(out_lines), log_rel
 
 
 def run_verify(
@@ -176,25 +328,34 @@ def run_verify(
     ):
         return 1
     _maybe_run_ruff_autofix(
-        repo_root, ruff_exe, allow_autofix=allow_autofix, undo_snapshot=undo_snapshot, changed_py=changed_py
+        repo_root,
+        ruff_exe,
+        allow_autofix=allow_autofix,
+        undo_snapshot=undo_snapshot,
+        changed_py=changed_py,
     )
     if not commands:
         print("ℹ️  --verify: команды проверки не найдены (gradlew / pyproject.toml / --verify-cmd).")
         return 0
+    failures: list[_VerifyFailure] = []
     for cmd_label, cmd in commands:
         print(f"🔍 Проверяю: {cmd_label}")
         res = _run_single_verify_cmd(repo_root, cmd_label, cmd)
-        if res is None:
-            return 1
         if res.returncode != 0:
-            short_err = compact_verify_error(res.stdout, repo_root=repo_root)
-            print(f"❌ Verify упал (exit {res.returncode}):", file=sys.stderr)
-            if short_err:
-                print(short_err, file=sys.stderr)
-            _send_verify_feedback(cmd_label, res.returncode, short_err, repo_root, undo_snapshot)
-            return res.returncode
-    print("✅ Verify: OK")
-    return 0
+            failures.append(
+                _VerifyFailure(cmd_label, res.returncode, _clean_verify_output(res.stdout))
+            )
+    if not failures:
+        print("✅ Verify: OK")
+        return 0
+    short_err, _ = _aggregate_verify_failures(repo_root, failures)
+    first_rc = failures[0].returncode
+    failed_label = ", ".join(item.cmd_label for item in failures)
+    print(f"❌ Verify упал (exit {first_rc}):", file=sys.stderr)
+    if short_err:
+        print(short_err, file=sys.stderr)
+    _send_verify_feedback(failed_label, first_rc, short_err, repo_root, undo_snapshot)
+    return first_rc
 
 
 _REAL_RUN_VERIFY = run_verify
@@ -388,7 +549,13 @@ def _handle_watch_patch(ctx: _WatchCtx, clip: str) -> None:
     if rc != 0:
         notify_user("ai-apply ⚠️", "Патч отклонён — проверь терминал")
         return
-    if ctx.args.dry_run or not ctx.args.verify:
+    if ctx.args.dry_run:
+        notify_user(
+            "ai-apply 🧪",
+            f"Dry-run пройден в {ctx.repo_root.name} (изменения не записаны)",
+        )
+        return
+    if not ctx.args.verify:
         notify_user("ai-apply ✅", f"Фиксы применены в {ctx.repo_root.name}")
         return
     _handle_watch_verify(ctx, clip, snap_out[0] if snap_out else None)
