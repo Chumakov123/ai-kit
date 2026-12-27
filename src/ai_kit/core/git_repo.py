@@ -123,7 +123,7 @@ def format_sha_block(
     *,
     limit: int = 30,
     skip_if_over_limit: bool = False,
-    header: str = "### Контрольные SHA (для ai-apply)",
+    header: str = "### Control SHAs (for ai-apply)",
     item_prefix: str = "",
 ) -> str:
     if not rel_paths:

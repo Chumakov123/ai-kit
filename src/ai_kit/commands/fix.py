@@ -70,44 +70,46 @@ def _build_prompt(stack: StackKind, trace_kind: str) -> str:
     use_python = trace_kind == "python" or (stack == "python" and trace_kind != "jvm")
     if use_python:
         intro = (
-            "Ты Senior Python-разработчик (CLI, stdlib, pytest, ruff). "
-            "Найди корневую причину сбоя/ошибки ниже и предложи минимальный фикс."
+            "You are a senior Python developer (CLI, stdlib, pytest, ruff). "
+            "Find the root cause of the crash or error below and propose a minimal fix."
         )
         env_rule = (
-            "- Системные и библиотечные фреймы уже удалены. НЕ обвиняй Python/библиотеки, "
-            "если код проекта нарушает их контракт (типы, кодировки, пути, ресурсы, edge-cases)."
+            "- System and library frames have been stripped. Do not blame Python or libraries "
+            "when project code violates their contract "
+            "(types, encodings, paths, resources, edge cases)."
         )
     elif stack == "generic" and trace_kind != "jvm":
         intro = (
-            "Ты Senior software engineer. "
-            "Найди корневую причину сбоя/ошибки ниже и предложи минимальный фикс."
+            "You are a senior software engineer. "
+            "Find the root cause of the crash or error below and propose a minimal fix."
         )
         env_rule = (
-            "- Системные фреймы уже удалены. Фокусируйся на контрактах проектного кода, "
-            "обработке ошибок и граничных случаях."
+            "- System frames have been stripped. Focus on project code contracts, "
+            "error handling, and edge cases."
         )
     else:
         intro = (
-            "Ты Senior Android-developer (Kotlin, Jetpack Compose, Coroutines). "
-            "Найди корневую причину сбоя/ошибки ниже и предложи минимальный фикс."
+            "You are a senior Android developer (Kotlin, Jetpack Compose, Coroutines). "
+            "Find the root cause of the crash or error below and propose a minimal fix."
         )
         env_rule = (
-            "- Системные фреймы уже удалены. НЕ обвиняй фреймворк/ОС, если код проекта нарушает "
-            "его контракт (lifecycle, nullability, Main-thread, CancellationException, "
-            "Compose stability, race condition)."
+            "- System frames have been stripped. Do not blame the framework or OS "
+            "when project code violates its contract (lifecycle, nullability, Main-thread, "
+            "CancellationException, Compose stability, race condition)."
         )
 
     return (
         f"{intro}\n\n"
         f"{PROMPT_OUTPUT_MARKER}\n"
         f"{env_rule}\n"
-        "- Сначала кратко (1–3 строки) укажи корневую причину и точный сценарий сбоя.\n"
-        "- Затем выдай ТОЛЬКО минимальное исправление строго внутри ОДНОГО markdown-блока "
-        "```text в формате:\n"
+        "- Respond to the user in Russian (explanations, questions, summaries); "
+        "keep code, paths, identifiers, and protocol blocks unchanged.\n"
+        "- First, briefly (1-3 lines) state the root cause and exact failure scenario.\n"
+        "- Then output only the minimal fix strictly inside one ```text markdown block:\n"
         f"{PATCH_BLOCK_INSTRUCTIONS}\n"
-        "Для создания нового файла используй формат:\n"
+        "To create a new file, use:\n"
         f"{WRITE_BLOCK_INSTRUCTIONS}\n"
-        "(Поле [sha:...] копируй из метаданных.)\n"
+        "(Copy `[sha:...]` from metadata.)\n"
         f"{PROTOCOL_REQUEST_INSTRUCTIONS}"
     )
 
@@ -247,7 +249,7 @@ def _collect_git_hints(repo_root: Path, files: list[str]) -> str:
             hint_lines.append(f"  - `{rel}`: {' | '.join(log_out.splitlines())}")
     if not hint_lines:
         return ""
-    return "### Недавние коммиты по подозреваемым файлам\n" + "\n".join(hint_lines)
+    return "### Recent commits for suspect files\n" + "\n".join(hint_lines)
 
 
 def _build_output(
@@ -281,10 +283,10 @@ def _build_output(
         if block:
             sections.append(block)
     if parsed.hotspots:
-        sections.append(f"### Точки падения (root cause first)\n{parsed.hotspots}")
+        sections.append(f"### Crash sites (root cause first)\n{parsed.hotspots}")
     fence = "`" * 3
     sections.append(
-        f"### Очищенный лог ошибки (системные фреймы удалены)\n{fence}text\n{parsed.trace}\n{fence}"
+        f"### Cleaned error log (system frames removed)\n{fence}text\n{parsed.trace}\n{fence}"
     )
     return "\n\n".join(sections)
 

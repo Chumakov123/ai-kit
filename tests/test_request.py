@@ -247,16 +247,16 @@ def test_strip_repomix_preamble_and_prompt_spacing() -> None:
         "# Files\n\n## File: a.py\n```py\ndef f()\n⋮----\n```"
     )
     cleaned_multi = _strip_repomix_preamble(multi_compressed, compressed=True)
-    assert cleaned_multi.startswith("> Код сжат (⋮----")
+    assert cleaned_multi.startswith("> Compressed code (⋮----")
     assert "# Directory Structure" in cleaned_multi
     assert "File Summary" not in cleaned_multi
 
     cleaned_uncompressed_literal = _strip_repomix_preamble(multi_compressed, compressed=False)
-    assert not cleaned_uncompressed_literal.startswith("> Код сжат")
+    assert not cleaned_uncompressed_literal.startswith("> Compressed code")
     assert "File Summary" not in cleaned_uncompressed_literal
 
     plan_prompt = builtin_prompt("plan", "python")
-    assert ">>>>>>> END\n\nЕсли не хватает контекста" in plan_prompt
+    assert ">>>>>>> END\n\nIf context is missing" in plan_prompt
 
 
 def test_execute_request_char_limit_out_of_range_grep_and_allow_secrets(

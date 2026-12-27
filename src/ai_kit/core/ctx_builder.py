@@ -123,7 +123,7 @@ def build_python_meta(repo_root: Path) -> str:
     if tools_summary:
         parts.append(tools_summary)
 
-    return f"Проект (python): {' | '.join(parts)}" if parts else ""
+    return f"Project (python): {' | '.join(parts)}" if parts else ""
 
 
 def _load_gradle_catalog_versions(resolved_root: Path) -> dict[str, str]:
@@ -202,7 +202,7 @@ def build_android_meta(repo_root: Path, ignore_pattern: str = "") -> str:
             values[key] = catalog_versions[norm_k]
 
     ordered = [f"{k}={values[k]}" for k in _ANDROID_META_KEYS if k in values]
-    return f"Проект (android): {' | '.join(ordered)}" if ordered else ""
+    return f"Project (android): {' | '.join(ordered)}" if ordered else ""
 
 
 def build_project_meta(repo_root: Path, stack: StackKind, ignore_pattern: str = "") -> str:

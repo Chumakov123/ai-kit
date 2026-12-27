@@ -65,7 +65,7 @@ def test_apply_empty_or_invalid_input_returns_1_and_no_snapshot(
 
 def test_apply_outgoing_prompt_returns_2_and_no_snapshot(tmp_path: Path):
     prompt = (
-        "Ты Senior Python.\nПравила вывода:\n"
+        "You are a Senior Python developer.\nOutput rules:\n"
         f"{SEARCH_START_MARKER}\nx\n{BLOCK_SEP_MARKER}\ny\n{SEARCH_END_MARKER}\n"
     )
     assert apply_patch_text(prompt, tmp_path) == 2

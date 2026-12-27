@@ -141,10 +141,10 @@ def test_render_active_step_omits_completed_and_future_steps() -> None:
     )
     rendered = render_active_step(parse_task_plan(text))
     assert "# Задача: Тест" in rendered
-    assert "Краткая цель." in rendered
-    assert "Без внешних CLI." in rendered
-    assert "Шаг 2 из 3" in rendered
-    assert "Шаг 2: Активная работа" in rendered
+    assert "## Goal\nКраткая цель." in rendered
+    assert "## Constraints\n- Без внешних CLI." in rendered
+    assert "## Progress\nStep 2 of 3" in rendered
+    assert "## Active step\n- [ ] Шаг 2: Активная работа" in rendered
     assert "Деталь второго шага" in rendered
     assert "Секрет первого шага" not in rendered
     assert "Будущая работа" not in rendered
@@ -162,13 +162,13 @@ def test_render_active_step_clips_when_limits_provided() -> None:
         max_constraints_chars=30,
     )
     assert "..." in rendered
-    assert "Шаг 1 из 1" in rendered
+    assert "Step 1 of 1" in rendered
 
 
 def test_render_active_step_reports_out_of_order_completion() -> None:
     text = "## Шаги\n- [ ] Шаг 1\n- [x] Шаг 2\n- [ ] Шаг 3\n"
     rendered = render_active_step(parse_task_plan(text))
-    assert "Шаг 1 из 3 (выполнено: 1/3)" in rendered
+    assert "Step 1 of 3 (completed: 1/3)" in rendered
 
 
 def test_mark_step_done_preserves_crlf_lf_and_mixed_eols(tmp_path: Path) -> None:
@@ -633,3 +633,74 @@ def test_extract_step_paths_edge_cases(tmp_path: Path) -> None:
     res = extract_step_paths(step_text, tmp_path)
     assert res.existing == ("src/app.py",)
     assert res.missing == ("src/new_dir/mod.custom",)
+
+
+def test_bilingual_task_plan_parsing_and_render() -> None:
+    en_text = (
+        "# Task: English plan\n"
+        "\n"
+        "## Goal\n"
+        "Translate task headers.\n"
+        "\n"
+        "## Constraints\n"
+        "- Stdlib only.\n"
+        "\n"
+        "## Steps\n"
+        "- [x] Step 1: Prepare\n"
+        "- [ ] Step 2: Implement\n"
+        "  Details for step 2.\n"
+        "- [ ] Step 3: Verify\n"
+        "\n"
+        "## Notes\n"
+        "Not part of step 3.\n"
+    )
+    en_plan = parse_task_plan(en_text)
+    assert en_plan.title == "Task: English plan"
+    assert en_plan.goal == "Translate task headers."
+    assert en_plan.constraints == "- Stdlib only."
+    assert en_plan.total_steps == 3
+    assert en_plan.completed_steps == 1
+    assert en_plan.active_step is not None
+    assert en_plan.active_step.index == 2
+    assert en_plan.active_step.title == "Step 2: Implement"
+    assert "Not part of step 3." not in en_plan.steps[2].body
+
+    en_rendered = render_active_step(en_plan)
+    assert en_rendered == (
+        "# Task: English plan\n\n"
+        "## Goal\nTranslate task headers.\n\n"
+        "## Constraints\n- Stdlib only.\n\n"
+        "## Progress\nStep 2 of 3\n\n"
+        "## Active step\n- [ ] Step 2: Implement\n  Details for step 2."
+    )
+    assert mark_step_done(en_text) == en_text.replace("- [ ] Step 2:", "- [x] Step 2:")
+
+    ru_text = (
+        "# Задача: Русский план\n"
+        "\n"
+        "## Цель\n"
+        "Поддержка русского шаблона.\n"
+        "\n"
+        "## Ограничения\n"
+        "- Только stdlib.\n"
+        "\n"
+        "## Шаги\n"
+        "- [x] Шаг 1: Подготовка\n"
+        "- [ ] Шаг 2: Реализация\n"
+    )
+    ru_plan = parse_task_plan(ru_text)
+    assert ru_plan.title == "Задача: Русский план"
+    assert ru_plan.goal == "Поддержка русского шаблона."
+    assert ru_plan.constraints == "- Только stdlib."
+    assert ru_plan.total_steps == 2
+    assert ru_plan.active_step is not None
+    assert ru_plan.active_step.title == "Шаг 2: Реализация"
+
+    ru_rendered = render_active_step(ru_plan)
+    assert ru_rendered == (
+        "# Задача: Русский план\n\n"
+        "## Goal\nПоддержка русского шаблона.\n\n"
+        "## Constraints\n- Только stdlib.\n\n"
+        "## Progress\nStep 2 of 2\n\n"
+        "## Active step\n- [ ] Шаг 2: Реализация"
+    )

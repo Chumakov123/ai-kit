@@ -155,9 +155,10 @@ def test_predicates_and_build_step_context_block(tmp_path: Path) -> None:
         ["src/target.py"],
         "Use `local_sym`, `dep_fn`, and `external_sym`.",
     )
-    assert "### Зависимости и символы активного шага" in block
+    assert "### Active step dependencies and symbols" in block
     assert "#### `src/dep.py` (1-hop)" in block
     assert "def dep_fn() -> int: ..." in block
+    assert "#### Symbols from active step" in block
     assert "`external_sym` (`src/other.py:1`)" in block
     assert "`local_sym`" not in block
 

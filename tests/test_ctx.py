@@ -85,10 +85,10 @@ def test_ctx_main_mode_after_flags_sha_task_and_secrets(tmp_path: Path, monkeypa
     rc = main(["--stdout", "code", "app.py", "-t", "Add feature"])
     assert rc == 0
     out = capsys.readouterr().out
-    assert "Senior Python-разработчик" in out
-    assert "### Контрольные SHA" in out
+    assert "senior Python developer" in out
+    assert "### Control SHAs (for ai-apply)" in out
     assert "Implement ctx" in out
-    assert "### Запрос\nAdd feature" in out
+    assert "### User request\nAdd feature" in out
     assert any("**/__pycache__/**" in arg for arg in captured_cmds[0])
 
     # Map mode enables --compress and skips current-task.md
@@ -147,7 +147,7 @@ def test_ctx_external_dir_and_audit_sha(tmp_path: Path, monkeypatch, capsys):
 
     assert main(["--stdout", "audit", "inside.py"]) == 0
     audit_out = capsys.readouterr().out
-    assert "### Контрольные SHA" in audit_out
+    assert "### Control SHAs (for ai-apply)" in audit_out
 
 
 def test_infer_lazy_paths_untracked_paired_tests_and_no_crowding_out(tmp_path: Path):
@@ -244,7 +244,7 @@ def test_ctx_last_commit_strict_with_paired_tests(tmp_path: Path, monkeypatch, c
 
     assert main(["--stdout", "code", "--last"]) == 0
     out = capsys.readouterr().out
-    assert "### Контрольные SHA" in out
+    assert "### Control SHAs (for ai-apply)" in out
     picked = repomix_inputs[0].splitlines()
     assert picked == ["app.py", "tests/test_app.py"]
     assert main(["--stdout", "code", "--last", "app.py"]) == 2
@@ -474,8 +474,8 @@ def test_ctx_explicit_dirs_fallback_docs_and_prompt_overrides(
     assert main(["--stdout", "test", "src/a.py", "--doc", "pytest"]) == 0
     captured_doc = capsys.readouterr()
     assert "ctx7 не найден" in captured_doc.err
-    assert "### Контрольные SHA" in captured_doc.out
-    assert "unit-тесты" in captured_doc.out
+    assert "### Control SHAs (for ai-apply)" in captured_doc.out
+    assert "unit tests" in captured_doc.out
 
     # --doc with ctx7 success and empty response.
     monkeypatch.setattr(
@@ -496,7 +496,7 @@ def test_ctx_explicit_dirs_fallback_docs_and_prompt_overrides(
     assert main(["--stdout", "plan", "--fast", "src/a.py", "--doc", "pytest"]) == 0
     out_plan = capsys.readouterr().out
     assert "pytest fixture docs" in out_plan
-    assert "Не задавай вопросов" in out_plan
+    assert "Do not ask questions" in out_plan
 
     assert main(["--stdout", "code", "src/a.py", "--doc", "pytest"]) == 0
     assert "ctx7 не вернул документацию" in capsys.readouterr().err
@@ -646,8 +646,8 @@ def test_ctx_kotlin_repomix_fallback_stderr_and_statuses(
     assert "не сжал .kt/.kts" in cap.err
     assert "kotlin wasm load failed" in cap.err
     assert "code | compress" in summaries[-1]
-    assert "### Контрольные SHA" not in cap.out
-    assert "> Код сжат" in cap.out
+    assert "### Control SHAs (for ai-apply)" not in cap.out
+    assert "> Compressed code" in cap.out
     assert "fun run(): Int" in cap.out
     assert "return 7" not in cap.out
 
@@ -663,8 +663,8 @@ def test_ctx_kotlin_repomix_fallback_stderr_and_statuses(
     cap = capsys.readouterr()
     assert "partial tree-sitter warning" in cap.err
     assert "code | compress" in summaries[-1]
-    assert "### Контрольные SHA" not in cap.out
-    assert "AST-скелет Python" in cap.out
+    assert "### Control SHAs (for ai-apply)" not in cap.out
+    assert "Python AST skeleton" in cap.out
     assert "return 7" not in cap.out
     assert "def util():" in cap.out
     assert "return 1" not in cap.out
@@ -682,7 +682,7 @@ def test_ctx_kotlin_repomix_fallback_stderr_and_statuses(
     assert "не сжал .kt/.kts" not in cap.err
     assert "should not be echoed" not in cap.err
     assert "map | compress" in summaries[-1]
-    assert "### Контрольные SHA" not in cap.out
+    assert "### Control SHAs (for ai-apply)" not in cap.out
 
     # 4. Comment-only/empty .kt -> skipped, no warning, no stderr dump
     next_res = {
@@ -712,7 +712,7 @@ def test_ctx_kotlin_repomix_fallback_stderr_and_statuses(
     assert "code | compress" in summaries[-1]
     assert "fun ping(): Boolean" in cap.out
     assert "= true" not in cap.out
-    assert "### Контрольные SHA" not in cap.out
+    assert "### Control SHAs (for ai-apply)" not in cap.out
 
     # 6. Repomix error/timeout -> exit 1
     next_res = {"rc": 2, "stdout": "", "stderr": "repomix crashed"}
@@ -734,7 +734,7 @@ def test_ctx_kotlin_repomix_fallback_stderr_and_statuses(
     assert "--line-numbers" in cap.err
     assert "line-numbers mode stderr" in cap.err
     assert "code | full" in summaries[-1]
-    assert "### Контрольные SHA" in cap.out
+    assert "### Control SHAs (for ai-apply)" in cap.out
     assert "   1: class Service {" in cap.out
     assert "return 7" in cap.out
 
@@ -751,8 +751,8 @@ def test_ctx_kotlin_repomix_fallback_stderr_and_statuses(
     assert main(["--stdout", "code", "--compress", "util.py", "README.md"]) == 0
     cap = capsys.readouterr()
     assert "code | partial" in summaries[-1]
-    assert "### Контрольные SHA" not in cap.out
-    assert "AST-скелет Python" in cap.out
+    assert "### Control SHAs (for ai-apply)" not in cap.out
+    assert "Python AST skeleton" in cap.out
     assert "⋮----" not in cap.out
     assert "def util():" in cap.out
     assert "return 1" not in cap.out
@@ -766,8 +766,8 @@ def test_ctx_kotlin_repomix_fallback_stderr_and_statuses(
     assert main(["--stdout", "code", "--compress", "--line-numbers", "util.py"]) == 0
     cap = capsys.readouterr()
     assert "code | compress" in summaries[-1]
-    assert "### Контрольные SHA" not in cap.out
-    assert "AST-скелет Python" in cap.out
+    assert "### Control SHAs (for ai-apply)" not in cap.out
+    assert "Python AST skeleton" in cap.out
     assert "⋮----" not in cap.out
     assert "def util():" in cap.out
     assert "return 1" not in cap.out
@@ -784,8 +784,8 @@ def test_ctx_kotlin_repomix_fallback_stderr_and_statuses(
     assert "--line-numbers" in cap.err
     assert "line-numbers kt stderr" in cap.err
     assert "code | partial" in summaries[-1]
-    assert "### Контрольные SHA" not in cap.out
-    assert "AST-скелет Python" in cap.out
+    assert "### Control SHAs (for ai-apply)" not in cap.out
+    assert "Python AST skeleton" in cap.out
     assert "⋮----" not in cap.out
     assert "return 7" in cap.out
     assert "def util():" in cap.out
@@ -838,8 +838,8 @@ def test_ctx_kotlin_without_repomix_statuses_and_sha(
     cap = capsys.readouterr()
     assert "code | compress" in summaries[-1]
     assert "stdlib-сжатие .kt/.kts" in cap.err
-    assert "### Контрольные SHA" not in cap.out
-    assert "> Код сжат" in cap.out
+    assert "### Control SHAs (for ai-apply)" not in cap.out
+    assert "> Compressed code" in cap.out
     assert "fun start(): Unit" in cap.out
     assert "println(1)" not in cap.out
 
@@ -848,8 +848,8 @@ def test_ctx_kotlin_without_repomix_statuses_and_sha(
     cap = capsys.readouterr()
     assert "code | compress" in summaries[-1]
     assert "AST-скелет .py + stdlib-сжатие .kt/.kts" in cap.err
-    assert "### Контрольные SHA" not in cap.out
-    assert "AST-скелет Python" in cap.out
+    assert "### Control SHAs (for ai-apply)" not in cap.out
+    assert "Python AST skeleton" in cap.out
     assert "println(1)" not in cap.out
     assert "def helper():" in cap.out
     assert "return 2" not in cap.out
@@ -859,9 +859,9 @@ def test_ctx_kotlin_without_repomix_statuses_and_sha(
     cap = capsys.readouterr()
     assert "code | compress" in summaries[-1]
     assert "AST-скелет .py" in cap.err
-    assert "### Контрольные SHA" not in cap.out
-    assert "> Код сжат" in cap.out
-    assert "AST-скелет Python" in cap.out
+    assert "### Control SHAs (for ai-apply)" not in cap.out
+    assert "> Compressed code" in cap.out
+    assert "Python AST skeleton" in cap.out
     assert "⋮----" not in cap.out
     assert "def helper():" in cap.out
     assert "return 2" not in cap.out
@@ -873,8 +873,8 @@ def test_ctx_kotlin_without_repomix_statuses_and_sha(
     cap = capsys.readouterr()
     assert "code | partial" in summaries[-1]
     assert "частичное сжатие" in cap.err
-    assert "### Контрольные SHA" not in cap.out
-    assert "AST-скелет Python" in cap.out
+    assert "### Control SHAs (for ai-apply)" not in cap.out
+    assert "Python AST skeleton" in cap.out
     assert "⋮----" not in cap.out
     assert "def helper():" in cap.out
     assert "return 2" not in cap.out
@@ -885,7 +885,7 @@ def test_ctx_kotlin_without_repomix_statuses_and_sha(
     cap = capsys.readouterr()
     assert "code | full" in summaries[-1]
     assert "--line-numbers" in cap.err
-    assert "### Контрольные SHA" in cap.out
+    assert "### Control SHAs (for ai-apply)" in cap.out
     assert "   1: class App {" in cap.out
     assert "println(1)" in cap.out
 
@@ -893,8 +893,8 @@ def test_ctx_kotlin_without_repomix_statuses_and_sha(
     assert main(["--stdout", "code", "--compress", "--line-numbers", "helper.py"]) == 0
     cap = capsys.readouterr()
     assert "code | compress" in summaries[-1]
-    assert "### Контрольные SHA" not in cap.out
-    assert "AST-скелет Python" in cap.out
+    assert "### Control SHAs (for ai-apply)" not in cap.out
+    assert "Python AST skeleton" in cap.out
     assert "⋮----" not in cap.out
     assert "def helper():" in cap.out
     assert "return 2" not in cap.out

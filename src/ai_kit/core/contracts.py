@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 
 # Маркеры исходящих промптов: по ним ai-apply --watch игнорирует собственный вывод скриптов ai-*
-PROMPT_OUTPUT_MARKER = "Правила вывода:"
+PROMPT_OUTPUT_MARKER = "Output rules:"
 REQUEST_RESPONSE_MARKER = "### REQUEST Context (ai-kit)"
 WATCH_IGNORE_MARKERS = (
     PROMPT_OUTPUT_MARKER,
@@ -12,35 +12,48 @@ WATCH_IGNORE_MARKERS = (
     "### Diff\n```",
     "This file is a merged representation",
     "# Files\n\n## File: ",
-    "Напиши краткий commit message",
+    "Write a concise commit message",
 )
 
 PATCH_BLOCK_INSTRUCTIONS = """\
-FILE: путь/от/корня/репозитория [sha:xxxxxxxx]
+FILE: path/from/repo/root [sha:xxxxxxxx]
 <<<<<<< SEARCH
-точный уникальный фрагмент старого кода
+exact unique snippet of existing code
 =======
-новый код
+new code
 >>>>>>> REPLACE"""
 
 WRITE_BLOCK_INSTRUCTIONS = """\
-WRITE: путь/от/корня/репозитория
+WRITE: path/from/repo/root
 <<<<<<< CONTENT
-полное содержимое нового файла
+full contents of the new file
 >>>>>>> END"""
 
 
 PROTOCOL_REQUEST_INSTRUCTIONS = """\
-Если не хватает контекста — НЕ угадывай, запроси ОДНИМ блоком ```text (или ````text, если внутри есть ```):
-- батчи все независимые `READ`/`SIG`/`GLOB`/`GREP`/`TEST` в одном блоке `REQUEST`;
-- для поиска хелперов и сигнатур сначала используй `SIG:`, а `READ:` запрашивай точечно;
-- не перечитывай через `READ` файлы с неизменным `[sha:]` (включая только что записанные).
+If context is missing, do not guess:
+- Check for explicit scope contradictions first; clarify them with the user in Russian before
+  issuing `REQUEST`.
+- Batch independent `GLOB`/`GREP`/`SIG`/`READ`/`TEST` calls in one `REQUEST` block inside
+  ```text (or ````text if the block contains ```).
+- Inspect structure and symbols via `SIG`/`GREP` first, then fetch targeted `READ` ranges.
+- Do not re-read files with an unchanged `[sha:]` (including newly written files).
+
+Tool selection:
+| Tool | Purpose | Syntax |
+| --- | --- | --- |
+| `GLOB` | List paths and line counts | `GLOB: pattern_or_dir` |
+| `GREP` | Search regex/text, optional dir/file scope | `GREP: regex` (or scoped) |
+| `SIG` | Inspect AST signatures and `[sha:]` | `SIG: path [sha:xxxxxxxx]` |
+| `READ` | Read file, range, `:line`, or `.py` `::Symbol` | `READ: path[:start-end] [sha:...]` |
+| `TEST` | Run tests or `ruff` (`--allow-test`) | `TEST: target` (`all`, `ruff`, path) |
+
 <<<<<<< REQUEST
-READ: путь/к/файлу[:start-end]
-SIG: путь/к/файлу
-GLOB: маска_или_путь
-GREP: regex [| путь]
-TEST: путь_к_тесту
+GLOB: pattern_or_dir
+GREP: regex [| path]
+SIG: path/to/file [sha:xxxxxxxx]
+READ: path/to/file[:start-end|:line|::Symbol] [sha:xxxxxxxx]
+TEST: path_or_target
 >>>>>>> END"""
 
 SEARCH_START_MARKER = "<<<<<<< SEARCH"

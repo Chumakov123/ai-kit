@@ -1983,8 +1983,8 @@ def _finalize_request_response(
     )
     if not budget_truncated:
         sections.append(
-            "> Для правок выдай FILE:/SEARCH/REPLACE (используя [sha:] из READ) "
-            "или WRITE:/CONTENT."
+            "> For edits, output FILE:/SEARCH/REPLACE (using [sha:] from READ) "
+            "or WRITE:/CONTENT."
         )
     sections.append(_format_manifest(manifest, truncated=has_incomplete))
     sections.append(EOF_MARKER)

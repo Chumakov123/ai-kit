@@ -40,7 +40,10 @@ def _make_py_project(tmp_path: Path) -> tuple[Path, Path]:
 
 
 def test_watch_ignores_outgoing_prompt():
-    prompt = "Ты Senior Android.\n\nПравила вывода:\n<<<<<<< SEARCH\nx\n=======\ny\n>>>>>>> REPLACE"
+    prompt = (
+        "You are a senior Android developer.\n\nOutput rules:\n"
+        f"{SEARCH_START_MARKER}\nx\n{BLOCK_SEP_MARKER}\ny\n{SEARCH_END_MARKER}"
+    )
     assert not is_patch_payload(prompt)
 
 
@@ -54,7 +57,7 @@ def test_watch_ignores_packer_and_repomix_payloads():
 def test_patch_modifying_prompt_marker_constant_is_not_ignored():
     s_mark = "<" * 7 + " SEARCH"
     e_mark = ">" * 7 + " REPLACE"
-    marker = "Правила " + "вывода:"
+    marker = "Output " + "rules:"
     patch = f'FILE: contracts.py\n{s_mark}\nPROMPT = "{marker}"\n=======\nPROMPT = "{marker}"\n{e_mark}'
     assert is_patch_payload(patch)
 
@@ -272,15 +275,26 @@ def test_watch_loop_auto_diff_syncs_last_hash_and_commit_marker_ignored(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     commit_out = (
-        "Напиши краткий commit message по стандарту Conventional Commits на основе этих изменений:\n\n"
-        "### Метаданные diff\n- **Ветка:** main\n\n### Diff\n```diff\n"
+        "Write a concise commit message following Conventional Commits based on these changes "
+        "(subject line only, plus 2-3 bullet points in the body if needed).\n\n"
+        "### Diff metadata\n- **Branch:** main\n\n### Diff\n```diff\n"
         "+FILE: sample.py\n+<<<<<<< SEARCH\n+x = 1\n+=======\n+x = 2\n+>>>>>>> REPLACE\n```"
+    )
+    commit_marker_only = (
+        "Write a concise commit message following Conventional Commits based on these changes.\n\n"
+        "FILE: sample.py\n<<<<<<< SEARCH\nx = 1\n=======\nx = 2\n>>>>>>> REPLACE"
+    )
+    legacy_commit = (
+        "Напиши краткий commit message по стандарту Conventional Commits:\n\n"
+        "FILE: sample.py\n<<<<<<< SEARCH\nx = 1\n=======\nx = 2\n>>>>>>> REPLACE"
     )
     fenced_diff_out = (
         "### Diff\n````diff\n+```python\n"
         "+FILE: sample.py\n+<<<<<<< SEARCH\n+x = 1\n+=======\n+x = 2\n+>>>>>>> REPLACE\n+```\n````"
     )
     assert not is_patch_payload(commit_out)
+    assert not is_patch_payload(commit_marker_only)
+    assert is_patch_payload(legacy_commit)
     assert not is_patch_payload(fenced_diff_out)
 
     patch = _write_block("w.txt", "hello", directive="NEW_FILE")

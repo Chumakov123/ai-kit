@@ -40,13 +40,13 @@ def test_build_python_meta_variants(tmp_path: Path) -> None:
     )
     meta = build_python_meta(tmp_path)
     assert meta == (
-        "Проект (python): requires-python >=3.11 | "
+        "Project (python): requires-python >=3.11 | "
         "deps: a>=1, b, c, d, e, f, +1 | "
         "tools: pytest, ruff (line-length=100, target-version=py311)"
     )
 
     pyproj.write_text('[project]\ndependencies = []\n', encoding="utf-8")
-    assert build_python_meta(tmp_path) == "Проект (python): deps: none"
+    assert build_python_meta(tmp_path) == "Project (python): deps: none"
 
     pyproj.write_text("not = [valid\n", encoding="utf-8")
     assert build_python_meta(tmp_path) == ""
@@ -81,7 +81,7 @@ def test_build_android_meta_and_dispatch(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     meta = build_android_meta(tmp_path)
-    assert meta == "Проект (android): minSdk=26 | compileSdk=35 | targetSdk=35 | kotlin=2.1.0"
+    assert meta == "Project (android): minSdk=26 | compileSdk=35 | targetSdk=35 | kotlin=2.1.0"
     assert build_project_meta(tmp_path, "android") == meta
     assert build_project_meta(tmp_path, "generic") == ""
 

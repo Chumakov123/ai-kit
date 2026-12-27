@@ -34,7 +34,7 @@ def test_safe_truncate_md_short_no_newline_and_fence() -> None:
 
     long_single_line = "x" * 200
     truncated = safe_truncate_md(long_single_line, 120)
-    assert "[обрезано по бюджету контекста]" in truncated
+    assert "[truncated to fit context budget]" in truncated
 
     fenced = "```kotlin\n" + ("val a = 1\n" * 30) + "```"
     cut = safe_truncate_md(fenced, 120)
@@ -42,7 +42,7 @@ def test_safe_truncate_md_short_no_newline_and_fence() -> None:
 
     closed = "```text\nline1\n```\n" + ("line2\n" * 30)
     cut_closed = safe_truncate_md(closed, 120)
-    assert "[обрезано по бюджету контекста]" in cut_closed
+    assert "[truncated to fit context budget]" in cut_closed
 
 
 def test_detect_ast_grep_variants(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -171,7 +171,7 @@ def test_build_enrichment_block_android_full_and_slim(
         lint_cli_out="",
     )
     assert "compileSdk=35" in slim_block
-    assert "Compose State-типы" not in slim_block
+    assert "Compose state types" not in slim_block
 
     full_block = build_enrichment_block(
         repo,
@@ -183,7 +183,7 @@ def test_build_enrichment_block_android_full_and_slim(
         mode="review",
         lint_cli_out="",
     )
-    assert "Compose State-типы из параметров" in full_block
+    assert "Compose state types from parameters" in full_block
     assert "data class UserUiState" in full_block
     assert "`app/src/main/kotlin/UserVm.kt` -> `app/src/test/kotlin/UserVmTest.kt`" in full_block
     assert "`submitOrder` callers:" in full_block
@@ -218,7 +218,7 @@ def test_build_enrichment_block_python_callers_lint_slim_and_generic(tmp_path: P
         lint_cli_out="",
     )
     assert "requires-python=>=3.11" in slim
-    assert "Список `tests/`" not in slim
+    assert "Tests list (`tests/`)" not in slim
 
     full = build_enrichment_block(
         repo,
@@ -257,7 +257,7 @@ def test_build_enrichment_block_python_callers_lint_slim_and_generic(tmp_path: P
         mode="review",
         lint_cli_out="lint warning",
     )
-    assert "Обогащение (Context)" in generic_lint
+    assert "Enrichment (Context)" in generic_lint
     assert "lint warning" in generic_lint
 
 
@@ -275,7 +275,7 @@ def test_build_enrichment_block_truncates_when_over_budget(tmp_path: Path) -> No
         lint_cli_out=long_lint,
     )
     assert len(block) <= 2600
-    assert "Статический анализ" in block
+    assert "Static analysis" in block
 
 
 def test_run_lint_hints_branches(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

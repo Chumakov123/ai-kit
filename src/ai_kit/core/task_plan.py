@@ -78,6 +78,7 @@ _CONSTRAINT_KEYWORDS = (
     "edge-case",
     "edge case",
     "требовани",
+    "requirement",
     "правил",
     "rules",
 )
@@ -404,17 +405,17 @@ def render_active_step(
 
     goal = _clip_text(plan.goal, max_goal_chars)
     if goal:
-        parts.append(f"## Цель\n{goal}")
+        parts.append(f"## Goal\n{goal}")
 
     constraints = _clip_text(plan.constraints, max_constraints_chars)
     if constraints:
-        parts.append(f"## Ограничения\n{constraints}")
+        parts.append(f"## Constraints\n{constraints}")
 
-    progress = f"Шаг {active.index} из {plan.total_steps}"
+    progress = f"Step {active.index} of {plan.total_steps}"
     if plan.completed_steps > 0 and plan.completed_steps != active.index - 1:
-        progress += f" (выполнено: {plan.completed_steps}/{plan.total_steps})"
-    parts.append(f"## Прогресс\n{progress}")
-    parts.append(f"## Активный шаг\n{active.raw_text}")
+        progress += f" (completed: {plan.completed_steps}/{plan.total_steps})"
+    parts.append(f"## Progress\n{progress}")
+    parts.append(f"## Active step\n{active.raw_text}")
 
     return "\n\n".join(parts)
 

@@ -120,34 +120,34 @@ def resolve_target(query: str, repo_root: Path, stack: StackKind) -> tuple[str |
 def _build_action_rules(meta: TestAnalysis) -> str:
     if meta.existing_test:
         patch_block = PATCH_BLOCK_INSTRUCTIONS.replace(
-            "путь/от/корня/репозитория [sha:xxxxxxxx]",
+            "path/from/repo/root [sha:xxxxxxxx]",
             f"{meta.existing_test} [sha:{meta.existing_test_sha}]",
         )
         return "\n".join([
             (
-                f"- Существующий тест уже приложен: `{meta.existing_test}` "
+                f"- Existing test is already attached: `{meta.existing_test}` "
                 f"[sha:{meta.existing_test_sha}]."
             ),
-            "- Дополни или обнови его без удаления актуальных проверок.",
-            "- Выдай ТОЛЬКО правки строго внутри ОДНОГО markdown-блока ```text:",
+            "- Extend or update it without removing relevant assertions.",
+            "- Output only edits strictly inside one ```text markdown block:",
             patch_block,
         ])
 
     write_block = WRITE_BLOCK_INSTRUCTIONS.replace(
-        "путь/от/корня/репозитория",
+        "path/from/repo/root",
         meta.expected_test_path,
     ).replace(
-        "полное содержимое нового файла",
-        "полное содержимое файла",
+        "full contents of the new file",
+        "full contents of the file",
     )
-    lines = [f"- Создай новый тестовый файл строго по пути `{meta.expected_test_path}`."]
+    lines = [f"- Create a new test file strictly at `{meta.expected_test_path}`."]
     if meta.sample_test:
         lines.append(
-            "- Повторяй стиль, именование, импорты и структуру эталонного теста "
+            "- Follow the style, naming, imports, and structure of reference test "
             f"`{meta.sample_test}`."
         )
     lines.extend([
-        "- Выдай ТОЛЬКО файл теста строго внутри ОДНОГО markdown-блока ```text:",
+        "- Output only the test file strictly inside one ```text markdown block:",
         write_block,
     ])
     return "\n".join(lines)
@@ -156,34 +156,35 @@ def _build_action_rules(meta: TestAnalysis) -> str:
 def _prompt_copy(meta: TestAnalysis) -> tuple[str, str, str]:
     if meta.lang == "python":
         intro = (
-            "Ты Senior Python-разработчик (pytest, stdlib, typing). "
-            f"Напиши надёжные unit-тесты для модуля `{meta.target}`."
+            "You are a senior Python developer (pytest, stdlib, typing). "
+            f"Write reliable unit tests for module `{meta.target}`."
         )
         behavior_rule = (
-            "- Проверяй реальное поведение: happy path, граничные случаи "
-            "(пустой ввод, ошибки ОС/subprocess, CRLF/кодировки, пути вне корня). "
-            "Используй tmp_path и monkeypatch вместо лишних моков."
+            "- Test real behavior: happy path, edge cases "
+            "(empty input, OS/subprocess errors, CRLF/encoding, paths outside root). "
+            "Prefer tmp_path and monkeypatch over unnecessary mocks."
         )
         bug_rule = (
-            "- Продакшен-код НЕ меняй. НИКОГДА не закрепляй баг тестом как норму: если найден баг, "
-            'пиши тест на правильное поведение с `@pytest.mark.xfail(reason="BUG: ...", '
-            'strict=True)` и кратко опиши баг ДО блока кода.'
+            "- Do not modify production code. Never lock in a bug as expected behavior: "
+            "if a bug is found, write a test for the correct behavior with "
+            '`@pytest.mark.xfail(reason="BUG: ...", strict=True)` '
+            "and briefly describe the bug before the code block."
         )
         return intro, behavior_rule, bug_rule
 
     intro = (
-        "Ты Senior Android-developer (Kotlin, Coroutines, Jetpack Compose). "
-        f"Напиши надёжные unit-тесты для целевого класса `{meta.target}`."
+        "You are a senior Android developer (Kotlin, Coroutines, Jetpack Compose). "
+        f"Write reliable unit tests for target class `{meta.target}`."
     )
     behavior_rule = (
-        "- Проверяй реальное поведение: happy path, граничные случаи, ошибки, гонки / отмену "
-        "корутин (CancellationException) и переходы состояния. "
-        "Избегай тавтологичных тестов и лишних моков."
+        "- Test real behavior: happy path, edge cases, errors, races / coroutine cancellation "
+        "(CancellationException), and state transitions. "
+        "Avoid tautological tests and unnecessary mocks."
     )
     bug_rule = (
-        "- Продакшен-код НЕ меняй. НИКОГДА не закрепляй баг тестом как норму: если найден баг, "
-        "опиши его отдельной строкой ДО блока кода и пометь тест на правильное поведение "
-        '`@Ignore("BUG: ...")`.'
+        "- Do not modify production code. Never lock in a bug as expected behavior: "
+        "if a bug is found, describe it on a separate line before the code block and mark "
+        'the test for the correct behavior with `@Ignore("BUG: ...")`.'
     )
     return intro, behavior_rule, bug_rule
 
@@ -194,8 +195,10 @@ def _build_prompt(meta: TestAnalysis) -> str:
     return (
         f"{intro}\n\n"
         f"{PROMPT_OUTPUT_MARKER}\n"
-        "- Используй ТОЛЬКО библиотеки из обнаруженного стека "
-        "(не выдумывай отсутствующие зависимости).\n"
+        "- Use only libraries from the detected stack "
+        "(do not invent missing dependencies).\n"
+        "- Respond to the user in Russian (explanations, questions, summaries); "
+        "keep code, paths, identifiers, and protocol blocks unchanged.\n"
         f"{behavior_rule}\n"
         f"{bug_rule}\n"
         f"{action_rules}\n"
@@ -286,16 +289,16 @@ def _print_dry_list(meta: TestAnalysis) -> None:
 
 
 def _build_meta_lines(meta: TestAnalysis) -> list[str]:
-    lines = [f"- **Целевой файл:** `{meta.target}`"]
+    lines = [f"- **Target file:** `{meta.target}`"]
     if meta.stack:
-        lines.append(f"- **Стек тестов проекта:** {', '.join(meta.stack)}")
+        lines.append(f"- **Project test stack:** {', '.join(meta.stack)}")
     if meta.helpers:
         lines.append(
-            "- **Найденные test helpers/rules (используй при необходимости):** "
+            "- **Detected test helpers/rules (use if needed):** "
             + " ".join(meta.helpers)
         )
     if meta.diff_note:
-        lines.append(f"- **Есть локальные изменения:** {meta.diff_note}")
+        lines.append(f"- **Local changes:** {meta.diff_note}")
     return lines
 
 
@@ -329,16 +332,16 @@ def _build_output(
         fence = "`" * 3
         lang_tag = "python" if meta.lang == "python" else "kotlin"
         sections.append(
-            "### Сигнатуры прямых зависимостей (без тел)\n"
+            "### Direct dependency signatures (no bodies)\n"
             f"{fence}{lang_tag}\n{meta.dep_snippets}\n{fence}"
         )
-    sections.append("### Метаданные тестов\n" + "\n".join(_build_meta_lines(meta)))
+    sections.append("### Test metadata\n" + "\n".join(_build_meta_lines(meta)))
     if not args.no_task:
         tc = read_current_task(repo_root, max_lines=40)
         if tc:
-            sections.append(f"### Контекст текущей задачи (.ai/current-task.md)\n{tc}")
+            sections.append(f"### Current task context (.ai/current-task.md)\n{tc}")
     if args.focus.strip():
-        sections.append(f"### Особый фокус\n{args.focus.strip()}")
+        sections.append(f"### Specific focus\n{args.focus.strip()}")
     return "\n\n".join(sections)
 
 

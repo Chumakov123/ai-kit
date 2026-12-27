@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+import re
+
 from ai_kit.core.contracts import (
+    PATCH_BLOCK_INSTRUCTIONS,
     PROMPT_OUTPUT_MARKER,
+    PROTOCOL_REQUEST_INSTRUCTIONS,
     REQUEST_RESPONSE_MARKER,
+    WATCH_IGNORE_MARKERS,
+    WRITE_BLOCK_INSTRUCTIONS,
     fence_for_text,
     is_outgoing_prompt,
     is_patch_payload,
@@ -106,6 +112,48 @@ def test_request_response_marker_uses_english_without_legacy_fallback() -> None:
     old_response = f"### Контекст по запросу (ai-kit)\n\n{request_block}"
     assert not is_outgoing_prompt(old_response)
     assert is_request_payload(old_response)
+
+
+def test_prompt_output_and_commit_markers_use_english_without_legacy_fallback() -> None:
+    assert PROMPT_OUTPUT_MARKER == "Output rules:"
+    assert "Write a concise commit message" in WATCH_IGNORE_MARKERS
+
+    write_block = "WRITE: a.py\n<<<<<<< CONTENT\nx = 1\n>>>>>>> END\n"
+    new_prompt = f"{PROMPT_OUTPUT_MARKER}\n\n{write_block}"
+    assert is_outgoing_prompt(new_prompt)
+    assert not is_patch_payload(new_prompt)
+
+    legacy_prompt = f"Правила вывода:\n\n{write_block}"
+    assert not is_outgoing_prompt(legacy_prompt)
+    assert is_patch_payload(legacy_prompt)
+
+    assert is_outgoing_prompt("Write a concise commit message for this diff.")
+    assert not is_outgoing_prompt("Напиши краткий commit message")
+
+
+def test_protocol_instructions_are_english_and_include_tool_table_and_scope_rule() -> None:
+    cyrillic_re = re.compile(r"[а-яА-ЯёЁ]")
+    for text in (
+        PROMPT_OUTPUT_MARKER,
+        PATCH_BLOCK_INSTRUCTIONS,
+        WRITE_BLOCK_INSTRUCTIONS,
+        PROTOCOL_REQUEST_INSTRUCTIONS,
+        *WATCH_IGNORE_MARKERS,
+    ):
+        assert not cyrillic_re.search(text)
+
+    assert "FILE: path/from/repo/root [sha:xxxxxxxx]" in PATCH_BLOCK_INSTRUCTIONS
+    assert "WRITE: path/from/repo/root" in WRITE_BLOCK_INSTRUCTIONS
+    assert "| Tool | Purpose | Syntax |" in PROTOCOL_REQUEST_INSTRUCTIONS
+    for tool in ("`GLOB`", "`GREP`", "`SIG`", "`READ`", "`TEST`"):
+        assert tool in PROTOCOL_REQUEST_INSTRUCTIONS
+    assert "::Symbol" in PROTOCOL_REQUEST_INSTRUCTIONS
+    assert "contradictions" in PROTOCOL_REQUEST_INSTRUCTIONS
+    assert "Russian" in PROTOCOL_REQUEST_INSTRUCTIONS
+
+    prompt_with_request_guide = f"{PROMPT_OUTPUT_MARKER}\n\n{PROTOCOL_REQUEST_INSTRUCTIONS}"
+    assert is_outgoing_prompt(prompt_with_request_guide)
+    assert not is_request_payload(prompt_with_request_guide)
 
 
 def test_fence_helpers_and_dynamic_diff_ignore_marker() -> None:

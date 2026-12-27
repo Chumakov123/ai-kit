@@ -56,10 +56,12 @@ def test_plan_write_example_is_valid_checklist_for_task_plan() -> None:
 def test_plan_prompt_requires_atomic_checklist_steps(stack: str, fast: bool) -> None:
     prompt = builtin_prompt("plan", stack, fast=fast)  # type: ignore[arg-type]
     assert PLAN_WRITE_EXAMPLE in prompt
-    assert "шаги-чеклист" in prompt
-    assert "1–3 файла" in prompt
-    assert "явные пути файлов" in prompt
-    assert "ключевые символы" in prompt
+    assert "checklist steps" in prompt
+    assert "1–3 files" in prompt
+    assert "explicit file paths" in prompt
+    assert "key symbols" in prompt
+    assert "Respond to the user in Russian" in prompt
+    assert "tests/" in prompt
     assert f"{PLAN_WRITE_EXAMPLE}\n\n{PROTOCOL_REQUEST_INSTRUCTIONS}" in prompt
 
 
@@ -81,21 +83,22 @@ def test_code_prompt_focuses_on_active_step_without_self_refine(
     assert PATCH_BLOCK_INSTRUCTIONS in prompt
     assert WRITE_BLOCK_INSTRUCTIONS in prompt
     assert PROTOCOL_REQUEST_INSTRUCTIONS in prompt
+    assert "Respond to the user in Russian" in prompt
 
     # Key constraints appear at both edges of the prompt.
     lines = [ln for ln in prompt.splitlines() if ln.strip()]
     head = "\n".join(lines[:4]).lower()
     tail = lines[-1].lower()
     for edge in (head, tail):
-        assert "один активный шаг" in edge
-        assert "посторонних файлов" in edge or "посторонние файлы" in edge
-        assert "переиспользуй существующие хелперы" in edge
+        assert "one active step" in edge
+        assert "unrelated files" in edge
+        assert "reuse existing helpers" in edge
 
     # No Self-Refine instructions without running tests.
     lower = prompt.lower()
     assert "self-refine" not in lower
-    assert "перечитай свой патч" not in lower
-    assert "проверь свой ответ" not in lower
+    assert "re-read your patch" not in lower
+    assert "review your answer" not in lower
 
 
 def _write(path: Path, text: str) -> Path:
@@ -242,7 +245,7 @@ def test_ctx_code_autofocuses_active_step_deps_symbols_and_order(
     assert "## File: src/demo/done_mod.py" not in out
     assert "## File: src/demo/future_mod.py" not in out
     assert "## File: src/demo/dep_mod.py" not in out
-    before_task = out.split("### Текущая задача (.ai/current-task.md)", 1)[0]
+    before_task = out.split("### Current task (.ai/current-task.md)", 1)[0]
     assert "evil_link.py" not in before_task
     assert "outside_secret.py" not in before_task
     assert "example.com" not in before_task
@@ -252,7 +255,7 @@ def test_ctx_code_autofocuses_active_step_deps_symbols_and_order(
     assert "example.com" not in err
 
     # 1-hop dependency signature & explicit private backtick identifier lookup.
-    assert "### Зависимости и символы активного шага" in out
+    assert "### Active step dependencies and symbols" in out
     assert "#### `src/demo/dep_mod.py` (1-hop)" in out
     assert "def public_helper(x: int) -> int: ..." in out
     assert "`_private_target` (`src/demo/extra_mod.py:1`)" in out
@@ -260,31 +263,31 @@ def test_ctx_code_autofocuses_active_step_deps_symbols_and_order(
     assert "- `public_helper`" not in out
 
     # New files listed separately.
-    assert "### Новые файлы шага (WRITE)" in out
+    assert "### New files for this step (WRITE)" in out
     assert "- `src/demo/new_mod.py`" in out
     assert "- `tests/test_new_mod.py`" in out
 
     # Compact Python metadata.
-    assert "### Метаданные проекта" in out
+    assert "### Project metadata" in out
     assert (
-        "Проект (python): requires-python >=3.11 | deps: none "
+        "Project (python): requires-python >=3.11 | deps: none "
         "| tools: pytest, ruff (line-length=100, target-version=py311)"
     ) in out
 
     # Only active step + progress in task block (no completed/future step text).
-    assert "Шаг 2 из 3" in out
+    assert "Step 2 of 3" in out
     assert "Шаг 1: Готово" not in out
     assert "Шаг 3: Будущий" not in out
 
-    # Section ordering: prompt -> code -> metadata -> active step -> request.
+    # Section ordering: prompt -> metadata -> code -> deps -> new -> active step -> request.
     idx_prompt = out.index(PROMPT_OUTPUT_MARKER)
+    idx_meta = out.index("### Project metadata")
     idx_code = out.index("## File: src/demo/active_mod.py")
-    idx_deps = out.index("### Зависимости и символы активного шага")
-    idx_meta = out.index("### Метаданные проекта")
-    idx_new = out.index("### Новые файлы шага (WRITE)")
-    idx_task = out.index("### Текущая задача (.ai/current-task.md)")
-    idx_req = out.index("### Запрос\nСделай шаг")
-    assert idx_prompt < idx_code < idx_deps < idx_meta < idx_new < idx_task < idx_req
+    idx_deps = out.index("### Active step dependencies and symbols")
+    idx_new = out.index("### New files for this step (WRITE)")
+    idx_task = out.index("### Current task (.ai/current-task.md)")
+    idx_req = out.index("### User request\nСделай шаг")
+    assert idx_prompt < idx_meta < idx_code < idx_deps < idx_new < idx_task < idx_req
 
 
 def test_ctx_code_explicit_paths_keep_priority_and_include_active_step(
@@ -302,9 +305,9 @@ def test_ctx_code_explicit_paths_keep_priority_and_include_active_step(
     assert rc == 0
     assert "## File: src/demo/explicit_mod.py" in out
     assert "## File: src/demo/active_mod.py" not in out
-    assert "### Зависимости и символы активного шага" not in out
-    assert "### Метаданные проекта" in out
-    assert "Шаг 2 из 3" in out
+    assert "### Active step dependencies and symbols" not in out
+    assert "### Project metadata" in out
+    assert "Step 2 of 3" in out
     assert "Шаг 1: Готово" not in out
     assert "Шаг 3: Будущий" not in out
 
@@ -325,7 +328,7 @@ def test_ctx_code_only_new_files_in_active_step(
     rc, out, err = _run_ctx(monkeypatch, capsys, tmp_path, ["code", "--stdout"])
     assert rc == 0
     assert "Новые файлы шага" in err
-    assert "### Новые файлы шага (WRITE)" in out
+    assert "### New files for this step (WRITE)" in out
     assert "- `src/demo/brand_new.py`" in out
     assert "`_seed_helper` (`src/demo/helpers.py:1`)" in out
     assert "## File:" not in out
@@ -345,7 +348,7 @@ def test_ctx_code_no_task_ignores_active_plan(
     )
     assert rc == 0
     assert "## File: src/demo/explicit_mod.py" in out
-    assert "### Текущая задача (.ai/current-task.md)" not in out
+    assert "### Current task (.ai/current-task.md)" not in out
 
     rc_no_paths, out_no_paths, err_no_paths = _run_ctx(
         monkeypatch,
@@ -411,7 +414,7 @@ line-length = 88
         encoding="utf-8",
     )
     assert build_project_meta(tmp_path, "python") == (
-        "Проект (python): requires-python >=3.12 | deps: click>=8.1, httpx>=0.27 | tools: ruff (line-length=88)"
+        "Project (python): requires-python >=3.12 | deps: click>=8.1, httpx>=0.27 | tools: ruff (line-length=88)"
     )
 
     # Android config with gradle + libs.versions.toml.
@@ -433,13 +436,13 @@ android {
         '[versions]\nkotlin = "2.0.21"\n',
     )
     assert build_project_meta(android_dir, "android") == (
-        "Проект (android): minSdk=26 | compileSdk=35 | targetSdk=35 | kotlin=2.0.21"
+        "Project (android): minSdk=26 | compileSdk=35 | targetSdk=35 | kotlin=2.0.21"
     )
 
     # Android with broken catalog still skips error gracefully.
     _write(android_dir / "gradle/libs.versions.toml", "[versions\nbroken")
     assert build_project_meta(android_dir, "android") == (
-        "Проект (android): minSdk=26 | compileSdk=35 | targetSdk=35"
+        "Project (android): minSdk=26 | compileSdk=35 | targetSdk=35"
     )
 
 

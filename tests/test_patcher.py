@@ -430,7 +430,7 @@ def test_apply_mixed_request_and_watch_prompt_and_missing_header(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ):
     prompt = (
-        "Ты Senior Python.\nПравила вывода:\n"
+        "You are a Senior Python developer.\nOutput rules:\n"
         f"{SEARCH_START_MARKER}\nx\n{BLOCK_SEP_MARKER}\ny\n{SEARCH_END_MARKER}\n"
     )
     assert apply_patch_text(prompt, tmp_path, mode="watch") == 2

@@ -257,7 +257,7 @@ def test_format_sha_block_formats_existing_files_and_skips_missing(tmp_path: Pat
     sha_c = git_repo.norm_sha8("beta\ngamma\n")
 
     assert block == (
-        "### Контрольные SHA (для ai-apply)\n"
+        "### Control SHAs (for ai-apply)\n"
         f"- `a.txt` `[sha:{sha_a}]`\n"
         f"- `b/c.txt` `[sha:{sha_c}]`"
     )

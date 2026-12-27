@@ -48,33 +48,38 @@ from ai_kit.core.task_plan import (
 MODES = ("map", "plan", "code", "test", "audit")
 CompressStatus = Literal["full", "partial", "compress"]
 _COMPRESSED_MARKER = "⋮----"
-_COMPRESSED_LEGEND = "> Код сжат (⋮---- = скрытое тело). Для полного файла: READ: путь"
+_COMPRESSED_LEGEND = "> Compressed code (⋮---- = hidden body). For full file: READ: path"
 _PY_COMPRESSED_LEGEND = (
-    "> Код сжат (AST-скелет Python с [Lstart-Lend] и `...`). Для полного файла: READ: путь"
+    "> Compressed code (Python AST skeleton with [Lstart-Lend] and `...`). "
+    "For full file: READ: path"
 )
 _MIXED_COMPRESSED_LEGEND = (
-    "> Код сжат (⋮---- = скрытое тело; AST-скелет Python с [Lstart-Lend] и `...`). "
-    "Для полного файла: READ: путь"
+    "> Compressed code (⋮---- = hidden body; Python AST skeleton with [Lstart-Lend] and `...`). "
+    "For full file: READ: path"
 )
 _COMPRESSED_LEGENDS = (
     _COMPRESSED_LEGEND,
     _PY_COMPRESSED_LEGEND,
     _MIXED_COMPRESSED_LEGEND,
 )
+_REPLY_IN_RUSSIAN_RULE = (
+    "- Respond to the user in Russian (explanations, questions, summaries); "
+    "keep code, paths, identifiers, and protocol blocks unchanged."
+)
 FZF_PREVIEW = 'bat --style=numbers --color=always --line-range :120 {} 2>/dev/null || sed -n "1,120p" {}'
 
 PLAN_WRITE_EXAMPLE = "\n".join([
     "WRITE" + ": .ai/current-task.md",
     "<<<<<<< " + "CONTENT",
-    "# Задача: ...",
+    "# Task: ...",
     "",
-    "## Цель",
+    "## Goal",
     "...",
     "",
-    "## Ограничения и edge-cases",
+    "## Constraints and edge cases",
     "- ...",
     "",
-    "## Шаги (вертикальные срезы)",
+    "## Steps (vertical slices)",
     "- [ ] Шаг 1: <атомарное изменение, 1–3 файла> (`путь/к/файлу`, `key_symbol`)",
     "  - Что изменить и как проверить (тест/критерий готовности).",
     "- [ ] Шаг 2: <следующий срез, 1–3 файла> (`путь/к/другому_файлу`, `other_symbol`)",
@@ -88,43 +93,43 @@ def _stack_prompt_profile(
 ) -> tuple[str, str, str, str, str, str, list[str]]:
     if stack == "python":
         return (
-            "Ты Senior Python-архитектор (Python 3.11+, CLI, stdlib, pytest, ruff).",
-            "Ты Senior Python-разработчик (CLI, stdlib, pytest, ruff).",
-            "пустой ввод, кодировки, Windows/CRLF, пути вне корня, отсутствие внешних CLI-утилит",
-            "Учитывай обработку ошибок, кросс-платформенность путей/подпроцессов, типы и совместимость CLI-флагов.",
-            "путь/от/корня/репозитория/tests/test_foo.py",
+            "You are a senior Python architect (Python 3.11+, CLI, stdlib, pytest, ruff).",
+            "You are a senior Python developer (CLI, stdlib, pytest, ruff).",
+            "empty input, encodings, Windows/CRLF, paths outside root, missing external CLI tools",
+            "Preserve error handling, cross-platform paths/subprocesses, typing, and CLI flag compatibility.",
+            "path/from/repo/root/tests/test_foo.py",
             "ruff/mypy",
             [
-                "  1. Логические баги, гонки, утечки ресурсов/файловых дескрипторов, зависания subprocess.",
-                "  2. Граничные случаи: пустой stdin, невалидный UTF-8, пути с пробелами, traversal за пределы корня.",
-                "  3. Безопасность: shell=True / инъекции в команды, утечки секретов, несоответствие контрактов CLI.",
+                "  1. Logic bugs, races, resource/file-descriptor leaks, subprocess hangs.",
+                "  2. Edge cases: empty stdin, invalid UTF-8, paths with spaces, traversal outside root.",
+                "  3. Security: shell=True / command injection, secret leaks, CLI contract mismatches.",
             ],
         )
     if stack == "generic":
         return (
-            "Ты Senior software architect.",
-            "Ты Senior software engineer.",
-            "граничные случаи, совместимость, обработка ошибок, производительность",
-            "Учитывай обработку ошибок, граничные случаи, читаемость и обратную совместимость.",
-            "путь/от/корня/репозитория/tests/test_foo",
-            "линтер",
+            "You are a senior software architect.",
+            "You are a senior software engineer.",
+            "edge cases, compatibility, error handling, performance",
+            "Preserve error handling, edge cases, readability, and backward compatibility.",
+            "path/from/repo/root/tests/test_foo",
+            "linter",
             [
-                "  1. Логические баги, гонки, утечки ресурсов и граничные случаи.",
-                "  2. Безопасность, обработка ошибок и несоответствие контрактов.",
-                "  3. Архитектурные узкие места и регрессии.",
+                "  1. Logic bugs, races, resource leaks, and edge cases.",
+                "  2. Security, error handling, and contract mismatches.",
+                "  3. Architectural bottlenecks and regressions.",
             ],
         )
     return (
-        "Ты Senior Android-архитектор (Kotlin, Jetpack Compose, Coroutines).",
-        "Ты Senior Android-developer (Kotlin, Jetpack Compose, Coroutines).",
-        "rotation / process death / offline / minSdk / ошибки сети",
-        "Учитывай Coroutines/Lifecycle (CancellationException, Main-safety, lifecycle-aware Flow), стабильность Compose-состояния и minSdk.",
-        "путь/от/корня/репозитория/src/test/.../FooTest.kt",
+        "You are a senior Android architect (Kotlin, Jetpack Compose, Coroutines).",
+        "You are a senior Android developer (Kotlin, Jetpack Compose, Coroutines).",
+        "rotation / process death / offline / minSdk / network errors",
+        "Account for Coroutines/Lifecycle (CancellationException, main-safety, lifecycle-aware Flow), Compose state stability, and minSdk.",
+        "path/from/repo/root/src/test/.../FooTest.kt",
         "ktlint/detekt",
         [
-            "  1. Утечки памяти / CoroutineScope / CancellationException / race conditions / process death.",
-            "  2. Jetpack Compose: лишние рекомпозиции, нестабильные параметры/лямбды, сайд-эффекты вне *Effect.",
-            "  3. Безопасность и конфиг: exported-компоненты, секреты, небезопасные WebView/Intent, ошибки Gradle / ProGuard / minSdk.",
+            "  1. Memory leaks / CoroutineScope / CancellationException / race conditions / process death.",
+            "  2. Jetpack Compose: unnecessary recompositions, unstable params/lambdas, side effects outside *Effect.",
+            "  3. Security and config: exported components, secrets, unsafe WebView/Intent, Gradle / ProGuard / minSdk issues.",
         ],
     )
 
@@ -132,24 +137,28 @@ def _stack_prompt_profile(
 def _render_plan_prompt(architect: str, plan_edges: str, *, fast: bool) -> str:
     if fast:
         return "\n".join([
-            f"{architect} Помоги спроектировать изменение/фичу на основе кода ниже.",
+            f"{architect} Design the requested change or feature based on the code below.",
             "",
             PROMPT_OUTPUT_MARKER,
-            "- КОД И ПАТЧИ НА ЭТОМ ЭТАПЕ НЕ ПИШИ.",
-            "- Не задавай вопросов — прими разумные дефолты для очевидных деталей.",
-            "- Сразу выдай ТОЛЬКО компактное ТЗ и атомарные шаги-чеклист (1–3 файла на шаг, явные пути файлов и ключевые символы в заголовке/теле шага) внутри ОДНОГО блока ```text (или ````text, если внутри есть ```) в формате:",
+            _REPLY_IN_RUSSIAN_RULE,
+            "- Do not write production code or patches in this step.",
+            "- Do not read full files under `tests/` during planning; use `SIG` or `GREP` if test layout matters.",
+            "- Do not ask questions; assume reasonable defaults for obvious details.",
+            "- Immediately output only a concise spec and atomic checklist steps (1–3 files per step, explicit file paths, and key symbols in each step title/body) inside one ```text block (or ````text if it contains ```) using this format:",
             PLAN_WRITE_EXAMPLE,
             "",
             PROTOCOL_REQUEST_INSTRUCTIONS,
         ])
     return "\n".join([
-        f"{architect} Помоги спроектировать изменение/фичу на основе кода ниже.",
+        f"{architect} Design the requested change or feature based on the code below.",
         "",
         PROMPT_OUTPUT_MARKER,
-        "- КОД И ПАТЧИ НА ЭТОМ ЭТАПЕ НЕ ПИШИ.",
-        "- Кратко перечисли ключевые факты о текущем коде (только то, что видно в контексте).",
-        f"- Предложи разумные дефолты (учитывая: {plan_edges}). Задавай до 3 вопросов ТОЛЬКО при реальной неоднозначности; если всё очевидно — напиши «Если дефолты ок — ответь save».",
-        '- Когда пользователь ответит и напишет "save", выдай ТОЛЬКО компактное ТЗ и атомарные шаги-чеклист (1–3 файла на шаг, явные пути файлов и ключевые символы в заголовке/теле шага) внутри ОДНОГО блока ```text (или ````text, если внутри есть ```) в формате:',
+        _REPLY_IN_RUSSIAN_RULE,
+        "- Do not write production code or patches in this step.",
+        "- Do not read full files under `tests/` during planning; use `SIG` or `GREP` if test layout matters.",
+        "- Briefly list key facts about the current code (only what is visible in context).",
+        f"- Propose reasonable defaults (considering: {plan_edges}). Ask up to 3 questions only for genuine ambiguity; if everything is clear, write 'Если дефолты ок — ответь save'.",
+        '- When the user replies with "save", output only a concise spec and atomic checklist steps (1–3 files per step, explicit file paths, and key symbols in each step title/body) inside one ```text block (or ````text if it contains ```) using this format:',
         PLAN_WRITE_EXAMPLE,
         "",
         PROTOCOL_REQUEST_INSTRUCTIONS,
@@ -163,16 +172,17 @@ def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = Fals
 
     if mode == "map":
         return "\n".join([
-            f"{architect} Проанализируй код ниже.",
+            f"{architect} Analyze the code below.",
             "",
             PROMPT_OUTPUT_MARKER,
-            "- КОД И ПАТЧИ НЕ ПИШИ.",
-            "- Опиши кратко и по фактам (без воды):",
-            "  1. Точки входа и основные компоненты / слои.",
-            "  2. Поток данных и управление состоянием.",
-            "  3. Ключевые контракты, связки и зависимости.",
-            "  4. Ограничения, скрытые риски или неочевидные места («куда смотреть, если нужно поменять X»).",
-            "- Ссылайся на конкретные пути файлов и имена классов/функций. Не додумывай то, чего нет в контексте.",
+            _REPLY_IN_RUSSIAN_RULE,
+            "- Do not write code or patches.",
+            "- Summarize concisely from facts only:",
+            "  1. Entry points and main components / layers.",
+            "  2. Data flow and state management.",
+            "  3. Key contracts, links, and dependencies.",
+            "  4. Constraints, hidden risks, or non-obvious places (where to look to change X).",
+            "- Cite exact file paths and class/function names. Do not guess anything absent from context.",
             "",
             PROTOCOL_REQUEST_INSTRUCTIONS,
         ])
@@ -182,41 +192,43 @@ def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = Fals
 
     if mode == "code":
         return "\n".join([
-            f"{developer} Реализуй ТОЛЬКО один активный шаг из блока «Текущая задача» (если он приложен) либо запрошенную задачу строго по контексту.",
+            f"{developer} Implement only one active step from the task block (if attached) or the requested task strictly from context.",
             "",
             PROMPT_OUTPUT_MARKER,
-            "- Строгий скоуп: не читай и не правь посторонние файлы вне текущего шага; не забегай на будущие шаги.",
-            "- Переиспользуй существующие хелперы, контракты и утилиты из контекста вместо дублирования логики.",
-            "- Не переписывай файлы целиком без необходимости; соблюдай существующий стиль и архитектуру проекта.",
+            "- Strict scope: do not read or edit unrelated files outside the current step; do not jump ahead to future steps.",
+            "- Reuse existing helpers, contracts, and utilities from context instead of duplicating logic.",
+            _REPLY_IN_RUSSIAN_RULE,
+            "- Do not rewrite whole files unnecessarily; follow the repository's style and architecture.",
             f"- {code_checks}",
-            "- Выдай ТОЛЬКО правки (без длинных вступлений) строго внутри ОДНОГО markdown-блока ```text (или ````text, если внутри патча есть ```):",
-            "  - Для изменения существующих файлов (поле [sha:...] копируй, только если оно указано в метаданных):",
+            "- Output only edits (no long preamble) strictly inside one ```text markdown block (or ````text if the patch contains ```):",
+            "  - For editing existing files (copy [sha:...] only if shown in metadata):",
             PATCH_BLOCK_INSTRUCTIONS,
-            "  - Для создания НОВЫХ файлов:",
+            "  - For creating new files:",
             WRITE_BLOCK_INSTRUCTIONS,
             "",
             PROTOCOL_REQUEST_INSTRUCTIONS,
             "",
-            "Ключевые ограничения: строго один активный шаг, без чтения и правок посторонних файлов, переиспользуй существующие хелперы из контекста, ответ — только один блок правок или REQUEST.",
+            "Key constraints: one active step only, do not read or edit unrelated files, reuse existing helpers from context, reply with one edit block or one REQUEST block; respond to the user in Russian.",
         ])
 
     if mode == "test":
-        write_test_ex = WRITE_BLOCK_INSTRUCTIONS.replace("путь/от/корня/репозитория", test_sample_path).replace(
-            "полное содержимое нового файла", "полное содержимое файла"
+        write_test_ex = WRITE_BLOCK_INSTRUCTIONS.replace("path/from/repo/root", test_sample_path).replace(
+            "full contents of the new file", "full contents of the test file"
         )
-        patch_test_ex = PATCH_BLOCK_INSTRUCTIONS.replace("путь/от/корня/репозитория", test_sample_path).replace(
-            "точный уникальный фрагмент старого кода", "точный уникальный фрагмент"
+        patch_test_ex = PATCH_BLOCK_INSTRUCTIONS.replace("path/from/repo/root", test_sample_path).replace(
+            "exact unique snippet of existing code", "exact unique snippet"
         )
         return "\n".join([
-            f"{developer} Напиши надёжные unit-тесты для целевого кода, строго повторяя стиль, фреймворки и конвенции соседних тестов из контекста.",
+            f"{developer} Write reliable unit tests for the target code, strictly matching the style, frameworks, and conventions of neighboring tests in context.",
             "",
             PROMPT_OUTPUT_MARKER,
-            "- Проверяй реальное поведение: happy path, граничные случаи, ошибки и переходы состояния. Не пиши тавтологичные тесты ради покрытия.",
-            "- Не меняй продакшен-код без явной просьбы.",
-            "- Выдай ТОЛЬКО файлы тестов внутри ОДНОГО markdown-блока ```text (или ````text, если внутри кода есть ```):",
-            "  - Для нового тестового файла:",
+            _REPLY_IN_RUSSIAN_RULE,
+            "- Verify real behavior: happy path, edge cases, errors, and state transitions. Do not write tautological tests just for coverage.",
+            "- Do not modify production code unless explicitly asked.",
+            "- Output only test files inside one ```text markdown block (or ````text if the code contains ```):",
+            "  - For a new test file:",
             write_test_ex,
-            "  - Для дополнения существующего теста:",
+            "  - For updating an existing test:",
             patch_test_ex,
             "",
             PROTOCOL_REQUEST_INSTRUCTIONS,
@@ -224,15 +236,16 @@ def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = Fals
 
     # audit
     return "\n".join([
-        f"{developer} Проведи аудит безопасности, производительности и надёжности кода ниже.",
+        f"{developer} Audit the code below for security, performance, and reliability issues.",
         "",
         PROMPT_OUTPUT_MARKER,
-        f"- НЕ комментируй форматирование, отступы, порядок импортов и вкусовщину (это проверяет {lint_name}).",
-        "- Confidence Gate: указывай проблему ТОЛЬКО если уверен (80%+) и есть конкретный сценарий отказа/утечки/просадки.",
-        "- Фокус:",
+        _REPLY_IN_RUSSIAN_RULE,
+        f"- Do not comment on formatting, indentation, import order, or style preferences ({lint_name} checks those).",
+        "- Confidence gate: report an issue only when confidence is 80%+ and there is a concrete failure, leak, or regression scenario.",
+        "- Focus:",
         *audit_focus,
-        "- Формат: #N [CRITICAL|HIGH|MEDIUM] path:symbol + сценарий отказа и краткое решение.",
-        '- Патчи НЕ пиши до команды "fix ..." (по ней выдай только FILE:/SEARCH/REPLACE внутри одного блока ```text или ````text, если внутри есть ```).',
+        "- Format: #N [CRITICAL|HIGH|MEDIUM] path:symbol + failure scenario and brief fix.",
+        '- Do not write patches until asked with "fix ..." (then output only FILE:/SEARCH/REPLACE inside one ```text block, or ````text if it contains ```).',
         "",
         PROTOCOL_REQUEST_INSTRUCTIONS,
     ])
@@ -1022,7 +1035,7 @@ def _handle_code_mode(
         )
         if selection.step_new_files:
             new_lines = "\n".join(f"- `{p}`" for p in selection.step_new_files)
-            new_files_block = f"### Новые файлы шага (WRITE)\n{new_lines}"
+            new_files_block = f"### New files for this step (WRITE)\n{new_lines}"
     meta_line = build_project_meta(repo_root, stack, ignore_pattern=ignore_pattern)
     return _ModeExtras(
         deps_block=deps_block,
@@ -1030,7 +1043,7 @@ def _handle_code_mode(
         sha_block=_build_sha_block(
             repo_root, selection.stdin_files, compress_status=compress_status
         ),
-        project_meta_block=f"### Метаданные проекта\n{meta_line}" if meta_line else "",
+        project_meta_block=f"### Project metadata\n{meta_line}" if meta_line else "",
     )
 
 
@@ -1100,7 +1113,7 @@ def _fetch_docs_block(
         doc_raw = ""
     if doc_raw:
         return (
-            f"### Актуальная документация (Context7: {' '.join(doc_libs)})\n"
+            f"### Documentation (Context7: {' '.join(doc_libs)})\n"
             f"{doc_raw[:6000]}"
         )
     print("⚠️  ctx7 не вернул документацию — продолжаю без неё.", file=sys.stderr)
@@ -1141,9 +1154,9 @@ def _build_task_file_block(
             max_goal_chars=400,
             max_constraints_chars=600,
         )
-        return f"### Текущая задача (.ai/current-task.md)\n{rendered}" if rendered else ""
+        return f"### Current task (.ai/current-task.md)\n{rendered}" if rendered else ""
     tc = read_current_task(repo_root, errors="replace")
-    return f"### Текущая задача (.ai/current-task.md)\n{tc}" if tc else ""
+    return f"### Current task (.ai/current-task.md)\n{tc}" if tc else ""
 
 
 def _assemble_output(
@@ -1157,14 +1170,14 @@ def _assemble_output(
 ) -> str:
     raw_sections = [
         prompt,
+        extras.project_meta_block,
+        docs_block,
         packed,
         extras.deps_block,
-        docs_block,
         extras.sha_block,
-        extras.project_meta_block,
         extras.new_files_block,
         task_file_block,
-        f"### Запрос\n{task_query}" if task_query else "",
+        f"### User request\n{task_query}" if task_query else "",
     ]
     return "\n\n".join(s for s in raw_sections if s)
 

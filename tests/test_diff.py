@@ -41,7 +41,7 @@ def test_safe_truncate_md_closes_open_fence():
     text = "```kotlin\n" + ("val x = 1\n" * 40) + "```"
     truncated = safe_truncate_md(text, 120)
     assert truncated.count("```") % 2 == 0
-    assert "[обрезано" in truncated
+    assert "[truncated" in truncated
 
 
 def test_build_intent_block_reads_ticket_and_task(tmp_path: Path):
@@ -95,9 +95,9 @@ def test_build_enrichment_block_python_paired_tests_and_tests_list(tmp_path: Pat
         mode="review",
         lint_cli_out="",
     )
-    assert "`src/alpha.py` -> `tests/test_alpha.py` (НЕ затронут в diff)" in block
-    assert "`src/beta.py`: нет `test_beta.py`" in block
-    assert "**Список `tests/`:**" in block
+    assert "`src/alpha.py` -> `tests/test_alpha.py` (not touched in diff)" in block
+    assert "`src/beta.py`: missing `test_beta.py`" in block
+    assert "**Tests list (`tests/`):**" in block
     assert "`tests/test_alpha.py`" in block
     assert "`tests/test_helpers.py`" in block
     assert "__init__.py" not in block
@@ -114,7 +114,7 @@ def test_build_enrichment_block_python_paired_tests_and_tests_list(tmp_path: Pat
         mode="review",
         lint_cli_out="",
     )
-    assert "Список `tests/`" not in block_no_tests
+    assert "Tests list (`tests/`)" not in block_no_tests
 
 
 def test_build_enrichment_block_android_paired_tests_pattern(tmp_path: Path):
@@ -136,7 +136,7 @@ def test_build_enrichment_block_android_paired_tests_pattern(tmp_path: Path):
         mode="review",
         lint_cli_out="",
     )
-    assert "`app/src/main/kotlin/LoginVm.kt` -> `app/src/test/kotlin/LoginVmTestCases.kt` (НЕ затронут в diff)" in block
+    assert "`app/src/main/kotlin/LoginVm.kt` -> `app/src/test/kotlin/LoginVmTestCases.kt` (not touched in diff)" in block
 
 
 def test_diff_untracked_empty_repo_crlf_binary_symlink_and_secrets(
@@ -174,7 +174,7 @@ def test_diff_untracked_empty_repo_crlf_binary_symlink_and_secrets(
     assert "blob.bin" not in out
     assert "bad_utf8.txt" not in out
     assert "escape.py" not in out
-    assert "Untracked файлы (не в diff)" not in out
+    assert "Untracked files (not in diff)" not in out
 
     # Index must NOT be mutated by git add -N
     status = subprocess.run(
@@ -261,11 +261,12 @@ def test_diff_modes_flags_and_prompt_variants(tmp_path: Path, monkeypatch, capsy
     assert main(["--stdout", "--commit"]) == 0
     out_commit = capsys.readouterr().out
     assert "Conventional Commits" in out_commit
+    assert "Write a concise commit message" in out_commit
 
     assert main(["--stdout", "--staged", "--agent", "--whole-fn", "--slim", "--no-prompt"]) == 0
     out_agent = capsys.readouterr().out
-    assert "### Метаданные diff" in out_agent
-    assert "Напоминание:" not in out_agent
+    assert "### Diff metadata" in out_agent
+    assert "Reminder:" not in out_agent
 
     assert (
         main(
@@ -283,15 +284,21 @@ def test_diff_modes_flags_and_prompt_variants(tmp_path: Path, monkeypatch, capsy
     )
     out_review = capsys.readouterr().out
     assert "Check return value" in out_review
-    assert "учитывай «Намерение»" in out_review
+    assert "Account for the `Intent` section" in out_review
+    assert "Reminder: confidence gate 80%+" in out_review
+    assert out_review.index("### Intent") < out_review.index("### Diff metadata")
+    assert out_review.index("### Diff metadata") < out_review.index("### Enrichment (Python Context)")
+    assert out_review.index("### Enrichment (Python Context)") < out_review.index("### Diff\n")
+    assert out_review.rindex("Reminder:") < out_review.index("### Diff\n")
 
     from ai_kit.commands.diff import _build_prompt
 
     assert "ai-gradle" in _build_prompt("agent", "android", False)
-    assert "изменённых символов" in _build_prompt("agent", "generic", False)
+    assert "modified symbols" in _build_prompt("agent", "generic", False)
     assert "pytest / ruff" in _build_prompt("agent", "python", False)
-    assert "Senior Android-developer" in _build_prompt("review", "android", True)
-    assert "Senior software engineer" in _build_prompt("review", "generic", False)
+    assert "senior Android developer" in _build_prompt("review", "android", True)
+    assert "senior software engineer" in _build_prompt("review", "generic", False)
+    assert "Write a concise commit message" in _build_prompt("commit", "python", False)
 
 
 def test_diff_errors_empty_repo_and_clipboard_fallback(tmp_path: Path, monkeypatch, capsys):

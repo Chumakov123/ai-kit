@@ -115,7 +115,7 @@ def test_fix_main_python_stdout_and_secret_blocking(tmp_path: Path, monkeypatch,
 
     assert main(["--stdout", str(crash_log)]) == 0
     out = capsys.readouterr().out
-    assert "Senior Python-разработчик" in out
+    assert "senior Python developer" in out
     assert "[sha:" in out
     assert "ZeroDivisionError" in out
 
@@ -279,6 +279,6 @@ def test_read_adb_logcat_branches(monkeypatch) -> None:
 
 
 def test_build_prompt_variants() -> None:
-    assert "Senior Python-разработчик" in _build_prompt("python", "python")
-    assert "Senior software engineer" in _build_prompt("generic", "build")
-    assert "Senior Android-developer" in _build_prompt("android", "jvm")
+    assert "senior Python developer" in _build_prompt("python", "python")
+    assert "senior software engineer" in _build_prompt("generic", "build")
+    assert "senior Android developer" in _build_prompt("android", "jvm")

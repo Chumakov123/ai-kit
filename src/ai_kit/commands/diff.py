@@ -49,11 +49,11 @@ def build_intent_block(
 ) -> str:
     intent_lines: list[str] = []
     if explicit_intent:
-        intent_lines.append(f"- **Заявленная цель:** {explicit_intent}")
+        intent_lines.append(f"- **Goal:** {explicit_intent}")
 
     ticket_m = re.search(r"([A-Z]{2,10}-\d+|#\d+)", branch)
     if ticket_m:
-        intent_lines.append(f"- **Тикет из ветки:** {ticket_m.group(1)}")
+        intent_lines.append(f"- **Branch ticket:** {ticket_m.group(1)}")
 
     resolved_base = base_ref
     if not resolved_base:
@@ -66,101 +66,134 @@ def build_intent_block(
         commits = run_git(repo_root, ["log", "-n", "5", "--oneline", f"{resolved_base}..HEAD"])
         if commits:
             formatted = " | ".join(commits.splitlines())
-            intent_lines.append(f"- **Коммиты ветки ({resolved_base}..HEAD):** {formatted}")
+            intent_lines.append(f"- **Branch commits ({resolved_base}..HEAD):** {formatted}")
 
     txt = read_current_task(repo_root, max_lines=15)
     if txt:
-        intent_lines.append(f"- **Текущая задача (.ai/current-task.md):**\n{txt}")
+        intent_lines.append(f"- **Current task (.ai/current-task.md):**\n{txt}")
 
-    return ("### Намерение (Intent)\n" + "\n".join(intent_lines)) if intent_lines else ""
+    return ("### Intent\n" + "\n".join(intent_lines)) if intent_lines else ""
 
 
+_RU_RESPONSE_RULE = (
+    "Respond to the user in Russian (explanations, questions, summaries); "
+    "keep code, paths, identifiers, and protocol blocks unchanged."
+)
+
+
+def _build_agent_prompt(stack: StackKind) -> str:
+    if stack == "python":
+        body = (
+            "Inspect the current changes (the diff below is an anchor; "
+            "fetch details and definitions yourself).\n"
+            "1. Check all consumers of modified functions and classes across the repository "
+            "for regressions.\n"
+            "2. Verify error handling, typing, edge cases, and tests.\n"
+            "3. Run checks via pytest / ruff and report concrete file:line references "
+            "for any issues.\n"
+        )
+    elif stack == "generic":
+        body = (
+            "Inspect the current changes (the diff below is an anchor; "
+            "fetch details and definitions yourself).\n"
+            "1. Check all consumers of modified symbols across the repository "
+            "for regressions.\n"
+            "2. Verify error handling, edge cases, compatibility, and tests.\n"
+            "3. Report concrete file:line references for any issues found.\n"
+        )
+    else:
+        body = (
+            "Inspect the current changes (the diff below is an anchor; "
+            "fetch details and definitions yourself).\n"
+            "1. Use android studio find-usages or search to check all consumers "
+            "of modified symbols for regressions.\n"
+            "2. Verify dependencies, minSdk, coroutines/lifecycle, and Compose state stability.\n"
+            "3. Run checks via ai-gradle / android studio analyze-file and report concrete "
+            "file:line references for any issues.\n"
+        )
+    return body + _RU_RESPONSE_RULE
+
+
+def _build_review_intro(stack: StackKind) -> str:
+    if stack == "python":
+        return (
+            "You are a senior Python developer (CLI, stdlib, pytest, ruff). "
+            "Review the diff below.\n"
+            "Focus:\n"
+            "1. Logic bugs and edge cases (empty input, encodings, Windows/CRLF, "
+            "paths outside root).\n"
+            "2. Subprocess usage, filesystem handling, regular expressions, and resource leaks.\n"
+            "3. Backward compatibility of CLI flags and test coverage.\n"
+        )
+    if stack == "generic":
+        return (
+            "You are a senior software engineer. Review the diff below.\n"
+            "Focus:\n"
+            "1. Logic bugs, race conditions, resource leaks, and edge cases.\n"
+            "2. Error handling, security, and backward compatibility of contracts.\n"
+            "3. Test coverage and potential regressions.\n"
+        )
+    return (
+        "You are a senior Android developer (Kotlin, Jetpack Compose, Coroutines). "
+        "Review the diff below.\n"
+        "Focus:\n"
+        "1. Logic bugs, race conditions (double clicks), and state loss "
+        "(rotation / process death).\n"
+        "2. Coroutines and lifecycle: swallowing CancellationException, work on the Main "
+        "thread, collecting Flow outside lifecycle.\n"
+        "3. Jetpack Compose: unnecessary recompositions (unstable types/lambdas), side effects "
+        "outside *Effect, state hoisting.\n"
+        "4. Compatibility with minSdk, deprecated APIs, and issues in "
+        "build.gradle.kts / libs.versions.toml / ProGuard.\n"
+    )
 
 
 def _build_prompt(mode: str, stack: StackKind, has_intent: bool) -> str:
     if mode == "commit":
         return (
-            "Напиши краткий commit message по стандарту Conventional Commits на основе этих изменений "
-            "(только заголовок, и если нужно — 2-3 буллета в теле):"
+            "Write a concise commit message following Conventional Commits based on these changes "
+            "(subject line only, plus 2-3 bullet points in the body if needed). "
+            + _RU_RESPONSE_RULE
         )
-
     if mode == "agent":
-        if stack == "python":
-            return (
-                "Изучи текущие изменения (diff ниже — якорь; детали и определения добирай сам).\n"
-                "1. Проверь всех потребителей изменённых функций/классов по репозиторию на регрессии.\n"
-                "2. Проверь обработку ошибок, типы, граничные случаи и тесты.\n"
-                "3. Запусти проверки через pytest / ruff и укажи конкретные file:line, если есть проблемы."
-            )
-        if stack == "generic":
-            return (
-                "Изучи текущие изменения (diff ниже — якорь; детали и определения добирай сам).\n"
-                "1. Проверь всех потребителей изменённых символов по репозиторию на регрессии.\n"
-                "2. Проверь обработку ошибок, граничные случаи, совместимость и тесты.\n"
-                "3. Укажи конкретные file:line, если обнаружены проблемы."
-            )
-        return (
-            "Изучи текущие изменения (diff ниже — якорь; детали и определения добирай сам).\n"
-            "1. Через android studio find-usages / поиск проверь всех потребителей изменённых символов на регрессии.\n"
-            "2. Проверь зависимости, minSdk, Coroutines/Lifecycle и стабильность Compose-состояния.\n"
-            "3. Запусти проверки через ai-gradle / android studio analyze-file и укажи конкретные file:line, если есть проблемы."
-        )
-
-    # review
-    if stack == "python":
-        intro = (
-            "Ты Senior Python-разработчик (CLI, stdlib, pytest, ruff). Проведи код-ревью diff ниже.\n"
-            "Фокус:\n"
-            "1. Логические баги, граничные случаи (пустой ввод, кодировки, Windows/CRLF, пути вне корня).\n"
-            "2. Работа с subprocess, файловой системой, регулярными выражениями и утечки ресурсов.\n"
-            "3. Обратная совместимость CLI-флагов и покрытие тестами.\n"
-        )
-    elif stack == "generic":
-        intro = (
-            "Ты Senior software engineer. Проведи код-ревью diff ниже.\n"
-            "Фокус:\n"
-            "1. Логические баги, гонки, утечки ресурсов и граничные случаи.\n"
-            "2. Обработка ошибок, безопасность и обратная совместимость контрактов.\n"
-            "3. Покрытие тестами и потенциальные регрессии.\n"
-        )
-    else:
-        intro = (
-            "Ты Senior Android-developer (Kotlin, Jetpack Compose, Coroutines). Проведи код-ревью diff ниже.\n"
-            "Фокус:\n"
-            "1. Логические баги, гонки (race conditions, двойные клики), потеря состояния (rotation / process death).\n"
-            "2. Coroutines & Lifecycle: проглатывание CancellationException, работа на Main-потоке, сбор Flow вне lifecycle.\n"
-            "3. Jetpack Compose: лишние рекомпозиции (нестабильные типы/лямбды), сайд-эффекты вне *Effect, state hoisting.\n"
-            "4. Совместимость с minSdk, устаревшие API, ошибки в build.gradle.kts / libs.versions.toml / ProGuard.\n"
-        )
+        return _build_agent_prompt(stack)
 
     rules = [
         f"\n{PROMPT_OUTPUT_MARKER}",
-        "- НЕ комментируй форматирование, отступы, порядок импортов и вкусовщину (это проверяет линтер).",
+        f"- {_RU_RESPONSE_RULE}",
+        (
+            "- Do not comment on formatting, indentation, import order, or style preferences "
+            "(the linter handles those)."
+        ),
     ]
     if has_intent:
         rules.append(
-            "- Учитывай блок «Намерение» — не предлагай откатывать изменения, которые прямо соответствуют цели задачи."
+            "- Account for the `Intent` section and do not suggest reverting changes "
+            "that directly match the task goal."
         )
     rules.extend([
         (
-            "- Confidence Gate: не выдумывай [MEDIUM] придирки ради галочки. "
-            + "Указывай проблему только если уверен (80%+) и есть конкретный сценарий отказа."
+            "- Confidence gate: do not invent [MEDIUM] nitpicks just to fill space. "
+            "Report an issue only if confident (80%+) with a concrete failure scenario."
         ),
-        "- Формат проблемы: #N [CRITICAL|HIGH|MEDIUM] file:line + сценарий отказа и краткое решение.",
-        "- Если критических проблем нет, напиши об этом кратко в 1-2 строках.",
+        "- Issue format: #N [CRITICAL|HIGH|MEDIUM] file:line + failure scenario and brief fix.",
+        "- If there are no critical issues, state that briefly in 1-2 lines.",
         (
-            '- Патчи на этапе ревью НЕ пиши. Но если пользователь ответит "fix ..." '
-            + '(например "fix 1, 2" или "fix all"), выдай ТОЛЬКО исправления для указанных пунктов '
-            + "без лишнего текста строго внутри ОДНОГО markdown-блока ```text "
-            + "(или ````text, если внутри патча есть ```) в формате:"
+            "- Reminder: confidence gate 80%+, no style nitpicks. Do not write patches during "
+            'review; wait for a "fix ..." command (for example "fix 1, 2" or "fix all").'
+        ),
+        (
+            'When the user replies with "fix ...", output only fixes for the requested items '
+            "without extra preamble strictly inside one ```text markdown block "
+            "(or ````text if the patch contains ```) in the format:"
         ),
         PATCH_BLOCK_INSTRUCTIONS,
-        "Для создания нового файла используй формат:",
+        "To create a new file, use:",
         WRITE_BLOCK_INSTRUCTIONS,
-        "(Поле [sha:...] копируй только если оно указано в «Метаданных diff».)",
+        "(Copy [sha:...] only if shown in the diff metadata section.)",
         PROTOCOL_REQUEST_INSTRUCTIONS,
     ])
-    return intro + "\n".join(rules)
+    return _build_review_intro(stack) + "\n".join(rules)
 
 
 def _parse_context_lines(context_flag: str) -> int:
@@ -328,19 +361,19 @@ def _build_meta_section(
     use_untracked: bool,
 ) -> str:
     meta_lines = [
-        "### Метаданные diff",
-        f"- **Ветка:** {branch_name}",
+        "### Diff metadata",
+        f"- **Branch:** {branch_name}",
     ]
     if revs:
-        meta_lines.append(f"- **Диапазон:** {' '.join(revs)}")
+        meta_lines.append(f"- **Range:** {' '.join(revs)}")
     stat_fence = fence_for_text(diff_stat)
-    meta_lines.append(f"- **Статистика:**\n{stat_fence}text\n{diff_stat}\n{stat_fence}")
+    meta_lines.append(f"- **Stats:**\n{stat_fence}text\n{diff_stat}\n{stat_fence}")
     if sha_block:
         meta_lines.append(sha_block)
     if untracked and not use_untracked:
         untracked_fence = fence_for_text(untracked)
         meta_lines.append(
-            f"- **Untracked файлы (не в diff):**\n{untracked_fence}text\n{untracked}\n{untracked_fence}"
+            f"- **Untracked files (not in diff):**\n{untracked_fence}text\n{untracked}\n{untracked_fence}"
         )
     return "\n".join(meta_lines)
 
@@ -411,8 +444,8 @@ def _assemble_output(
     sections: list[str] = []
     if not args.no_prompt:
         sections.append(_build_prompt(mode, stack, bool(intent_block)))
-    if enrichment_block:
-        sections.append(enrichment_block)
+    if intent_block:
+        sections.append(intent_block)
     sections.append(
         _build_meta_section(
             branch_name,
@@ -423,15 +456,10 @@ def _assemble_output(
             use_untracked=use_untracked,
         )
     )
-    if intent_block:
-        sections.append(intent_block)
+    if enrichment_block:
+        sections.append(enrichment_block)
     fence = fence_for_text(diff_body)
     sections.append(f"### Diff\n{fence}diff\n{diff_body}\n{fence}")
-    if not args.no_prompt and mode == "review":
-        prefix = "учитывай «Намерение», " if intent_block else ""
-        sections.append(
-            f'> Напоминание: {prefix}Confidence Gate 80%+, без вкусовщины. Патчи не пиши до команды "fix ...".'
-        )
     return "\n\n".join(sections)
 
 
@@ -484,7 +512,7 @@ def _build_diff_context_blocks(
             repo_root,
             changed_files,
             limit=30,
-            header="- **Контрольные SHA (для ai-apply):**",
+            header="- **Control SHAs (for ai-apply):**",
             item_prefix="  ",
         )
         if mode in ("review", "agent") and changed_files

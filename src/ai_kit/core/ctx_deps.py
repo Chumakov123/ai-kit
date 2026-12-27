@@ -595,8 +595,8 @@ def build_step_context_block(
 
     if not dep_sections and not symbol_lines:
         return ""
-    parts = ["### Зависимости и символы активного шага"]
+    parts = ["### Active step dependencies and symbols"]
     parts.extend(dep_sections)
     if symbol_lines:
-        parts.append("#### Символы из активного шага\n" + "\n".join(symbol_lines))
+        parts.append("#### Symbols from active step\n" + "\n".join(symbol_lines))
     return "\n\n".join(parts)

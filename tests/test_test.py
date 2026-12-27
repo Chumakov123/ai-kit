@@ -66,7 +66,7 @@ def test_python_target_resolution_ast_deps_and_stdout(tmp_path: Path, monkeypatc
     monkeypatch.setattr("ai_kit.core.secrets.shutil.which", lambda _name: None)
     assert main(["--stdout", "service"]) == 0
     out = capsys.readouterr().out
-    assert "Senior Python-разработчик" in out
+    assert "senior Python developer" in out
     assert "tests/test_service.py" in out
     assert "def load_settings(path: str) -> Settings: ..." in out
 
@@ -185,8 +185,8 @@ def test_dry_list_existing_and_new_and_kotlin_prompt(tmp_path: Path, monkeypatch
 
     assert main(["--stdout", "app/src/main/kotlin/com/acme/LoginViewModel.kt"]) == 0
     kt_prompt = capsys.readouterr().out
-    assert "Senior Android-developer" in kt_prompt
-    assert "Существующий тест уже приложен" in kt_prompt
+    assert "senior Android developer" in kt_prompt
+    assert "Existing test is already attached" in kt_prompt
 
 
 def test_task_focus_diff_no_prompt_and_clipboard_hint(tmp_path: Path, monkeypatch, capsys):
@@ -211,11 +211,11 @@ def test_task_focus_diff_no_prompt_and_clipboard_hint(tmp_path: Path, monkeypatc
     out = capsys.readouterr().out
     assert "Active task note" in out
     assert "edge cases" in out
-    assert "Есть локальные изменения" in out
+    assert "Local changes:" in out
 
     assert main(["--stdout", "--no-prompt", "--no-task", "mod.py"]) == 0
     out_plain = capsys.readouterr().out
-    assert "Senior Python-разработчик" not in out_plain
+    assert "senior Python developer" not in out_plain
     assert "Active task note" not in out_plain
 
     monkeypatch.setattr("ai_kit.commands.test.emit_output", lambda *a, **kw: 0)

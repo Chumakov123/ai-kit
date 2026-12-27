@@ -81,7 +81,7 @@ def safe_truncate_md(text: str, limit: int) -> str:
             open_fence = ""
     if open_fence:
         chunk += f"\n{open_fence}"
-    return chunk + "\n... [обрезано по бюджету контекста]"
+    return chunk + "\n... [truncated to fit context budget]"
 
 
 def _format_fenced_section(title: str, lang: str, body: str) -> str:
@@ -92,11 +92,11 @@ def _format_fenced_section(title: str, lang: str, body: str) -> str:
 def _format_lint_section(lint_notes: list[str] | str) -> str:
     if isinstance(lint_notes, str):
         chunk = lint_notes[:1200]
-        return _format_fenced_section("**Статический анализ (hints):**", "text", chunk) if chunk else ""
+        return _format_fenced_section("**Static analysis (hints):**", "text", chunk) if chunk else ""
     if not lint_notes:
         return ""
     return _format_fenced_section(
-        "**Статический анализ (hints):**",
+        "**Static analysis (hints):**",
         "text",
         "\n".join(lint_notes[:10]),
     )
@@ -264,9 +264,9 @@ def _format_paired_test_note(
     missing_name: str,
 ) -> str:
     if not candidates:
-        return f"- `{rel_file}`: нет `{missing_name}`"
+        return f"- `{rel_file}`: missing `{missing_name}`"
     rel_t = candidates[0].relative_to(resolved_root).as_posix()
-    status = "обновлён в diff" if rel_t in changed_set else "НЕ затронут в diff"
+    status = "updated in diff" if rel_t in changed_set else "not touched in diff"
     return f"- `{rel_file}` -> `{rel_t}` ({status})"
 
 
@@ -351,7 +351,11 @@ def _collect_callers_section(
             caller_lines.append(f"`{fn}` callers:\n  " + "\n  ".join(filtered))
     if not caller_lines:
         return ""
-    return _format_fenced_section("**Callers изменённых функций:**", "text", "\n".join(caller_lines))
+    return _format_fenced_section(
+        "**Callers of modified functions:**",
+        "text",
+        "\n".join(caller_lines),
+    )
 
 
 def _read_sdk_entries(content: str, seen: list[str]) -> None:
@@ -381,7 +385,7 @@ def _collect_android_sdk_config(
     for gradle_cand in sdk_candidates:
         if gradle_cand.is_file():
             _read_sdk_entries(gradle_cand.read_text(encoding="utf-8", errors="ignore"), seen)
-    return ("- **SDK конфиг:** " + ", ".join(seen[:6])) if seen else ""
+    return ("- **SDK config:** " + ", ".join(seen[:6])) if seen else ""
 
 
 def _collect_compose_state_section(
@@ -408,7 +412,7 @@ def _collect_compose_state_section(
     if not type_snippets:
         return ""
     return _format_fenced_section(
-        "**Compose State-типы из параметров:**",
+        "**Compose state types from parameters:**",
         "kotlin",
         "\n\n".join(type_snippets),
     )
@@ -449,7 +453,7 @@ def _collect_android_test_notes(
         test_notes.append(
             _format_paired_test_note(rel_file, candidates, resolved_root, changed_set, f"{stem}Test.kt")
         )
-    return ("**Тесты:**\n" + "\n".join(test_notes[:8])) if test_notes else ""
+    return ("**Tests:**\n" + "\n".join(test_notes[:8])) if test_notes else ""
 
 
 def _parse_detekt_report(rep: Path, changed_files: list[str]) -> list[str]:
@@ -553,7 +557,7 @@ def _collect_python_test_notes(
         test_notes.append(
             _format_paired_test_note(rel_file, candidates, resolved_root, changed_set, f"test_{stem}.py")
         )
-    return ("**Тесты:**\n" + "\n".join(test_notes[:8])) if test_notes else ""
+    return ("**Tests:**\n" + "\n".join(test_notes[:8])) if test_notes else ""
 
 
 def _collect_python_tests_list(resolved_root: Path, tests_dir: Path) -> str:
@@ -573,7 +577,7 @@ def _collect_python_tests_list(resolved_root: Path, tests_dir: Path) -> str:
         return ""
     shown = test_files[:30]
     suffix = f" (+{len(test_files) - 30})" if len(test_files) > 30 else ""
-    return "**Список `tests/`:** " + ", ".join(f"`{tf}`" for tf in shown) + suffix
+    return "**Tests list (`tests/`):** " + ", ".join(f"`{tf}`" for tf in shown) + suffix
 
 
 def _enrich_python(
@@ -594,7 +598,7 @@ def _enrich_python(
         txt = pyproject.read_text(encoding="utf-8", errors="ignore")
         m = re.search(r'requires-python\s*=\s*"([^"]+)"', txt)
         if m:
-            parts.append(f"- **Python конфиг:** requires-python={m.group(1)}")
+            parts.append(f"- **Python config:** requires-python={m.group(1)}")
     if slim:
         return parts
 
@@ -671,7 +675,7 @@ def build_enrichment_block(
             mode=mode,
             lint_cli_out=lint_cli_out,
         )
-        header = "### Обогащение (Python Context)"
+        header = "### Enrichment (Python Context)"
     elif stack == "android":
         enrich_parts = _enrich_android(
             repo_root,
@@ -682,11 +686,11 @@ def build_enrichment_block(
             mode=mode,
             lint_cli_out=lint_cli_out,
         )
-        header = "### Обогащение (Android Context)"
+        header = "### Enrichment (Android Context)"
     else:
         lint_sec = _format_lint_section(lint_cli_out)
         enrich_parts = [lint_sec] if lint_sec else []
-        header = "### Обогащение (Context)"
+        header = "### Enrichment (Context)"
 
     if not enrich_parts:
         return ""
