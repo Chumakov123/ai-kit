@@ -389,9 +389,12 @@ def load_task_plan(repo_root: Path, *, task_file: Path | None = None) -> TaskPla
 def load_context_map(repo_root: Path, *, map_file: Path | None = None) -> str | None:
     path = _resolve_plan_path(repo_root, map_file, MAP_FILE_REL)
     raw = _read_utf8_if_file(path)
-    if raw is None or not raw.lstrip(_UTF8_BOM).strip():
+    if raw is None:
         return None
-    return raw
+    cleaned = raw.lstrip(_UTF8_BOM)
+    if not cleaned.strip():
+        return None
+    return cleaned
 
 
 def clear_context_map(repo_root: Path, *, map_file: Path | None = None) -> bool:
@@ -720,7 +723,8 @@ def extract_step_paths(
     *,
     ignore_pattern: str = "",
 ) -> StepPaths:
-    if not text or not text.strip():
+    cleaned = text.lstrip(_UTF8_BOM) if text else ""
+    if not cleaned.strip():
         return StepPaths(existing=(), missing=())
 
     ctx = _PathScanContext(
@@ -729,7 +733,7 @@ def extract_step_paths(
         existing={},
         missing={},
     )
-    for raw_line in _split_lines_keepends(text):
+    for raw_line in _split_lines_keepends(cleaned):
         _scan_line_paths(_strip_eol(raw_line), ctx)
 
     return StepPaths(existing=tuple(ctx.existing), missing=tuple(ctx.missing))

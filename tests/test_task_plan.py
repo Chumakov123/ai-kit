@@ -833,3 +833,28 @@ def test_archive_plan_context_map_cleanup(
     assert archive_plan(tmp_path, now=now) is None
     assert task_path.exists()
     assert map_path.read_bytes() == b"# Keep map\n"
+
+
+def test_bom_handling_in_context_map_and_extract_step_paths(tmp_path: Path) -> None:
+    _write_bytes(tmp_path / "src" / "app.py", b"print('ok')\n")
+    map_path = tmp_path / MAP_FILE_REL
+
+    for bom_empty in ("\ufeff", "\ufeff   \r\n"):
+        _write_bytes(map_path, bom_empty.encode("utf-8"))
+        assert load_context_map(tmp_path) is None
+
+        empty_paths = extract_step_paths(bom_empty, tmp_path)
+        assert empty_paths.existing == ()
+        assert empty_paths.missing == ()
+
+    _write_bytes(map_path, "\ufeffsrc/app.py\r\n# Map\r\n".encode("utf-8"))
+    loaded_map = load_context_map(tmp_path)
+    assert loaded_map == "src/app.py\r\n# Map\r\n"
+
+    first_line_paths = extract_step_paths("\ufeffsrc/app.py\r\nsrc/new_mod.py\r\n", tmp_path)
+    assert first_line_paths.existing == ("src/app.py",)
+    assert first_line_paths.missing == ("src/new_mod.py",)
+
+    backtick_paths = extract_step_paths("\ufeff`src/app.py` и `docs/new_guide.md`\r\n", tmp_path)
+    assert backtick_paths.existing == ("src/app.py",)
+    assert backtick_paths.missing == ("docs/new_guide.md",)

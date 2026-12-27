@@ -151,6 +151,18 @@ def test_protocol_instructions_are_english_and_include_tool_table_and_scope_rule
     assert "::Symbol" in PROTOCOL_REQUEST_INSTRUCTIONS
     assert "contradictions" in PROTOCOL_REQUEST_INSTRUCTIONS
     assert "Russian" in PROTOCOL_REQUEST_INSTRUCTIONS
+    assert "[sha:xxxxxxxx]" not in PROTOCOL_REQUEST_INSTRUCTIONS
+    assert "[sha:...]" not in PROTOCOL_REQUEST_INSTRUCTIONS
+    assert "`SIG: path`" in PROTOCOL_REQUEST_INSTRUCTIONS
+    assert "`READ: path[:start-end]`" in PROTOCOL_REQUEST_INSTRUCTIONS
+    assert "\nSIG: path/to/file\n" in PROTOCOL_REQUEST_INSTRUCTIONS
+    assert "\nREAD: path/to/file[:start-end|:line|::Symbol]\n" in PROTOCOL_REQUEST_INSTRUCTIONS
+    for line in PROTOCOL_REQUEST_INSTRUCTIONS.splitlines():
+        if line.startswith(("SIG:", "READ:")):
+            assert "[sha:" not in line
+        elif line.startswith(("| `SIG`", "| `READ`")):
+            syntax_cell = line.split("|")[3]
+            assert "[sha:" not in syntax_cell
 
     prompt_with_request_guide = f"{PROMPT_OUTPUT_MARKER}\n\n{PROTOCOL_REQUEST_INSTRUCTIONS}"
     assert is_outgoing_prompt(prompt_with_request_guide)

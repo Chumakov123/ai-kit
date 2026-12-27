@@ -289,7 +289,7 @@ def test_execute_request_char_limit_out_of_range_grep_and_allow_secrets(
     assert rc == 0
     assert "READ: long_lines.py:" in resp
     assert "line 99 out of range, file has 2 lines" in resp
-    assert "untracked.py (1 matches)" in resp
+    assert "untracked.py (1 match)" in resp
     assert "1: unique_untracked_marker = 42" in resp
     assert "Rejected: unsafe path." in resp
 
@@ -383,16 +383,18 @@ def test_execute_request_grep_no_context_when_many_matches_or_files(
     rc, resp = execute_request_text(req, repo)
     assert rc == 0
     assert "context ±" not in resp
-    assert "(22 matches in 1 files, summary)" in resp
+    assert "summary" not in resp
+    assert "## GREP: hit_many (22 matches)" in resp
     assert "many.py (22 matches)" in resp
+    assert "... (+14 more matches in many.py)" in resp
     assert "before_0" not in resp
     assert "after_0" not in resp
-    assert "Narrow scope: `GREP: hit_many | path/to/dir`." in resp
-    assert "(11 matches in 11 files, summary)" in resp
-    assert "f0.py (1 matches)" in resp
+    assert "Showing 8 of 22 matches. Narrow scope: `GREP: hit_many | path/to/dir`." in resp
+    assert "## GREP: hit_files (11 matches)" in resp
+    assert "f0.py (1 match)" in resp
+    assert "2: hit_files = 0" in resp
     assert "ctx_a" not in resp
     assert "ctx_b" not in resp
-    assert "Narrow scope: `GREP: hit_files | path/to/dir`." in resp
 
 
 def test_execute_request_grep_context_filters_ignore_secrets_and_symlinks(
@@ -420,8 +422,8 @@ def test_execute_request_grep_context_filters_ignore_secrets_and_symlinks(
 
     rc_allowed, resp_allowed = execute_request_text(req, repo, allow_secrets=True)
     assert rc_allowed == 0
-    assert "(1 matches, context ±2)" in resp_allowed
-    assert "app.py (1 matches)" in resp_allowed
+    assert "(1 match, context ±2)" in resp_allowed
+    assert "app.py (1 match)" in resp_allowed
     assert "3: needle_token = 42" in resp_allowed
     assert "2- SECRET_NEAR" in resp_allowed
     assert ".env" not in resp_allowed
@@ -692,11 +694,11 @@ def test_exec_grep_edge_cases_and_context_fallbacks(
     """)
     rc, resp = execute_request_text(req, repo, max_tokens=40000)
     assert rc == 0
-    assert "## GREP: sym_dot | . (1 matches, context ±2)" in resp
+    assert "## GREP: sym_dot | . (1 match, context ±2)" in resp
     assert "## GREP: sym_dot | ../outside\nRejected: path outside repository." in resp
     assert "## GREP: sym_dot | :top\nRejected: path outside repository." in resp
     assert "## GREP: [unclosed (literal fallback)\nNo matches found." in resp
-    assert "(45 matches in 1 files, summary)" in resp
+    assert "(45 matches in 1 file, summary)" in resp
     assert "src/bulk.py (45 matches)" in resp
     assert "Narrow scope: `GREP: bulk_sym_ | path/to/dir`." in resp
 
@@ -1101,6 +1103,7 @@ def test_exec_read_sig_sha_unchanged_mismatch_and_security_order(
     rc, resp = execute_request_text("\n".join(req_lines) + "\n", repo, max_tokens=20000)
     assert rc == 0
     assert f"## File: src/mod.py — UNCHANGED [sha:{sha8}]" in resp
+    assert f"## File: src/mod.py:1-1 — UNCHANGED [sha:{sha8}]" in resp
     assert f"## SIG: src/mod.py — UNCHANGED [sha:{sha8}]" in resp
     assert f"## File: empty.txt — UNCHANGED [sha:{empty_sha}]" in resp
     assert f"## File: src/mod.py [sha:{sha8}] (2 lines, crlf)" in resp
@@ -1378,6 +1381,7 @@ def test_exec_read_symbolic_end_to_end_and_errors(
         "READ: src/mod.py::Service.Nested.run",
         f"READ: src/mod.py::Service.build [sha:{mod_sha}]",
         f"READ: src/notes.txt::anything [sha:{notes_sha}]",
+        f"READ: src/mod.py::missing_sym [sha:{mod_sha}]",
         "READ: src/mod.py::gree",
         "READ: src/mod.py::dup",
         "READ: src/notes.txt::anything",
@@ -1407,8 +1411,14 @@ def test_exec_read_symbolic_end_to_end_and_errors(
     assert "13|         def run(self) -> str:" in nested_sec
     assert "14|             return \"ok\"" in nested_sec
 
-    assert f"## File: src/mod.py — UNCHANGED [sha:{mod_sha}]" in resp
-    assert f"## File: src/notes.txt — UNCHANGED [sha:{notes_sha}]" in resp
+    assert f"## File: src/mod.py::Service.build — UNCHANGED [sha:{mod_sha}]" in resp
+    assert f"## File: src/notes.txt — UNCHANGED [sha:{notes_sha}]" not in resp
+    assert resp.count("## READ: src/notes.txt::anything\nSymbolic READ is only supported") == 2
+
+    missing_sha_sec = next(
+        s for s in sections if s.startswith("READ: src/mod.py::missing_sym\n")
+    )
+    assert "Symbol 'missing_sym' not found." in missing_sha_sec
 
     miss_sec = next(s for s in sections if s.startswith("READ: src/mod.py::gree\n"))
     assert "Symbol 'gree' not found. Did you mean: greet?" in miss_sec
@@ -1448,10 +1458,10 @@ def test_exec_grep_per_file_cap_summary_top30_and_literal_fallback(
     # Literal regex-breaking pattern present in source
     (repo / "lit.py").write_text("before = 1\nexpr = 'a[b'\nafter = 2\n", encoding="utf-8")
 
-    # 35 files -> top-30 summary sorted by count desc
+    # 35 files (>40 total matches) -> top-30 summary sorted by count desc
     (repo / "many").mkdir()
     for i in range(35):
-        hits = 3 if i == 34 else (2 if i == 0 else 1)
+        hits = 5 if i == 34 else (4 if i == 0 else 1)
         body = "\n".join(f"sum_tok = {k}" for k in range(hits)) + "\n"
         (repo / "many" / f"m_{i:02d}.py").write_text(body, encoding="utf-8")
     _commit_all(repo)
@@ -1474,16 +1484,16 @@ def test_exec_grep_per_file_cap_summary_top30_and_literal_fallback(
     assert "... (+4 more matches in capped.py)" in resp
     assert "TRUNCATED" in resp
 
-    assert "## GREP: a[b (literal fallback) (1 matches, context ±2)" in resp
-    assert "lit.py (1 matches)" in resp
+    assert "## GREP: a[b (literal fallback) (1 match, context ±2)" in resp
+    assert "lit.py (1 match)" in resp
     assert "2: expr = 'a[b'" in resp
 
-    assert "(38 matches in 35 files, summary)" in resp
+    assert "(42 matches in 35 files, summary)" in resp
     sum_sec = next(s for s in resp.split("## ") if s.startswith("GREP: sum_tok"))
     sum_lines = [ln for ln in sum_sec.splitlines() if ln.startswith("many/m_")]
     assert len(sum_lines) == 30
-    assert sum_lines[0] == "many/m_34.py (3 matches)"
-    assert sum_lines[1] == "many/m_00.py (2 matches)"
+    assert sum_lines[0] == "many/m_34.py (5 matches)"
+    assert sum_lines[1] == "many/m_00.py (4 matches)"
     assert "... (+5 more files)" in sum_sec
     assert "Narrow scope: `GREP: sum_tok | path/to/dir`." in sum_sec
 
@@ -1659,3 +1669,166 @@ def test_exec_glob_root_collapse_hint_chunk_crlf_and_read_cap(
     assert rc_cap == 0
     assert len(counted) == 60
     assert "Showing 60 of 65." in resp_cap
+
+
+def test_exec_unchanged_batch_selectors_and_dedup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_git_repo(tmp_path)
+    (repo / "src").mkdir()
+    mod_src = textwrap.dedent("""\
+    def greet(name: str) -> str:
+        return f"hi {name}"
+
+    def farewell(name: str) -> str:
+        return f"bye {name}"
+    """)
+    (repo / "src" / "mod.py").write_text(mod_src, encoding="utf-8")
+    _commit_all(repo)
+
+    sha8 = norm_sha8(mod_src)
+    monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
+
+    req_distinct = textwrap.dedent("""\
+    <<<<<<< REQUEST
+    READ: src/mod.py
+    READ: src/mod.py:1-2
+    READ: src/mod.py::greet
+    READ: src/mod.py::farewell
+    SIG: src/mod.py
+    >>>>>>> END
+    """)
+    rc_dist, resp_dist = execute_request_text(req_distinct, repo, max_tokens=20000)
+    assert rc_dist == 0
+    assert "UNCHANGED" not in resp_dist
+    assert f"## File: src/mod.py [sha:{sha8}] (5 lines)" in resp_dist
+    assert f"## File: src/mod.py [sha:{sha8}] (lines 1-2 of 5)" in resp_dist
+    assert f"## File: src/mod.py [sha:{sha8}] (lines 4-5 of 5)" in resp_dist
+    assert f"## SIG: src/mod.py [sha:{sha8}]" in resp_dist
+
+    req_dup = textwrap.dedent("""\
+    <<<<<<< REQUEST
+    READ: src/mod.py
+    READ: src/mod.py
+    READ: src/mod.py:1-2
+    READ: src/mod.py:1-2
+    READ: src/mod.py::greet
+    READ: src/mod.py::greet
+    SIG: src/mod.py
+    SIG: src/mod.py
+    READ: src/mod.py:99-105
+    READ: src/mod.py:99-105
+    >>>>>>> END
+    """)
+    rc_dup, resp_dup = execute_request_text(req_dup, repo, max_tokens=20000)
+    assert rc_dup == 0
+    assert f"## File: src/mod.py — UNCHANGED [sha:{sha8}]" in resp_dup
+    assert f"## File: src/mod.py:1-2 — UNCHANGED [sha:{sha8}]" in resp_dup
+    assert f"## File: src/mod.py::greet — UNCHANGED [sha:{sha8}]" in resp_dup
+    assert f"## SIG: src/mod.py — UNCHANGED [sha:{sha8}]" in resp_dup
+    assert resp_dup.count("line 99 out of range") == 2
+    assert "- `UNCHANGED` — `READ: src/mod.py`" in resp_dup
+    assert "- `UNCHANGED` — `READ: src/mod.py:1-2`" in resp_dup
+    assert "- `UNCHANGED` — `READ: src/mod.py::greet`" in resp_dup
+    assert "- `UNCHANGED` — `SIG: src/mod.py`" in resp_dup
+
+
+def test_exec_grep_thresholds_15_16_40_41_and_pluralization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_git_repo(tmp_path)
+    (repo / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+
+    # 15 matches across 5 files -> Tier 1 (context ±2)
+    for f_idx in range(5):
+        lines: list[str] = []
+        for m_idx in range(3):
+            lines.extend([f"p_{f_idx}_{m_idx}_{k} = {k}" for k in range(4)])
+            lines.append(f"t15_hit({f_idx}, {m_idx})")
+        lines.extend(["tail_a = 1", "tail_b = 2"])
+        (repo / f"t15_{f_idx}.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # 16 matches across 4 files -> Tier 2 (grouped 1-line, no context, no summary)
+    for f_idx in range(4):
+        (repo / f"t16_{f_idx}.py").write_text(
+            "\n".join(f"pad_{m} = {m}\nt16_hit({f_idx}, {m})" for m in range(4)) + "\n",
+            encoding="utf-8",
+        )
+
+    # 40 matches across 5 files (8 each) -> Tier 2 (all 40 shown, no summary)
+    for f_idx in range(5):
+        (repo / f"t40_{f_idx}.py").write_text(
+            "\n".join(f"t40_hit({f_idx}, {m})" for m in range(8)) + "\n",
+            encoding="utf-8",
+        )
+
+    # 41 matches in 1 file -> Tier 3 (summary with "1 file")
+    (repo / "t41_single.py").write_text(
+        "\n".join(f"t41_one_hit({m})" for m in range(41)) + "\n",
+        encoding="utf-8",
+    )
+
+    # 41 matches across 31 files -> Tier 3 (summary with "+1 more file" and "1 match")
+    (repo / "s31_00.py").write_text(
+        "\n".join(f"t41_many_hit({m})" for m in range(11)) + "\n",
+        encoding="utf-8",
+    )
+    for f_idx in range(1, 31):
+        (repo / f"s31_{f_idx:02d}.py").write_text(
+            f"t41_many_hit({f_idx + 100})\n",
+            encoding="utf-8",
+        )
+
+    # 9 spaced matches in 1 file -> capped at 8 with "+1 more match"
+    omit_lines: list[str] = []
+    for m_idx in range(9):
+        omit_lines.extend([f"o_{m_idx}_a = 1", f"omit1_hit({m_idx})", f"o_{m_idx}_b = 2", "", ""])
+    (repo / "omit1.py").write_text("\n".join(omit_lines) + "\n", encoding="utf-8")
+    _commit_all(repo)
+
+    monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
+    req = textwrap.dedent("""\
+    <<<<<<< REQUEST
+    GREP: t15_hit
+    GREP: t16_hit
+    GREP: t40_hit
+    GREP: t41_one_hit
+    GREP: t41_many_hit
+    GREP: omit1_hit
+    >>>>>>> END
+    """)
+    rc, resp = execute_request_text(req, repo, max_tokens=60000)
+    assert rc == 0
+
+    sections = resp.split("## ")
+    sec_15 = next(s for s in sections if s.startswith("GREP: t15_hit"))
+    sec_16 = next(s for s in sections if s.startswith("GREP: t16_hit"))
+    sec_40 = next(s for s in sections if s.startswith("GREP: t40_hit"))
+    sec_41_one = next(s for s in sections if s.startswith("GREP: t41_one_hit"))
+    sec_41_many = next(s for s in sections if s.startswith("GREP: t41_many_hit"))
+    sec_omit = next(s for s in sections if s.startswith("GREP: omit1_hit"))
+
+    assert "GREP: t15_hit (15 matches, context ±2)" in sec_15
+    assert "t15_0.py (3 matches)" in sec_15
+
+    assert "GREP: t16_hit (16 matches)" in sec_16
+    assert "context ±" not in sec_16
+    assert "summary" not in sec_16
+    assert "pad_0" not in sec_16
+    assert "t16_0.py (4 matches)" in sec_16
+
+    assert "GREP: t40_hit (40 matches)" in sec_40
+    assert "summary" not in sec_40
+    assert "t40_4.py (8 matches)" in sec_40
+    assert "Showing " not in sec_40
+
+    assert "GREP: t41_one_hit (41 matches in 1 file, summary)" in sec_41_one
+    assert "t41_single.py (41 matches)" in sec_41_one
+
+    assert "GREP: t41_many_hit (41 matches in 31 files, summary)" in sec_41_many
+    assert "s31_00.py (11 matches)" in sec_41_many
+    assert "s31_01.py (1 match)" in sec_41_many
+    assert "... (+1 more file)" in sec_41_many
+
+    assert "GREP: omit1_hit (9 matches, context ±2)" in sec_omit
+    assert "... (+1 more match in omit1.py)" in sec_omit

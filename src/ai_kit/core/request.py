@@ -54,7 +54,7 @@ MAX_GREP_RESULTS = 40
 MAX_GREP_PER_FILE = 8
 MAX_GREP_SUMMARY_FILES = 30
 MAX_GREP_LINE_LEN = 200
-GREP_CONTEXT_MAX_MATCHES = 20
+GREP_CONTEXT_MAX_MATCHES = 15
 GREP_CONTEXT_MAX_FILES = 10
 GREP_CONTEXT_RADIUS = 2
 GREP_CONTEXT_RADII = (2,)
@@ -110,6 +110,18 @@ class RequestOp:
         return f"{self.kind}: {self.arg}" if self.arg else self.kind
 
 
+def _format_selector(
+    start_line: int | None,
+    end_line: int | None,
+    symbol: str = "",
+) -> str:
+    if symbol:
+        return f"::{symbol}"
+    if start_line is not None and end_line is not None:
+        return f":{start_line}-{end_line}"
+    return ""
+
+
 def _describe_target_with_sha(
     kind: str,
     arg: str,
@@ -118,11 +130,7 @@ def _describe_target_with_sha(
     expected_sha: str,
     symbol: str = "",
 ) -> str:
-    target = arg
-    if symbol:
-        target = f"{target}::{symbol}"
-    elif start_line is not None and end_line is not None:
-        target = f"{target}:{start_line}-{end_line}"
+    target = f"{arg}{_format_selector(start_line, end_line, symbol)}"
     if expected_sha:
         target = f"{target} [sha:{expected_sha}]"
     return f"{kind}: {target}"
@@ -151,6 +159,7 @@ class _OpResult:
     status: str  # "OK" | "UNCHANGED" | "TRUNCATED" | "OMITTED" | "DENIED" | "ERROR"
     detail: str = ""
     has_context: bool = False
+    cache_key: tuple[str, str, str, str] | None = None
 
 
 def _extract_expected_sha(raw: str) -> tuple[str, str, str]:
@@ -705,6 +714,17 @@ def _format_read_body(
     return _OpResult(text, "TRUNCATED" if truncated else "OK")
 
 
+def _is_unchanged_request(
+    seen_keys: set[tuple[str, str, str, str]] | None,
+    cache_key: tuple[str, str, str, str],
+    expected_sha: str,
+    loaded: _LoadedFile,
+) -> bool:
+    if seen_keys is not None and cache_key in seen_keys:
+        return True
+    return bool(expected_sha) and _sha_matches(expected_sha, loaded.norm_text, loaded.sha8)
+
+
 def _exec_read(
     repo_root: Path,
     op: RequestOp,
@@ -712,6 +732,7 @@ def _exec_read(
     *,
     max_chars: int = MAX_READ_CHARS,
     include_signatures: bool = True,
+    seen_keys: set[tuple[str, str, str, str]] | None = None,
 ) -> _OpResult:
     resolved = safe_resolve_repo_path(repo_root, op.arg, reject_symlinks=True)
     if resolved is None:
@@ -736,14 +757,20 @@ def _exec_read(
     if read_err is not None or loaded is None:
         status = "DENIED" if read_err and "binary" in read_err else "ERROR"
         return _OpResult(f"## READ: {rel}\n{read_err or 'Failed to read file.'}", status)
-    if op.expected_sha and _sha_matches(op.expected_sha, loaded.norm_text, loaded.sha8):
-        return _OpResult(f"## File: {rel} — UNCHANGED [sha:{loaded.sha8}]", "UNCHANGED")
 
     read_op, sym_err_result = _resolve_symbol_read_op(target, rel, loaded, op)
     if sym_err_result is not None:
         return sym_err_result
 
-    return _format_read_body(
+    selector = _format_selector(read_op.start_line, read_op.end_line, read_op.symbol)
+    cache_key = (op.kind, rel, selector, loaded.sha8)
+    if _is_unchanged_request(seen_keys, cache_key, op.expected_sha, loaded):
+        return _OpResult(
+            f"## File: {rel}{selector} — UNCHANGED [sha:{loaded.sha8}]",
+            "UNCHANGED",
+        )
+
+    result = _format_read_body(
         target,
         rel,
         loaded,
@@ -751,6 +778,9 @@ def _exec_read(
         max_chars=max_chars,
         include_signatures=include_signatures,
     )
+    if result.status in ("OK", "TRUNCATED"):
+        return replace(result, cache_key=cache_key)
+    return result
 
 
 def _resolve_symbol_read_op(
@@ -778,7 +808,13 @@ def _resolve_symbol_read_op(
     return replace(op, start_line=span[0], end_line=span[1]), None
 
 
-def _exec_sig(repo_root: Path, op: RequestOp, ignore_pattern: str) -> _OpResult:
+def _exec_sig(
+    repo_root: Path,
+    op: RequestOp,
+    ignore_pattern: str,
+    *,
+    seen_keys: set[tuple[str, str, str, str]] | None = None,
+) -> _OpResult:
     resolved = safe_resolve_repo_path(repo_root, op.arg, reject_symlinks=True)
     if resolved is None:
         return _OpResult(
@@ -802,7 +838,9 @@ def _exec_sig(repo_root: Path, op: RequestOp, ignore_pattern: str) -> _OpResult:
     if read_err is not None or loaded is None:
         status = "DENIED" if read_err and "binary" in read_err else "ERROR"
         return _OpResult(f"## SIG: {rel}\n{read_err or 'Failed to read file.'}", status)
-    if op.expected_sha and _sha_matches(op.expected_sha, loaded.norm_text, loaded.sha8):
+
+    cache_key = (op.kind, rel, "", loaded.sha8)
+    if _is_unchanged_request(seen_keys, cache_key, op.expected_sha, loaded):
         return _OpResult(f"## SIG: {rel} — UNCHANGED [sha:{loaded.sha8}]", "UNCHANGED")
 
     sig = extract_signatures(target, max_lines=MAX_SIG_LINES)
@@ -812,6 +850,7 @@ def _exec_sig(repo_root: Path, op: RequestOp, ignore_pattern: str) -> _OpResult:
             "AST signatures are not supported or empty for this file. "
             f"Use `READ: {rel}`.",
             "OK",
+            cache_key=cache_key,
         )
     lang = _lang_for_path(target)
     meta_paren = f" ({', '.join(loaded.meta_tags)})" if loaded.meta_tags else ""
@@ -820,6 +859,7 @@ def _exec_sig(repo_root: Path, op: RequestOp, ignore_pattern: str) -> _OpResult:
         f"{_code_fence(sig, lang)}\n"
         f"> For full implementation: `READ: {rel}`",
         "OK",
+        cache_key=cache_key,
     )
 
 
@@ -1086,6 +1126,11 @@ def _apply_import_line_quota(
     return effective
 
 
+def _plural(count: int, singular: str, plural: str | None = None) -> str:
+    word = singular if count == 1 else (plural or f"{singular}s")
+    return f"{count} {word}"
+
+
 def _clip_grep_line(entry: str) -> str:
     if len(entry) > MAX_GREP_LINE_LEN:
         return entry[: MAX_GREP_LINE_LEN - 3] + "..."
@@ -1102,7 +1147,7 @@ def _format_grep_ranges(
     omitted_matches: int = 0,
 ) -> list[str]:
     count = total_matches if total_matches is not None else len(match_set)
-    block_lines: list[str] = [f"{rel} ({count} matches)"]
+    block_lines: list[str] = [f"{rel} ({_plural(count, 'match', 'matches')})"]
     for r_idx, (start, end) in enumerate(ranges):
         if r_idx > 0:
             block_lines.append("--")
@@ -1110,7 +1155,9 @@ def _format_grep_ranges(
             sep = ":" if idx in match_set else "-"
             block_lines.append(_clip_grep_line(f"{idx}{sep} {file_lines[idx - 1]}"))
     if omitted_matches > 0:
-        block_lines.append(f"... (+{omitted_matches} more matches in {rel})")
+        block_lines.append(
+            f"... (+{_plural(omitted_matches, 'more match', 'more matches')} in {rel})"
+        )
     return block_lines
 
 
@@ -1420,7 +1467,7 @@ def _format_grep_context_block(
 ) -> str:
     ctx_note = f", context ±{radius}" if used_ctx else ""
     return (
-        f"## GREP: {label} ({match_count} matches{ctx_note})\n"
+        f"## GREP: {label} ({_plural(match_count, 'match', 'matches')}{ctx_note})\n"
         f"{_code_fence(chr(10).join(ctx_lines), 'text')}"
     )
 
@@ -1474,15 +1521,18 @@ def _format_grep_summary(
     total_files = len(counts_by_file)
     ranked = sorted(counts_by_file.items(), key=lambda item: (-item[1], item[0]))
     shown = ranked[:MAX_GREP_SUMMARY_FILES]
-    lines = [f"{fpath} ({count} matches)" for fpath, count in shown]
+    lines = [f"{fpath} ({_plural(count, 'match', 'matches')})" for fpath, count in shown]
     if total_files > MAX_GREP_SUMMARY_FILES:
-        lines.append(f"... (+{total_files - MAX_GREP_SUMMARY_FILES} more files)")
+        extra_files = total_files - MAX_GREP_SUMMARY_FILES
+        lines.append(f"... (+{_plural(extra_files, 'more file')})")
     note = (
         "\n> Too many matches — counters-only summary. "
         f"Narrow scope: `GREP: {pattern} | path/to/dir`."
     )
+    matches_str = _plural(total_matches, "match", "matches")
+    files_str = _plural(total_files, "file")
     return _OpResult(
-        f"## GREP: {label} ({total_matches} matches in {total_files} files, summary)\n"
+        f"## GREP: {label} ({matches_str} in {files_str}, summary)\n"
         f"{_code_fence(chr(10).join(lines), 'text')}{note}",
         "TRUNCATED",
         "summary",
@@ -1511,21 +1561,21 @@ def _format_grouped_grep_matches(
             else:
                 file_entries.append(_clip_grep_line(raw_line))
         shown_matches += len(file_entries)
-        block = [f"{fpath} ({len(raw_lines)} matches)", *file_entries]
+        block = [f"{fpath} ({_plural(len(raw_lines), 'match', 'matches')})", *file_entries]
         omitted = len(raw_lines) - len(file_entries)
         if omitted > 0:
             truncated = True
-            block.append(f"... (+{omitted} more matches in {fpath})")
+            block.append(f"... (+{_plural(omitted, 'more match', 'more matches')} in {fpath})")
         _append_grep_block(out_lines, block)
 
     note = ""
     if truncated:
         note = (
-            f"\n> Showing {shown_matches} of {len(scan.filtered)} matches. "
+            f"\n> Showing {shown_matches} of {_plural(len(scan.filtered), 'match', 'matches')}. "
             f"Narrow scope: `GREP: {pattern} | path/to/dir`."
         )
     return _OpResult(
-        f"## GREP: {label} ({len(scan.filtered)} matches)\n"
+        f"## GREP: {label} ({_plural(len(scan.filtered), 'match', 'matches')})\n"
         f"{_code_fence(chr(10).join(out_lines), 'text')}{note}",
         "TRUNCATED" if truncated else "OK",
     )
@@ -1537,10 +1587,7 @@ def _format_grep_fallback(
     scan: _GrepScanResult,
 ) -> _OpResult:
     if scan.parsed_matches == len(scan.filtered):
-        if (
-            len(scan.filtered) > GREP_CONTEXT_MAX_MATCHES
-            or len(scan.matches_by_file) > GREP_CONTEXT_MAX_FILES
-        ):
+        if len(scan.filtered) > MAX_GREP_RESULTS:
             return _format_grep_summary(header_label, pattern, scan)
         return _format_grouped_grep_matches(header_label, pattern, scan)
 
@@ -1549,12 +1596,14 @@ def _format_grep_fallback(
     note = ""
     if truncated:
         note = (
-            f"\n> Showing {MAX_GREP_RESULTS} of {len(scan.filtered)} matches. "
+            f"\n> Showing {MAX_GREP_RESULTS} of "
+            f"{_plural(len(scan.filtered), 'match', 'matches')}. "
             f"Narrow scope: `GREP: {pattern} | path/to/dir`."
         )
     body = chr(10).join(shown)
     return _OpResult(
-        f"## GREP: {header_label} ({len(scan.filtered)} matches)\n{_code_fence(body, 'text')}{note}",
+        f"## GREP: {header_label} ({_plural(len(scan.filtered), 'match', 'matches')})\n"
+        f"{_code_fence(body, 'text')}{note}",
         "TRUNCATED" if truncated else "OK",
     )
 
@@ -1732,6 +1781,7 @@ def _execute_single_op(
     stack: str,
     allow_test: bool,
     remaining_tokens: int,
+    seen_keys: set[tuple[str, str, str, str]] | None = None,
 ) -> _OpResult:
     if op.kind == "ERROR":
         return _OpResult(f"## ERROR\n{op.error}", "ERROR")
@@ -1741,9 +1791,10 @@ def _execute_single_op(
             op,
             ignore_pattern,
             max_chars=_read_char_budget(remaining_tokens),
+            seen_keys=seen_keys,
         )
     if op.kind == "SIG":
-        return _exec_sig(repo_root, op, ignore_pattern)
+        return _exec_sig(repo_root, op, ignore_pattern, seen_keys=seen_keys)
     if op.kind == "GLOB":
         return _exec_glob(repo_root, op, ignore_pattern)
     if op.kind == "GREP":
@@ -1812,7 +1863,10 @@ def _compact_read_result(
     read_op, sym_err_result = _resolve_symbol_read_op(target, rel, loaded, op)
     if sym_err_result is not None:
         return result
-    return _pick_compacted_read(target, rel, loaded, read_op, result, avail_tokens)
+    compacted = _pick_compacted_read(target, rel, loaded, read_op, result, avail_tokens)
+    if result.cache_key is not None and compacted.cache_key is None:
+        return replace(compacted, cache_key=result.cache_key)
+    return compacted
 
 
 def _pick_compacted_read(
@@ -1869,7 +1923,7 @@ def _compact_grep_result(
         return plain
     for max_res in (20, 10, 5):
         footer = (
-            f"> [TRUNCATED] Showing {max_res} matches. "
+            f"> [TRUNCATED] Showing {_plural(max_res, 'match', 'matches')}. "
             f"Narrow scope: `GREP: {op.arg} | path/to/dir`."
         )
         trimmed = _trim_fenced_body(plain.text, max_res, footer=footer)
@@ -2018,6 +2072,7 @@ def execute_request_text(
 
     sections: list[str] = [REQUEST_RESPONSE_MARKER]
     manifest: list[tuple[str, RequestOp, str]] = []
+    seen_keys: set[tuple[str, str, str, str]] = set()
     used_tokens = estimate_tokens(REQUEST_RESPONSE_MARKER)
     budget_truncated = False
     content_budget = max(0, budget - reserve_tokens)
@@ -2031,6 +2086,7 @@ def execute_request_text(
             stack=stack,
             allow_test=allow_test,
             remaining_tokens=avail_tokens,
+            seen_keys=seen_keys,
         )
         block_tokens = estimate_tokens(result.text)
         if used_tokens + block_tokens > content_budget:
@@ -2052,6 +2108,8 @@ def execute_request_text(
         sections.append(result.text)
         manifest.append((result.status, op, result.detail))
         used_tokens += block_tokens
+        if result.status in ("OK", "TRUNCATED") and result.cache_key is not None:
+            seen_keys.add(result.cache_key)
 
     return _finalize_request_response(
         sections,

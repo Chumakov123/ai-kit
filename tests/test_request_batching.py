@@ -134,13 +134,13 @@ def test_exec_grep_budget_higher_ceiling_imports_and_adaptive_radius(
     assert "escape_link.py" not in resp
 
     # Trivial import lines stay single-line without ±2 expansion
-    assert "pkg/imp_0.py (1 matches)\n2: from pkg.helpers import helper_fn" in resp
-    imp_block = next(b for b in resp.split("\n--\n") if "pkg/imp_0.py (1 matches)" in b)
+    assert "pkg/imp_0.py (1 match)\n2: from pkg.helpers import helper_fn" in resp
+    imp_block = next(b for b in resp.split("\n--\n") if "pkg/imp_0.py (1 match)" in b)
     assert "1- # header" not in imp_block
     assert "3- x = 1" not in imp_block
 
     # Call-site windows include fixed ±2 context
-    assert "pkg/use_0.py (1 matches)" in resp
+    assert "pkg/use_0.py (1 match)" in resp
     assert "5- pad_5 = 5" in resp
     assert "7: res_0 = helper_fn(0)" in resp
     assert "9- pad_9 = 9" in resp
@@ -311,4 +311,52 @@ def test_exec_grep_import_only_quota_limits_and_reports_omitted(
     assert "5: from pkg.extra_4 import quota_fn" not in resp
     assert "pkg/imp_03.py" not in resp
     assert "... (+3 import lines hidden)" in resp
-    assert "pkg/use_0.py (1 matches)\n1: res = quota_fn()" in resp
+    assert "pkg/use_0.py (1 match)\n1: res = quota_fn()" in resp
+
+
+def test_exec_grep_three_tier_boundaries_and_singular_grammar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_git_repo(tmp_path)
+    (repo / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+
+    for f_idx in range(3):
+        lines: list[str] = []
+        for m_idx in range(5):
+            lines.extend([f"b15_{f_idx}_{m_idx}_{k} = {k}" for k in range(3)])
+            lines.append(f"tier15_fn({f_idx}, {m_idx})")
+        (repo / f"b15_{f_idx}.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    for f_idx in range(4):
+        (repo / f"b16_{f_idx}.py").write_text(
+            "\n".join(f"tier16_fn({f_idx}, {m})" for m in range(4)) + "\n",
+            encoding="utf-8",
+        )
+
+    for f_idx in range(5):
+        (repo / f"b40_{f_idx}.py").write_text(
+            "\n".join(f"tier40_fn({f_idx}, {m})" for m in range(8)) + "\n",
+            encoding="utf-8",
+        )
+
+    (repo / "b41_only.py").write_text(
+        "\n".join(f"tier41_fn({m})" for m in range(41)) + "\n",
+        encoding="utf-8",
+    )
+    _commit_all(repo)
+
+    monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
+    req = textwrap.dedent("""\
+    <<<<<<< REQUEST
+    GREP: tier15_fn
+    GREP: tier16_fn
+    GREP: tier40_fn
+    GREP: tier41_fn
+    >>>>>>> END
+    """)
+    rc, resp = execute_request_text(req, repo, max_tokens=60000)
+    assert rc == 0
+    assert "## GREP: tier15_fn (15 matches, context ±2)" in resp
+    assert "## GREP: tier16_fn (16 matches)" in resp
+    assert "## GREP: tier40_fn (40 matches)" in resp
+    assert "## GREP: tier41_fn (41 matches in 1 file, summary)" in resp

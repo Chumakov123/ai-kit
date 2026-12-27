@@ -44,15 +44,15 @@ Tool selection:
 | --- | --- | --- |
 | `GLOB` | List paths and line counts | `GLOB: pattern_or_dir` |
 | `GREP` | Search regex/text, optional dir/file scope | `GREP: regex` (or scoped) |
-| `SIG` | Inspect AST signatures and `[sha:]` | `SIG: path [sha:xxxxxxxx]` |
-| `READ` | Read file, range, `:line`, or `.py` `::Symbol` | `READ: path[:start-end] [sha:...]` |
+| `SIG` | Inspect AST signatures and `[sha:]` | `SIG: path` |
+| `READ` | Read file, range, `:line`, or `.py` `::Symbol` | `READ: path[:start-end]` |
 | `TEST` | Run tests or `ruff` (`--allow-test`) | `TEST: target` (`all`, `ruff`, path) |
 
 <<<<<<< REQUEST
 GLOB: pattern_or_dir
 GREP: regex [| path]
-SIG: path/to/file [sha:xxxxxxxx]
-READ: path/to/file[:start-end|:line|::Symbol] [sha:xxxxxxxx]
+SIG: path/to/file
+READ: path/to/file[:start-end|:line|::Symbol]
 TEST: path_or_target
 >>>>>>> END"""
 
