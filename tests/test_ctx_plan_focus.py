@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import io
+import subprocess
 from pathlib import Path
 
 import pytest
 
 from ai_kit.commands import ctx
 from ai_kit.commands.ctx import PLAN_WRITE_EXAMPLE, builtin_prompt
+from ai_kit.core.cli_io import emit_output as real_emit_output
 from ai_kit.core.contracts import (
     PATCH_BLOCK_INSTRUCTIONS,
     PROMPT_OUTPUT_MARKER,
@@ -461,3 +464,249 @@ def test_ctx_code_active_step_without_paths_falls_back_to_lazy(
     assert rc == 0
     assert "Автовыбор файлов (git log)" in err
     assert "## File: src/demo/only.py" in out
+
+
+def _capture_summaries(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    summaries: list[str] = []
+
+    def _capture_emit(
+        output: str,
+        *,
+        to_stdout: bool,
+        max_tokens: int,
+        summary_line: str = "",
+        large_hint: str = "",
+    ) -> int:
+        summaries.append(summary_line)
+        return real_emit_output(
+            output,
+            to_stdout=to_stdout,
+            max_tokens=max_tokens,
+            summary_line=summary_line,
+            large_hint=large_hint,
+        )
+
+    monkeypatch.setattr(ctx, "emit_output", _capture_emit)
+    return summaries
+
+
+def test_ctx_plan_autofocuses_map_with_crlf_ignores_and_no_paired_tests(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _make_py_repo(tmp_path)
+    _write(repo / "src/demo/second_mod.py", "def second_func() -> int:\n    return 2\n")
+    _write(repo / "uv.lock", "LOCK_SECRET = 1\n")
+    outside = _write(tmp_path.parent / "outside_map.py", "OUTSIDE_MAP_SECRET = 1\n")
+    link = repo / "src/demo/map_link.py"
+    try:
+        link.symlink_to(outside)
+    except OSError:
+        link = None
+
+    raw_map = (
+        "# Map: Demo\n\n"
+        "## Candidates\n"
+        "- `src/demo/second_mod.py` — `second_func`\n"
+        "- `src/demo/active_mod.py` — `run_active`\n"
+        "- `src/demo/second_mod.py` — duplicate\n"
+        "- `src/demo/missing_map_mod.py` — absent\n"
+        "- `uv.lock` — ignored\n"
+        "- `../outside_map.py` — traversal\n"
+        "- `src/demo/map_link.py` — symlink\n"
+    )
+    map_path = repo / ".ai/current-map.md"
+    map_path.parent.mkdir(parents=True, exist_ok=True)
+    map_path.write_bytes(b"\xef\xbb\xbf" + raw_map.replace("\n", "\r\n").encode("utf-8"))
+
+    summaries = _capture_summaries(monkeypatch)
+    rc, out, err = _run_ctx(monkeypatch, capsys, repo, ["plan", "--stdout", "-t", "Спланируй"])
+    assert rc == 0
+    assert (
+        "Автофокус карты (current-map.md): src/demo/second_mod.py, src/demo/active_mod.py" in err
+    )
+    assert "map-focus" in summaries[-1]
+
+    # Preserves order, omits paired tests, skips missing/ignored/traversal/symlink paths.
+    before_map = out.split("### Exploration map (.ai/current-map.md)", 1)[0]
+    idx_second = before_map.index("## File: src/demo/second_mod.py")
+    idx_active = before_map.index("## File: src/demo/active_mod.py")
+    assert idx_second < idx_active
+    assert "test_active_mod.py" not in before_map
+    assert "missing_map_mod.py" not in before_map
+    assert "uv.lock" not in before_map
+    assert "outside_map.py" not in before_map
+    assert "map_link.py" not in before_map
+    assert "OUTSIDE_MAP_SECRET" not in out
+    assert "LOCK_SECRET" not in out
+    assert "missing_map_mod.py" not in err
+    assert "uv.lock" not in err
+    assert "outside_map.py" not in err
+    assert "map_link.py" not in err
+
+    # Map block attached without leading BOM, before task block and user request.
+    assert "### Exploration map (.ai/current-map.md)\n# Map: Demo" in out
+    idx_map = out.index("### Exploration map (.ai/current-map.md)")
+    idx_task = out.index("### Current task (.ai/current-task.md)")
+    idx_req = out.index("### User request\nСпланируй")
+    assert idx_active < idx_map < idx_task < idx_req
+
+
+def test_ctx_plan_map_fallback_when_empty_or_no_valid_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _make_py_repo(tmp_path)
+    _write(repo / "uv.lock", "LOCK = 1\n")
+    monkeypatch.setattr(
+        ctx,
+        "infer_lazy_paths",
+        lambda *_a, **_kw: (["src/demo/explicit_mod.py"], "git log"),
+    )
+    summaries = _capture_summaries(monkeypatch)
+
+    map_path = repo / ".ai/current-map.md"
+    map_path.write_bytes(b"\xef\xbb\xbf  \r\n\t\n")
+    rc_empty, out_empty, err_empty = _run_ctx(monkeypatch, capsys, repo, ["plan", "--stdout"])
+    assert rc_empty == 0
+    assert "Автовыбор файлов (git log)" in err_empty
+    assert "Автофокус карты" not in err_empty
+    assert "map-focus" not in summaries[-1]
+    assert "### Exploration map (.ai/current-map.md)" not in out_empty
+    assert "## File: src/demo/explicit_mod.py" in out_empty
+
+    map_path.write_text(
+        "# Map\n- `src/demo/absent.py`\n- `../outside.py`\n- `uv.lock`\n",
+        encoding="utf-8",
+    )
+    rc_inv, out_inv, err_inv = _run_ctx(monkeypatch, capsys, repo, ["plan", "--stdout"])
+    assert rc_inv == 0
+    assert "Автовыбор файлов (git log)" in err_inv
+    assert "Автофокус карты" not in err_inv
+    assert "map-focus" not in summaries[-1]
+    assert "### Exploration map (.ai/current-map.md)" in out_inv
+    assert "## File: src/demo/explicit_mod.py" in out_inv
+
+
+def test_ctx_plan_map_priority_explicit_stdin_and_last(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _make_py_repo(tmp_path)
+    _write(repo / ".ai/current-map.md", "# Map\n- `src/demo/active_mod.py`\n")
+    summaries = _capture_summaries(monkeypatch)
+
+    # Explicit path wins over map autofocus, map block still attached.
+    rc_exp, out_exp, err_exp = _run_ctx(
+        monkeypatch, capsys, repo, ["plan", "--stdout", "src/demo/explicit_mod.py"]
+    )
+    assert rc_exp == 0
+    assert "Автофокус карты" not in err_exp
+    assert "map-focus" not in summaries[-1]
+    assert "## File: src/demo/explicit_mod.py" in out_exp
+    assert "## File: src/demo/active_mod.py" not in out_exp
+    assert "### Exploration map (.ai/current-map.md)" in out_exp
+
+    # Stdin paths win over map autofocus, map block still attached.
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(ctx, "find_repo_root", lambda require_git=True: None)
+    monkeypatch.setattr(ctx.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(ctx.sys, "stdin", io.StringIO("src/demo/explicit_mod.py\n"))
+    rc_stdin = ctx.main(["plan", "--stdout"])
+    cap_stdin = capsys.readouterr()
+    assert rc_stdin == 0
+    assert "Автофокус карты" not in cap_stdin.err
+    assert "map-focus" not in summaries[-1]
+    assert "## File: src/demo/explicit_mod.py" in cap_stdin.out
+    assert "## File: src/demo/active_mod.py" not in cap_stdin.out
+    assert "### Exploration map (.ai/current-map.md)" in cap_stdin.out
+
+    # --last wins over map autofocus, map block still attached.
+    subprocess.run(["git", "init"], check=True, cwd=repo, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "t@e.com"],
+        check=True,
+        cwd=repo,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test"],
+        check=True,
+        cwd=repo,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "add", "src/demo/explicit_mod.py"],
+        check=True,
+        cwd=repo,
+        capture_output=True,
+    )
+    subprocess.run(["git", "commit", "-m", "init"], check=True, cwd=repo, capture_output=True)
+
+    monkeypatch.setattr(ctx, "find_repo_root", lambda require_git=True: repo)
+    monkeypatch.setattr(ctx.sys, "stdin", io.StringIO(""))
+    monkeypatch.setattr(ctx.sys.stdin, "isatty", lambda: True)
+    rc_last = ctx.main(["plan", "--last", "--stdout"])
+    cap_last = capsys.readouterr()
+    assert rc_last == 0
+    assert "Автофокус карты" not in cap_last.err
+    assert "last" in summaries[-1]
+    assert "map-focus" not in summaries[-1]
+    assert "## File: src/demo/explicit_mod.py" in cap_last.out
+    assert "## File: src/demo/active_mod.py" not in cap_last.out
+    assert "### Exploration map (.ai/current-map.md)" in cap_last.out
+
+
+def test_ctx_plan_no_map_and_independence_from_no_task(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _make_py_repo(tmp_path)
+    _write(repo / "src/demo/map_only_mod.py", "def map_only() -> int:\n    return 5\n")
+    _write(repo / ".ai/current-map.md", "# Map\n- `src/demo/map_only_mod.py`\n")
+    summaries = _capture_summaries(monkeypatch)
+
+    # --no-map disables both autofocus and map attachment while keeping task block.
+    rc_no_map, out_no_map, err_no_map = _run_ctx(
+        monkeypatch, capsys, repo, ["plan", "--no-map", "--stdout"]
+    )
+    assert rc_no_map == 0
+    assert "Автофокус карты" not in err_no_map
+    assert "Автовыбор файлов (current-task.md)" in err_no_map
+    assert "map-focus" not in summaries[-1]
+    assert "### Exploration map (.ai/current-map.md)" not in out_no_map
+    assert "### Current task (.ai/current-task.md)" in out_no_map
+    assert "## File: src/demo/map_only_mod.py" not in out_no_map
+
+    # --no-task keeps both map autofocus and map attachment while hiding task block.
+    rc_no_task, out_no_task, err_no_task = _run_ctx(
+        monkeypatch, capsys, repo, ["plan", "--no-task", "--stdout"]
+    )
+    assert rc_no_task == 0
+    assert "Автофокус карты (current-map.md): src/demo/map_only_mod.py" in err_no_task
+    assert "map-focus" in summaries[-1]
+    assert "### Exploration map (.ai/current-map.md)" in out_no_task
+    assert "### Current task (.ai/current-task.md)" not in out_no_task
+    assert "## File: src/demo/map_only_mod.py" in out_no_task
+
+
+@pytest.mark.parametrize("mode", ["code", "test", "audit", "map"])
+def test_ctx_map_not_attached_in_other_modes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: str,
+) -> None:
+    repo = _make_py_repo(tmp_path)
+    _write(repo / ".ai/current-map.md", "# Map\nMAP_ONLY_SENTINEL\n- `src/demo/active_mod.py`\n")
+    rc, out, err = _run_ctx(
+        monkeypatch, capsys, repo, [mode, "--stdout", "src/demo/explicit_mod.py"]
+    )
+    assert rc == 0
+    assert "Автофокус карты" not in err
+    assert "### Exploration map (.ai/current-map.md)" not in out
+    assert "MAP_ONLY_SENTINEL" not in out

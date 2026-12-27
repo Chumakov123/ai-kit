@@ -11,6 +11,7 @@ from ai_kit.core.android import is_ignored_repo_path
 from ai_kit.core.git_repo import safe_resolve_repo_path
 
 TASK_FILE_REL = ".ai/current-task.md"
+MAP_FILE_REL = ".ai/current-map.md"
 ARCHIVE_DIR_REL = ".ai/archive"
 
 _LINE_SPLIT_RE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+")
@@ -385,6 +386,27 @@ def load_task_plan(repo_root: Path, *, task_file: Path | None = None) -> TaskPla
     return parse_task_plan(raw)
 
 
+def load_context_map(repo_root: Path, *, map_file: Path | None = None) -> str | None:
+    path = _resolve_plan_path(repo_root, map_file, MAP_FILE_REL)
+    raw = _read_utf8_if_file(path)
+    if raw is None or not raw.lstrip(_UTF8_BOM).strip():
+        return None
+    return raw
+
+
+def clear_context_map(repo_root: Path, *, map_file: Path | None = None) -> bool:
+    path = _resolve_plan_path(repo_root, map_file, MAP_FILE_REL)
+    if path is None:
+        return False
+    try:
+        if not path.is_file():
+            return False
+        path.unlink()
+    except OSError:
+        return False
+    return True
+
+
 def render_active_step(
     plan: TaskPlan,
     *,
@@ -513,6 +535,8 @@ def archive_plan(
     now: datetime | None = None,
     task_file: Path | None = None,
     archive_dir: Path | None = None,
+    map_file: Path | None = None,
+    clear_map: bool = True,
 ) -> Path | None:
     src_path = _resolve_plan_path(repo_root, task_file, TASK_FILE_REL)
     if src_path is None or not src_path.is_file():
@@ -535,6 +559,8 @@ def archive_plan(
 
     with suppress(OSError):
         src_path.unlink()
+    if clear_map and (task_file is None or map_file is not None):
+        clear_context_map(repo_root, map_file=map_file)
     return dest_path
 
 

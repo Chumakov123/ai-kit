@@ -8,8 +8,11 @@ import pytest
 
 from ai_kit.core.config import read_current_task
 from ai_kit.core.task_plan import (
+    MAP_FILE_REL,
     archive_plan,
+    clear_context_map,
     extract_step_paths,
+    load_context_map,
     load_task_plan,
     mark_plan_step_done,
     mark_step_done,
@@ -704,3 +707,129 @@ def test_bilingual_task_plan_parsing_and_render() -> None:
         "## Progress\nStep 2 of 2\n\n"
         "## Active step\n- [ ] Шаг 2: Реализация"
     )
+
+
+def test_load_and_clear_context_map_basics_and_encoding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    map_path = tmp_path / MAP_FILE_REL
+    assert load_context_map(tmp_path) is None
+    assert clear_context_map(tmp_path) is False
+
+    for empty_data in (b"", b"   \r\n\t\n", "\ufeff  \r\n".encode("utf-8")):
+        _write_bytes(map_path, empty_data)
+        assert load_context_map(tmp_path) is None
+
+    _write_bytes(map_path, b"# Map\r\n- bad \xff byte\r\n")
+    loaded = load_context_map(tmp_path)
+    assert loaded == "# Map\r\n- bad \ufffd byte\r\n"
+
+    assert clear_context_map(tmp_path) is True
+    assert not map_path.exists()
+    assert clear_context_map(tmp_path) is False
+
+    map_path.mkdir(parents=True)
+    assert load_context_map(tmp_path) is None
+    assert clear_context_map(tmp_path) is False
+    assert map_path.is_dir()
+
+    custom_map = _write_bytes(tmp_path / "custom-map.md", b"# Custom\n")
+    assert load_context_map(tmp_path, map_file=custom_map) == "# Custom\n"
+
+    def fail_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self == custom_map:
+            raise PermissionError("denied")
+
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+    assert clear_context_map(tmp_path, map_file=custom_map) is False
+    assert custom_map.exists()
+
+    monkeypatch.undo()
+    assert clear_context_map(tmp_path, map_file=custom_map) is True
+    assert not custom_map.exists()
+
+
+def test_context_map_rejects_symlinks_and_outside_paths(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside-map.md"
+    _write_bytes(outside, b"# Secret\n")
+
+    sym_map = repo / MAP_FILE_REL
+    if not _make_symlink(sym_map, outside):
+        pytest.skip("symlinks are not supported in this environment")
+
+    assert load_context_map(repo) is None
+    assert clear_context_map(repo) is False
+    assert outside.exists()
+
+    sym_override = repo / "override-link.md"
+    _make_symlink(sym_override, outside)
+    assert load_context_map(repo, map_file=sym_override) is None
+    assert clear_context_map(repo, map_file=sym_override) is False
+    assert outside.exists()
+
+    repo_ai_link = tmp_path / "repo-ai-link"
+    repo_ai_link.mkdir()
+    outside_dir = tmp_path / "outside-ai"
+    outside_map = _write_bytes(outside_dir / "current-map.md", b"# Outside dir\n")
+    _make_symlink(repo_ai_link / ".ai", outside_dir)
+
+    assert load_context_map(repo_ai_link) is None
+    assert clear_context_map(repo_ai_link) is False
+    assert outside_map.exists()
+
+
+def test_archive_plan_context_map_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 12, 27, 13, 35, 0)
+    task_path = tmp_path / ".ai" / "current-task.md"
+    map_path = tmp_path / MAP_FILE_REL
+
+    # Default archive_plan removes repository map
+    _write_bytes(task_path, b"- [x] done\n")
+    _write_bytes(map_path, b"# Map\n")
+    assert archive_plan(tmp_path, now=now) is not None
+    assert not task_path.exists()
+    assert not map_path.exists()
+
+    # clear_map=False preserves repository map
+    _write_bytes(task_path, b"- [x] done\n")
+    _write_bytes(map_path, b"# Keep map\n")
+    assert archive_plan(tmp_path, now=now, clear_map=False) is not None
+    assert not task_path.exists()
+    assert map_path.read_bytes() == b"# Keep map\n"
+
+    # Override task_file without map_file preserves repository map
+    custom_task = _write_bytes(tmp_path / "custom-task.md", b"- [x] custom\n")
+    assert archive_plan(tmp_path, now=now, task_file=custom_task) is not None
+    assert not custom_task.exists()
+    assert map_path.read_bytes() == b"# Keep map\n"
+
+    # Override task_file with explicit map_file clears only custom_map
+    _write_bytes(custom_task, b"- [x] custom 2\n")
+    custom_map = _write_bytes(tmp_path / "custom-map.md", b"# Custom map\n")
+    assert (
+        archive_plan(tmp_path, now=now, task_file=custom_task, map_file=custom_map)
+        is not None
+    )
+    assert not custom_task.exists()
+    assert not custom_map.exists()
+    assert map_path.read_bytes() == b"# Keep map\n"
+
+    # Failed archive leaves both task and map intact
+    _write_bytes(task_path, b"- [x] failed\n")
+    real_open = Path.open
+
+    def fail_xb_open(self: Path, mode: str = "r", *args, **kwargs):
+        if mode == "xb":
+            raise PermissionError("denied")
+        return real_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fail_xb_open)
+    assert archive_plan(tmp_path, now=now) is None
+    assert task_path.exists()
+    assert map_path.read_bytes() == b"# Keep map\n"

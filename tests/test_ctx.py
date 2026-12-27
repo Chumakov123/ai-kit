@@ -6,7 +6,13 @@ from pathlib import Path
 
 import pytest
 
-from ai_kit.commands.ctx import _extract_logs_count, builtin_prompt, main
+from ai_kit.commands.ctx import (
+    MAP_WRITE_EXAMPLE,
+    _extract_logs_count,
+    build_parser,
+    builtin_prompt,
+    main,
+)
 from ai_kit.core.cli_io import emit_output as real_emit_output
 from ai_kit.core.ctx_builder import infer_lazy_paths
 from ai_kit.core.git_repo import run_git
@@ -898,3 +904,74 @@ def test_ctx_kotlin_without_repomix_statuses_and_sha(
     assert "⋮----" not in cap.out
     assert "def helper():" in cap.out
     assert "return 2" not in cap.out
+
+
+def test_map_prompt_variants_and_fast_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    map_default = builtin_prompt("map", "python", fast=False)
+    map_fast = builtin_prompt("map", "python", fast=True)
+
+    for section in ("## Candidates", "## Invariants & constraints", "## Open questions"):
+        assert section in MAP_WRITE_EXAMPLE
+        assert section in map_default
+        assert section in map_fast
+
+    assert "WRITE: .ai/current-map.md" in map_default
+    assert "<<<<<<< CONTENT" in map_default
+    assert ">>>>>>> END" in map_default
+    assert "Summarize concisely from facts only:" in map_default
+    assert 'When the user replies with "save"' in map_default
+    assert "Do not ask questions." not in map_default
+
+    assert "WRITE: .ai/current-map.md" in map_fast
+    assert "<<<<<<< CONTENT" in map_fast
+    assert ">>>>>>> END" in map_fast
+    assert "Do not ask questions." in map_fast
+    assert "Immediately output only a concise factual map" in map_fast
+    assert "Summarize concisely from facts only:" not in map_fast
+    assert 'replies with "save"' not in map_fast
+
+    assert len(MAP_WRITE_EXAMPLE) <= 350
+    assert len(map_fast) < len(map_default)
+
+    help_text = build_parser().format_help()
+    assert ".ai/current-map.md" in help_text
+    assert ".ai/current-task.md" in help_text
+
+    _init_git(tmp_path)
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nrequires-python=">=3.11"\n', encoding="utf-8"
+    )
+    (tmp_path / "app.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+    ai_dir = tmp_path / ".ai"
+    ai_dir.mkdir()
+    (ai_dir / "current-task.md").write_text("TASK_LEAK_SENTINEL", encoding="utf-8")
+    (ai_dir / "current-map.md").write_text("OLD_MAP_SENTINEL", encoding="utf-8")
+    subprocess.run(["git", "add", "."], check=True, cwd=tmp_path, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], check=True, cwd=tmp_path, capture_output=True)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("ai_kit.commands.ctx.shutil.which", lambda _n: None)
+
+    assert main(["map", "--fast", "--stdout", "app.py"]) == 0
+    out_fast = capsys.readouterr().out
+    assert "TASK_LEAK_SENTINEL" not in out_fast
+    assert "OLD_MAP_SENTINEL" not in out_fast
+    assert "### Current task" not in out_fast
+    assert "Do not ask questions." in out_fast
+    assert "WRITE: .ai/current-map.md" in out_fast
+    assert "## Candidates" in out_fast
+    assert "## Invariants & constraints" in out_fast
+    assert "## Open questions" in out_fast
+    assert "app.py" in out_fast
+
+    assert main(["map", "--stdout", "app.py"]) == 0
+    out_default = capsys.readouterr().out
+    assert "TASK_LEAK_SENTINEL" not in out_default
+    assert "OLD_MAP_SENTINEL" not in out_default
+    assert "Summarize concisely from facts only:" in out_default
+    assert 'When the user replies with "save"' in out_default
+    assert "WRITE: .ai/current-map.md" in out_default

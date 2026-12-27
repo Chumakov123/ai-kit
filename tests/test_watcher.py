@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -611,3 +612,37 @@ def test_handle_watch_verify_notifies_before_step_done_with_and_without_auto_dif
         "verify",
         "notify:ai-apply ⚠️:Патч применён, но проверка упала — лог в буфере",
     ]
+
+
+def test_patch_touches_task_file_includes_map_file_and_skips_step_done(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    map_patch = _write_block(".ai/current-map.md", "# Map", directive="WRITE")
+    map_patch_mixed = _write_block(".AI/Current-Map.MD", "# Map", directive="WRITE")
+    task_patch = _write_block(".ai/current-task.md", "# Task", directive="WRITE")
+    other_patch = _write_block("src/app.py", "x = 1", directive="WRITE")
+
+    assert watcher_mod._patch_touches_task_file(map_patch, tmp_path)
+    assert watcher_mod._patch_touches_task_file(task_patch, tmp_path)
+    assert not watcher_mod._patch_touches_task_file(other_patch, tmp_path)
+
+    monkeypatch.setattr(watcher_mod, "os", SimpleNamespace(name="posix"))
+    assert not watcher_mod._patch_touches_task_file(map_patch_mixed, tmp_path)
+
+    monkeypatch.setattr(watcher_mod, "os", SimpleNamespace(name="nt"))
+    assert watcher_mod._patch_touches_task_file(map_patch_mixed, tmp_path)
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        watcher_mod, "load_task_plan", lambda _root: calls.append("load") or None
+    )
+    monkeypatch.setattr(
+        watcher_mod, "_confirm_step_done", lambda *_a, **_k: calls.append("confirm") or False
+    )
+    monkeypatch.setattr(
+        watcher_mod, "mark_plan_step_done", lambda *_a, **_k: calls.append("mark") or None
+    )
+
+    watcher_mod._maybe_handle_step_done(tmp_path, map_patch, watch=True)
+    watcher_mod._maybe_handle_step_done(tmp_path, map_patch_mixed, watch=True)
+    assert calls == []

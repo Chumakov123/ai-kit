@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 
+from ai_kit.commands.ctx import MAP_WRITE_EXAMPLE, builtin_prompt
 from ai_kit.core.contracts import (
     PATCH_BLOCK_INSTRUCTIONS,
     PROMPT_OUTPUT_MARKER,
@@ -186,3 +187,24 @@ def test_fence_helpers_and_dynamic_diff_ignore_marker() -> None:
     )
     assert not is_outgoing_prompt(patch_mentioning_diff_header)
     assert is_patch_payload(patch_mentioning_diff_header)
+
+
+def test_map_prompt_and_write_payload_contract_classification() -> None:
+    for fast in (False, True):
+        prompt = builtin_prompt("map", "python", fast=fast)
+        assert is_outgoing_prompt(prompt)
+        assert not is_patch_payload(prompt)
+        assert not is_request_payload(prompt)
+
+    map_write_payload = (
+        "WRITE: .ai/current-map.md\n"
+        "<<<<<<< CONTENT\n"
+        "# Map: demo\n"
+        ">>>>>>> END\n"
+    )
+    assert not is_outgoing_prompt(map_write_payload)
+    assert is_patch_payload(map_write_payload)
+    assert not is_request_payload(map_write_payload)
+    assert not is_outgoing_prompt(MAP_WRITE_EXAMPLE)
+    assert is_patch_payload(MAP_WRITE_EXAMPLE)
+    assert not is_request_payload(MAP_WRITE_EXAMPLE)

@@ -29,7 +29,13 @@ from ai_kit.core.contracts import (
 from ai_kit.core.git_repo import safe_resolve_repo_path
 from ai_kit.core.patcher import apply_patch_text, parse_patch_ops
 from ai_kit.core.request import execute_request_text
-from ai_kit.core.task_plan import TASK_FILE_REL, archive_plan, load_task_plan, mark_plan_step_done
+from ai_kit.core.task_plan import (
+    MAP_FILE_REL,
+    TASK_FILE_REL,
+    archive_plan,
+    load_task_plan,
+    mark_plan_step_done,
+)
 from ai_kit.core.toolchains import find_gradle_runner, resolve_venv_bin
 from ai_kit.core.undo import _snapshot_sha_lines, _sync_undo_snapshot_shas, create_undo_snapshot
 from ai_kit.core.verify_output import (
@@ -411,7 +417,10 @@ def _handle_request(
 
 def _patch_touches_task_file(patch_text: str, repo_root: Path) -> bool:
     repo_root_resolved = repo_root.resolve()
-    task_rel = TASK_FILE_REL.casefold() if os.name == "nt" else TASK_FILE_REL
+    is_nt = os.name == "nt"
+    target_rels = tuple(
+        rel.casefold() if is_nt else rel for rel in (TASK_FILE_REL, MAP_FILE_REL)
+    )
     for op in parse_patch_ops(patch_text):
         if op.op_type not in ("PATCH", "WRITE") or not op.rel_path:
             continue
@@ -419,7 +428,7 @@ def _patch_touches_task_file(patch_text: str, repo_root: Path) -> bool:
         if resolved is None:
             continue
         rel_posix = resolved[1].as_posix()
-        if (rel_posix.casefold() if os.name == "nt" else rel_posix) == task_rel:
+        if (rel_posix.casefold() if is_nt else rel_posix) in target_rels:
             return True
     return False
 

@@ -41,6 +41,7 @@ from ai_kit.core.stack import StackKind, detect_stack
 from ai_kit.core.task_plan import (
     TaskPlan,
     extract_step_paths,
+    load_context_map,
     load_task_plan,
     render_active_step,
 )
@@ -67,6 +68,22 @@ _REPLY_IN_RUSSIAN_RULE = (
     "keep code, paths, identifiers, and protocol blocks unchanged."
 )
 FZF_PREVIEW = 'bat --style=numbers --color=always --line-range :120 {} 2>/dev/null || sed -n "1,120p" {}'
+
+MAP_WRITE_EXAMPLE = "\n".join([
+    "WRITE" + ": .ai/current-map.md",
+    "<<<<<<< " + "CONTENT",
+    "# Map: ...",
+    "",
+    "## Candidates",
+    "- `path/to/file` — `symbol_a`, `symbol_b`: brief factual role",
+    "",
+    "## Invariants & constraints",
+    "- ...",
+    "",
+    "## Open questions",
+    "- ...",
+    ">>>>>>> " + "END",
+])
 
 PLAN_WRITE_EXAMPLE = "\n".join([
     "WRITE" + ": .ai/current-task.md",
@@ -134,6 +151,52 @@ def _stack_prompt_profile(
     )
 
 
+def _render_map_prompt(architect: str, *, fast: bool) -> str:
+    if fast:
+        return "\n".join([
+            f"{architect} Analyze the code below.",
+            "",
+            PROMPT_OUTPUT_MARKER,
+            _REPLY_IN_RUSSIAN_RULE,
+            "- Do not write code or patches.",
+            (
+                "- Cite exact file paths and class/function names. "
+                "Do not guess anything absent from context."
+            ),
+            "- Do not ask questions.",
+            (
+                "- Immediately output only a concise factual map inside one ```text block "
+                "(or ````text if it contains ```) using this format:"
+            ),
+            MAP_WRITE_EXAMPLE,
+            "",
+            PROTOCOL_REQUEST_INSTRUCTIONS,
+        ])
+    return "\n".join([
+        f"{architect} Analyze the code below.",
+        "",
+        PROMPT_OUTPUT_MARKER,
+        _REPLY_IN_RUSSIAN_RULE,
+        "- Do not write code or patches.",
+        "- Summarize concisely from facts only:",
+        "  1. Entry points and main components / layers.",
+        "  2. Data flow and state management.",
+        "  3. Key contracts, links, and dependencies.",
+        "  4. Constraints, hidden risks, or non-obvious places (where to look to change X).",
+        (
+            "- Cite exact file paths and class/function names. "
+            "Do not guess anything absent from context."
+        ),
+        (
+            '- When the user replies with "save", output only a concise factual map '
+            "inside one ```text block (or ````text if it contains ```) using this format:"
+        ),
+        MAP_WRITE_EXAMPLE,
+        "",
+        PROTOCOL_REQUEST_INSTRUCTIONS,
+    ])
+
+
 def _render_plan_prompt(architect: str, plan_edges: str, *, fast: bool) -> str:
     if fast:
         return "\n".join([
@@ -171,21 +234,7 @@ def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = Fals
     )
 
     if mode == "map":
-        return "\n".join([
-            f"{architect} Analyze the code below.",
-            "",
-            PROMPT_OUTPUT_MARKER,
-            _REPLY_IN_RUSSIAN_RULE,
-            "- Do not write code or patches.",
-            "- Summarize concisely from facts only:",
-            "  1. Entry points and main components / layers.",
-            "  2. Data flow and state management.",
-            "  3. Key contracts, links, and dependencies.",
-            "  4. Constraints, hidden risks, or non-obvious places (where to look to change X).",
-            "- Cite exact file paths and class/function names. Do not guess anything absent from context.",
-            "",
-            PROTOCOL_REQUEST_INSTRUCTIONS,
-        ])
+        return _render_map_prompt(architect, fast=fast)
 
     if mode == "plan":
         return _render_plan_prompt(architect, plan_edges, fast=fast)
@@ -292,9 +341,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--fast",
         action="store_true",
-        help="For plan mode: generate .ai/current-task.md immediately without Q&A",
+        help="For map/plan modes: generate .ai/current-map.md or .ai/current-task.md immediately",
     )
     p.add_argument("--no-task", action="store_true", help="Do not attach .ai/current-task.md")
+    p.add_argument("--no-map", action="store_true", help="Do not attach .ai/current-map.md")
     p.add_argument(
         "--last",
         action="store_true",
@@ -385,6 +435,7 @@ class _TargetSelection:
     stdin_files: list[str] = field(default_factory=list)
     use_stdin: bool = False
     auto_focused_step: bool = False
+    auto_focused_map: bool = False
     step_new_files: list[str] = field(default_factory=list)
     exit_code: int | None = None
 
@@ -547,6 +598,26 @@ def _try_autofocus_step(
     )
 
 
+def _try_autofocus_map(
+    repo_root: Path,
+    context_map: str,
+    ignore_pattern: str,
+) -> _TargetSelection | None:
+    map_paths = extract_step_paths(context_map, repo_root, ignore_pattern=ignore_pattern)
+    focused_files = list(dict.fromkeys(map_paths.existing))
+    if not focused_files:
+        return None
+    print(
+        f"ℹ️  Автофокус карты (current-map.md): {', '.join(focused_files)}",
+        file=sys.stderr,
+    )
+    return _TargetSelection(
+        stdin_files=focused_files,
+        use_stdin=True,
+        auto_focused_map=True,
+    )
+
+
 def _pick_files_via_fzf(repo_root: Path, git_root: Path | None, mode: str) -> list[str]:
     pool = git_ls_files(git_root) if git_root else walk_repo_files(repo_root)
     prev_cwd = Path.cwd()
@@ -573,6 +644,7 @@ def _select_default_paths(
     *,
     use_task: bool,
     task_plan: TaskPlan | None,
+    context_map: str | None = None,
 ) -> _TargetSelection:
     if (
         mode == "code"
@@ -581,6 +653,10 @@ def _select_default_paths(
         and not task_plan.is_completed
     ):
         focused = _try_autofocus_step(repo_root, task_plan, ignore_pattern)
+        if focused is not None:
+            return focused
+    elif mode == "plan" and context_map is not None:
+        focused = _try_autofocus_map(repo_root, context_map, ignore_pattern)
         if focused is not None:
             return focused
 
@@ -618,6 +694,7 @@ def _resolve_targets(
     paths: list[str],
     ignore_pattern: str,
     task_plan: TaskPlan | None,
+    context_map: str | None = None,
 ) -> _TargetSelection:
     if args.last:
         return _select_last_commit_target(repo_root, git_root, paths, ignore_pattern)
@@ -634,6 +711,7 @@ def _resolve_targets(
         ignore_pattern,
         use_task=not args.no_task,
         task_plan=task_plan,
+        context_map=context_map,
     )
 
 
@@ -1139,6 +1217,18 @@ def _load_mode_prompt(
     return builtin_prompt(mode, stack, fast=fast)
 
 
+def _build_map_file_block(
+    mode: str,
+    context_map: str | None,
+    *,
+    no_map: bool,
+) -> str:
+    if no_map or mode != "plan" or not context_map:
+        return ""
+    text = context_map.lstrip("\ufeff").strip()
+    return f"### Exploration map (.ai/current-map.md)\n{text}" if text else ""
+
+
 def _build_task_file_block(
     repo_root: Path,
     mode: str,
@@ -1165,6 +1255,7 @@ def _assemble_output(
     packed: str,
     extras: _ModeExtras,
     docs_block: str,
+    map_file_block: str = "",
     task_file_block: str,
     task_query: str,
 ) -> str:
@@ -1176,6 +1267,7 @@ def _assemble_output(
         extras.deps_block,
         extras.sha_block,
         extras.new_files_block,
+        map_file_block,
         task_file_block,
         f"### User request\n{task_query}" if task_query else "",
     ]
@@ -1188,6 +1280,7 @@ def _format_summary_line(
     compress_status: CompressStatus,
     is_last: bool,
     auto_focused_step: bool,
+    auto_focused_map: bool = False,
     use_stdin: bool,
     has_docs: bool,
     output_len: int,
@@ -1197,6 +1290,8 @@ def _format_summary_line(
         flags.append("last")
     elif auto_focused_step:
         flags.append("task-focus")
+    elif auto_focused_map:
+        flags.append("map-focus")
     elif use_stdin:
         flags.append("stdin/fzf")
     if has_docs:
@@ -1212,6 +1307,7 @@ def _emit_packed_context(
     ignore_pattern: str,
     max_tokens: int,
     task_plan: TaskPlan | None,
+    context_map: str | None,
     selection: _TargetSelection,
     do_compress: bool,
 ) -> int:
@@ -1254,6 +1350,7 @@ def _emit_packed_context(
     prompt = _load_mode_prompt(
         req.repo_root, req.mode, req.stack, no_prompt=args.no_prompt, fast=args.fast
     )
+    map_file_block = _build_map_file_block(req.mode, context_map, no_map=args.no_map)
     task_file_block = _build_task_file_block(
         req.repo_root, req.mode, task_plan, no_task=args.no_task
     )
@@ -1262,6 +1359,7 @@ def _emit_packed_context(
         packed=packed,
         extras=extras,
         docs_block=docs_block,
+        map_file_block=map_file_block,
         task_file_block=task_file_block,
         task_query=args.task.strip(),
     )
@@ -1270,6 +1368,7 @@ def _emit_packed_context(
         compress_status=compress_status,
         is_last=args.last,
         auto_focused_step=selection.auto_focused_step,
+        auto_focused_map=selection.auto_focused_map,
         use_stdin=selection.use_stdin,
         has_docs=bool(args.doc_libs),
         output_len=len(output),
@@ -1296,8 +1395,18 @@ def main(argv: list[str] | None = None) -> int:
     max_tokens = cfg.max_tokens_ctx if req.args.max_tokens is None else req.args.max_tokens
     ignore_pattern = get_repomix_ignores(req.stack, cfg.extra_excludes)
     task_plan = None if (req.args.no_task or req.mode == "map") else load_task_plan(req.repo_root)
+    context_map = (
+        None if (req.args.no_map or req.mode != "plan") else load_context_map(req.repo_root)
+    )
     selection = _resolve_targets(
-        req.args, req.repo_root, req.git_root, req.mode, req.paths, ignore_pattern, task_plan
+        req.args,
+        req.repo_root,
+        req.git_root,
+        req.mode,
+        req.paths,
+        ignore_pattern,
+        task_plan,
+        context_map,
     )
     if selection.exit_code is not None:
         return selection.exit_code
@@ -1316,6 +1425,7 @@ def main(argv: list[str] | None = None) -> int:
         ignore_pattern=ignore_pattern,
         max_tokens=max_tokens,
         task_plan=task_plan,
+        context_map=context_map,
         selection=selection,
         do_compress=do_compress,
     )
