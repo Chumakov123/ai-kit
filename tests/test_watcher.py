@@ -510,3 +510,90 @@ def test_watch_dry_run_vs_no_verify_notifications(
     assert (tmp_path / "demo.txt").read_text(encoding="utf-8") == "hello\n"
     assert len(notes) == 1
     assert "Фиксы применены" in notes[0][1]
+
+
+def test_handle_watch_verify_notifies_before_step_done_with_and_without_auto_diff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    events: list[str] = []
+    verify_rc = {"code": 0}
+    diff_rc = {"code": 0}
+
+    def fake_invoke(*_a: object, **_k: object) -> int:
+        events.append("verify")
+        return verify_rc["code"]
+
+    def fake_diff(_root: Path, mode: str) -> int:
+        events.append(f"diff:{mode}")
+        return diff_rc["code"]
+
+    def fake_notify(title: str, msg: str) -> None:
+        events.append(f"notify:{title}:{msg}")
+
+    def fake_step_done(
+        _root: Path, _clip: str, *, done: bool = False, no_done: bool = False, watch: bool = False
+    ) -> None:
+        events.append(f"step_done:watch={watch}:done={done}:no_done={no_done}")
+
+    monkeypatch.setattr(watcher_mod, "_invoke_verify", fake_invoke)
+    monkeypatch.setattr(watcher_mod, "notify_user", fake_notify)
+    monkeypatch.setattr(watcher_mod, "_maybe_handle_step_done", fake_step_done)
+    monkeypatch.setattr(watcher_mod, "read_clipboard", lambda: "clip")
+
+    args = apply_mod.build_parser().parse_args(["--watch", "--verify"])
+
+    # 1. auto_diff succeeds -> notify before step_done
+    ctx_diff_ok = watcher_mod._WatchCtx(
+        repo_root=tmp_path,
+        args=args,
+        verify_cmd=None,
+        max_req_tokens=16000,
+        auto_diff_mode="review",
+        auto_diff_runner=fake_diff,
+        last_hash="",
+    )
+    watcher_mod._handle_watch_verify(ctx_diff_ok, "patch", None)
+    assert events == [
+        "verify",
+        "diff:review",
+        f"notify:ai-apply ✅:Проверено и diff (review) в буфере ({tmp_path.name})",
+        "step_done:watch=True:done=False:no_done=False",
+    ]
+
+    # 2. auto_diff fails -> warning notify before step_done
+    events.clear()
+    diff_rc["code"] = 2
+    watcher_mod._handle_watch_verify(ctx_diff_ok, "patch", None)
+    assert events == [
+        "verify",
+        "diff:review",
+        "notify:ai-apply ⚠️:Проверено, но ai-diff завершился (2)",
+        "step_done:watch=True:done=False:no_done=False",
+    ]
+
+    # 3. no auto_diff -> notify before step_done
+    events.clear()
+    ctx_plain = watcher_mod._WatchCtx(
+        repo_root=tmp_path,
+        args=args,
+        verify_cmd=None,
+        max_req_tokens=16000,
+        auto_diff_mode="",
+        auto_diff_runner=None,
+        last_hash="",
+    )
+    watcher_mod._handle_watch_verify(ctx_plain, "patch", None)
+    assert events == [
+        "verify",
+        f"notify:ai-apply ✅:Фиксы применены и проверены ({tmp_path.name})",
+        "step_done:watch=True:done=False:no_done=False",
+    ]
+
+    # 4. verify fails -> neither auto_diff nor step_done runs
+    events.clear()
+    verify_rc["code"] = 1
+    watcher_mod._handle_watch_verify(ctx_diff_ok, "patch", None)
+    assert events == [
+        "verify",
+        "notify:ai-apply ⚠️:Патч применён, но проверка упала — лог в буфере",
+    ]

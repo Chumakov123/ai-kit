@@ -418,8 +418,17 @@ def test_watch_loop_tty_ctrl_c_at_prompt_skips_step_and_continues_watch(
             raise KeyboardInterrupt
         return clipboard_state["text"]
 
+    confirm_timeouts: list[int] = []
+
+    def fake_confirm(
+        _title: str, _message: str, *, timeout_sec: int = 15
+    ) -> bool | None:
+        confirm_timeouts.append(timeout_sec)
+        return None
+
     monkeypatch.setattr(watcher_mod, "read_clipboard", fake_read)
     monkeypatch.setattr(watcher_mod, "notify_user", lambda *a, **k: None)
+    monkeypatch.setattr(watcher_mod, "confirm_step_notification", fake_confirm)
     monkeypatch.setattr(watcher_mod, "run_verify", lambda root, cmd: 0)
     monkeypatch.setattr(watcher_mod.time, "sleep", lambda _s: None)
     monkeypatch.setattr(sys, "stdin", _FakeTTYInput(""))
@@ -435,6 +444,181 @@ def test_watch_loop_tty_ctrl_c_at_prompt_skips_step_and_continues_watch(
     args = apply_mod.build_parser().parse_args(["--watch", "--verify"])
     assert watcher_mod._watch_loop(tmp_path, args, None, 16000, "") == 0
 
+    assert len(confirm_timeouts) == 1
+    assert 0 < confirm_timeouts[0] <= 15
     assert prompted == ["Отметить шаг 1/2 выполненным? [Y/n] "]
     assert reads == 4
     assert "- [ ] Шаг 1:" in task_file.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("decision", [True, False])
+def test_watch_confirm_notification_yes_no_skips_input_and_runs_after_notify(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    decision: bool,
+):
+    task_file = _setup_repo(tmp_path, monkeypatch, PLAN_TWO_STEPS)
+    patch = _write_block("w.py", "x = 1")
+    events: list[str] = []
+
+    def fake_notify(title: str, message: str) -> None:
+        events.append(f"notify:{title}:{message}")
+
+    def fake_confirm(
+        title: str, message: str, *, timeout_sec: int = 15
+    ) -> bool | None:
+        events.append(f"confirm:{title}:{message}:{timeout_sec}")
+        return decision
+
+    monkeypatch.setattr(watcher_mod, "notify_user", fake_notify)
+    monkeypatch.setattr(watcher_mod, "confirm_step_notification", fake_confirm)
+    monkeypatch.setattr(watcher_mod, "run_verify", lambda root, cmd: 0)
+    monkeypatch.setattr(sys, "stdin", _FakeTTYInput(""))
+    monkeypatch.setattr(
+        builtins,
+        "input",
+        lambda _p="": pytest.fail("input() must not be called when notification decided"),
+    )
+
+    args = apply_mod.build_parser().parse_args(["--watch", "--verify"])
+    ctx = watcher_mod._WatchCtx(
+        repo_root=tmp_path,
+        args=args,
+        verify_cmd=None,
+        max_req_tokens=16000,
+        auto_diff_mode="",
+        auto_diff_runner=None,
+        last_hash="",
+    )
+    watcher_mod._handle_watch_verify(ctx, patch, None)
+
+    assert len(events) == 2
+    assert events[0].startswith("notify:ai-apply ✅:")
+    assert events[1].startswith("confirm:ai-apply: шаг 1/2:")
+    assert "Создать модуль" in events[1]
+    assert "--done" not in capsys.readouterr().err
+    expected_marker = "- [x] Шаг 1:" if decision else "- [ ] Шаг 1:"
+    assert expected_marker in task_file.read_text(encoding="utf-8")
+
+
+def test_watch_confirm_notification_timeout_falls_back_to_non_tty_stderr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    task_file = _setup_repo(tmp_path, monkeypatch, PLAN_TWO_STEPS)
+    patch = _write_block("w.py", "x = 1")
+    calls: list[int] = []
+
+    def fake_confirm(
+        _title: str, _message: str, *, timeout_sec: int = 15
+    ) -> bool | None:
+        calls.append(timeout_sec)
+        return None
+
+    monkeypatch.setattr(watcher_mod, "notify_user", lambda *a, **k: None)
+    monkeypatch.setattr(watcher_mod, "confirm_step_notification", fake_confirm)
+    monkeypatch.setattr(watcher_mod, "run_verify", lambda root, cmd: 0)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+
+    args = apply_mod.build_parser().parse_args(["--watch", "--verify"])
+    ctx = watcher_mod._WatchCtx(
+        repo_root=tmp_path,
+        args=args,
+        verify_cmd=None,
+        max_req_tokens=16000,
+        auto_diff_mode="",
+        auto_diff_runner=None,
+        last_hash="",
+    )
+    watcher_mod._handle_watch_verify(ctx, patch, None)
+
+    assert len(calls) == 1
+    assert "--done" in capsys.readouterr().err
+    assert "- [ ] Шаг 1:" in task_file.read_text(encoding="utf-8")
+
+
+def test_watch_confirm_notification_keyboard_interrupt_continues_watch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    task_file = _setup_repo(tmp_path, monkeypatch, PLAN_TWO_STEPS)
+    patch = _write_block("w.py", "x = 1")
+    clipboard_state = {"text": "initial"}
+    reads = 0
+
+    def fake_read() -> str:
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            clipboard_state["text"] = patch
+        elif reads >= 4:
+            raise KeyboardInterrupt
+        return clipboard_state["text"]
+
+    def raise_interrupt(
+        _title: str, _message: str, *, timeout_sec: int = 15
+    ) -> bool | None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(watcher_mod, "read_clipboard", fake_read)
+    monkeypatch.setattr(watcher_mod, "notify_user", lambda *a, **k: None)
+    monkeypatch.setattr(watcher_mod, "confirm_step_notification", raise_interrupt)
+    monkeypatch.setattr(watcher_mod, "run_verify", lambda root, cmd: 0)
+    monkeypatch.setattr(watcher_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(sys, "stdin", _FakeTTYInput(""))
+    monkeypatch.setattr(
+        builtins,
+        "input",
+        lambda _p="": pytest.fail("input() must not be called after KeyboardInterrupt"),
+    )
+
+    args = apply_mod.build_parser().parse_args(["--watch", "--verify"])
+    assert watcher_mod._watch_loop(tmp_path, args, None, 16000, "") == 0
+
+    assert reads == 4
+    assert "- [ ] Шаг 1:" in task_file.read_text(encoding="utf-8")
+
+
+def test_watch_done_and_no_done_skip_confirm_notification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    task_file = _setup_repo(tmp_path, monkeypatch, PLAN_TWO_STEPS)
+    patch = _write_block("w.py", "x = 1")
+
+    def fail_confirm(
+        _title: str, _message: str, *, timeout_sec: int = 15
+    ) -> bool | None:
+        pytest.fail("confirm_step_notification must not be called with --done or --no-done")
+
+    monkeypatch.setattr(watcher_mod, "notify_user", lambda *a, **k: None)
+    monkeypatch.setattr(watcher_mod, "confirm_step_notification", fail_confirm)
+    monkeypatch.setattr(watcher_mod, "run_verify", lambda root, cmd: 0)
+
+    no_done_args = apply_mod.build_parser().parse_args(["--watch", "--verify", "--no-done"])
+    ctx_no_done = watcher_mod._WatchCtx(
+        repo_root=tmp_path,
+        args=no_done_args,
+        verify_cmd=None,
+        max_req_tokens=16000,
+        auto_diff_mode="",
+        auto_diff_runner=None,
+        last_hash="",
+    )
+    watcher_mod._handle_watch_verify(ctx_no_done, patch, None)
+    assert "- [ ] Шаг 1:" in task_file.read_text(encoding="utf-8")
+
+    done_args = apply_mod.build_parser().parse_args(["--watch", "--verify", "--done"])
+    ctx_done = watcher_mod._WatchCtx(
+        repo_root=tmp_path,
+        args=done_args,
+        verify_cmd=None,
+        max_req_tokens=16000,
+        auto_diff_mode="",
+        auto_diff_runner=None,
+        last_hash="",
+    )
+    watcher_mod._handle_watch_verify(ctx_done, patch, None)
+    assert "- [x] Шаг 1:" in task_file.read_text(encoding="utf-8")

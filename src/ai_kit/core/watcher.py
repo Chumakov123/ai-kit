@@ -14,7 +14,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ai_kit.core.cli_io import estimate_tokens, should_use_stdout
-from ai_kit.core.clipboard import notify_user, read_clipboard, write_clipboard
+from ai_kit.core.clipboard import (
+    confirm_step_notification,
+    notify_user,
+    read_clipboard,
+    write_clipboard,
+)
 from ai_kit.core.contracts import (
     fence_for_text,
     is_patch_payload,
@@ -35,6 +40,7 @@ from ai_kit.core.verify_output import (
 )
 
 _MAX_VERIFY_ERROR_LINES = 75
+_WATCH_CONFIRM_TIMEOUT_SEC = 10
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 AutoDiffRunner = Callable[[Path, str], int]
@@ -418,7 +424,33 @@ def _patch_touches_task_file(patch_text: str, repo_root: Path) -> bool:
     return False
 
 
-def _confirm_step_done(step_index: int, total_steps: int) -> bool:
+def _confirm_watch_notification(
+    step_index: int, total_steps: int, step_title: str
+) -> bool | None:
+    title = f"ai-apply: шаг {step_index}/{total_steps}"
+    message = (
+        f"Отметить выполненным: {step_title}?"
+        if step_title
+        else "Отметить шаг выполненным?"
+    )
+    try:
+        return confirm_step_notification(title, message, timeout_sec=_WATCH_CONFIRM_TIMEOUT_SEC)
+    except KeyboardInterrupt:
+        print()
+        return False
+
+
+def _confirm_step_done(
+    step_index: int,
+    total_steps: int,
+    *,
+    step_title: str = "",
+    watch: bool = False,
+) -> bool:
+    if watch:
+        decision = _confirm_watch_notification(step_index, total_steps, step_title)
+        if decision is not None:
+            return decision
     if not (sys.stdin and sys.stdin.isatty()):
         print(
             f"ℹ️  Чтобы отметить шаг {step_index}/{total_steps} выполненным, передайте --done.",
@@ -450,7 +482,12 @@ def _report_completed_plan(repo_root: Path) -> None:
 
 
 def _maybe_handle_step_done(
-    repo_root: Path, patch_text: str, *, done: bool = False, no_done: bool = False
+    repo_root: Path,
+    patch_text: str,
+    *,
+    done: bool = False,
+    no_done: bool = False,
+    watch: bool = False,
 ) -> None:
     if no_done or _patch_touches_task_file(patch_text, repo_root):
         return
@@ -458,7 +495,12 @@ def _maybe_handle_step_done(
     if plan is None or not plan.has_checklist or plan.active_step is None:
         return
     active = plan.active_step
-    if not done and not _confirm_step_done(active.index, plan.total_steps):
+    if not done and not _confirm_step_done(
+        active.index,
+        plan.total_steps,
+        step_title=active.title,
+        watch=watch,
+    ):
         return
     done_step = mark_plan_step_done(repo_root, active.index)
     if done_step is None:
@@ -522,14 +564,22 @@ def _handle_watch_verify(ctx: _WatchCtx, clip: str, undo_snapshot: Path | None) 
     if ctx.auto_diff_mode and ctx.auto_diff_runner is not None:
         diff_rc = ctx.auto_diff_runner(ctx.repo_root, ctx.auto_diff_mode)
         ctx.last_hash = _hash_text(read_clipboard())
-        _maybe_handle_step_done(ctx.repo_root, clip, done=ctx.args.done, no_done=ctx.args.no_done)
         if diff_rc == 0:
-            notify_user("ai-apply ✅", f"Проверено и diff ({ctx.auto_diff_mode}) в буфере ({ctx.repo_root.name})")
+            notify_user(
+                "ai-apply ✅",
+                f"Проверено и diff ({ctx.auto_diff_mode}) в буфере ({ctx.repo_root.name})",
+            )
         else:
             notify_user("ai-apply ⚠️", f"Проверено, но ai-diff завершился ({diff_rc})")
-        return
-    _maybe_handle_step_done(ctx.repo_root, clip, done=ctx.args.done, no_done=ctx.args.no_done)
-    notify_user("ai-apply ✅", f"Фиксы применены и проверены ({ctx.repo_root.name})")
+    else:
+        notify_user("ai-apply ✅", f"Фиксы применены и проверены ({ctx.repo_root.name})")
+    _maybe_handle_step_done(
+        ctx.repo_root,
+        clip,
+        done=ctx.args.done,
+        no_done=ctx.args.no_done,
+        watch=True,
+    )
 
 
 def _handle_watch_patch(ctx: _WatchCtx, clip: str) -> None:
