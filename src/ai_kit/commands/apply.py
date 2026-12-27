@@ -64,6 +64,16 @@ def _run_auto_diff(repo_root: Path, mode: str) -> int:
     return rc
 
 
+def _positive_int(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a positive integer") from exc
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer (> 0)")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ai-apply", description="Apply AI SEARCH/REPLACE, WRITE & REQUEST blocks")
     p.add_argument("-w", "--watch", action="store_true", help="Watch clipboard and apply patches/REQUEST automatically")
@@ -74,6 +84,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ignore-sha", action="store_true", help="Ignore [sha:...] drift checks on FILE: headers")
     p.add_argument("--allow-test", action="store_true", help="Allow TEST: directives inside REQUEST blocks")
     p.add_argument("--allow-secrets", action="store_true", help="Do not abort REQUEST if secret scanner flags context")
+    p.add_argument(
+        "--max-req-tokens",
+        type=_positive_int,
+        default=None,
+        help="Token budget for REQUEST responses (overrides config max_req_tokens/max_tokens_ctx)",
+    )
     p.add_argument("--verify", action="store_true", help="Run verification after applying (ai-gradle / gradlew / pytest)")
     p.add_argument("--verify-cmd", default="", help="Custom shell command for --verify")
     p.add_argument(
@@ -175,7 +191,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     cfg = load_config(repo_root)
     verify_cmd = args.verify_cmd or cfg.verify_cmd
-    max_req_tokens = min(16000, cfg.max_tokens_ctx)
+    cfg_max_req = cfg.max_req_tokens if cfg.max_req_tokens is not None else cfg.max_tokens_ctx
+    max_req_tokens = args.max_req_tokens if args.max_req_tokens is not None else cfg_max_req
     auto_diff_mode = _resolve_auto_diff_mode(args, cfg.auto_diff)
     if args.undo:
         return _run_undo_command(repo_root, args, verify_cmd)

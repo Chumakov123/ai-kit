@@ -95,6 +95,19 @@ def test_is_outgoing_prompt_ignores_markers_inside_content_and_request() -> None
     assert not is_patch_payload(outside_prompt)
 
 
+def test_request_response_marker_uses_english_without_legacy_fallback() -> None:
+    assert REQUEST_RESPONSE_MARKER == "### REQUEST Context (ai-kit)"
+
+    request_block = "<<<<<<< REQUEST\nREAD: a.py\n>>>>>>> END\n"
+    new_response = f"{REQUEST_RESPONSE_MARKER}\n\n{request_block}"
+    assert is_outgoing_prompt(new_response)
+    assert not is_request_payload(new_response)
+
+    old_response = f"### Контекст по запросу (ai-kit)\n\n{request_block}"
+    assert not is_outgoing_prompt(old_response)
+    assert is_request_payload(old_response)
+
+
 def test_fence_helpers_and_dynamic_diff_ignore_marker() -> None:
     assert fence_for_text("plain text") == "```"
     assert fence_for_text("inline `code` and ``pair``") == "```"

@@ -19,6 +19,7 @@ def test_ai_kit_config_defaults_and_slots() -> None:
 
     assert cfg_a.max_tokens == 24000
     assert cfg_a.max_tokens_ctx == 28000
+    assert cfg_a.max_req_tokens is None
     assert cfg_a.extra_packages == []
     assert cfg_a.ignore_rules == []
     assert cfg_a.extra_excludes == []
@@ -260,3 +261,22 @@ def test_load_config_auto_diff_modes_and_bool(tmp_path, monkeypatch) -> None:
     for bad in ('"unknown"', '""', "123", '["review"]'):
         _write_toml(repo_cfg, f"auto_diff = {bad}\n")
         assert config.load_config(repo).auto_diff == "commit"
+
+
+def test_load_config_max_req_tokens(tmp_path, monkeypatch) -> None:
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    monkeypatch.setattr(config.Path, "home", lambda: home)
+
+    _write_toml(
+        home / ".config" / "ai-kit" / "config.toml",
+        "max_req_tokens = 16000\n",
+    )
+    assert config.load_config(repo).max_req_tokens == 16000
+
+    repo_cfg = _write_toml(repo / ".ai" / "config.toml", "max_req_tokens = 9000\n")
+    assert config.load_config(repo).max_req_tokens == 9000
+
+    for bad in ("0", "-10", "12.5", "true", "false", '"1000"'):
+        _write_toml(repo_cfg, f"max_req_tokens = {bad}\n")
+        assert config.load_config(repo).max_req_tokens == 16000

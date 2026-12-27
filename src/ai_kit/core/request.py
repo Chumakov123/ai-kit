@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import difflib
+import hashlib
 import re
 import subprocess
 from dataclasses import dataclass
@@ -37,6 +39,8 @@ RANGE_RE = re.compile(r"^(.*?):(\d+)-(\d+)$")
 SINGLE_LINE_RE = re.compile(r"^(.*?):(\d+)$")
 SAFE_GRADLE_TEST_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.*]*$")
 FENCE_OPEN_RE = re.compile(r"^(`{3,})([^`]*)$")
+SHA_TAG_RE = re.compile(r"\[sha:([^\]]*)\]\s*$")
+SHA_HEX_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")
 
 AUTO_WINDOW_THRESHOLD = 300
 AUTO_WINDOW_LINES = 250
@@ -46,6 +50,7 @@ MAX_SIG_LINES = 60
 SINGLE_LINE_BEFORE = 15
 SINGLE_LINE_AFTER = 25
 MAX_GLOB_RESULTS = 60
+MAX_PATH_SUGGESTIONS = 3
 MAX_GREP_RESULTS = 40
 MAX_GREP_LINE_LEN = 200
 GREP_CONTEXT_MAX_MATCHES = 20
@@ -74,7 +79,38 @@ class RequestOp:
     scope: str = ""
     start_line: int | None = None
     end_line: int | None = None
+    expected_sha: str = ""
     error: str = ""
+
+    def describe(self) -> str:
+        """Return a canonical single-line directive description for manifests."""
+        if self.kind == "READ":
+            return _describe_target_with_sha(
+                "READ", self.arg, self.start_line, self.end_line, self.expected_sha
+            )
+        if self.kind == "SIG":
+            return _describe_target_with_sha("SIG", self.arg, None, None, self.expected_sha)
+        if self.kind == "GREP":
+            target = f"{self.arg} | {self.scope}" if self.scope else self.arg
+            return f"GREP: {target}"
+        if self.kind == "ERROR":
+            return f"ERROR: {self.error or self.arg}"
+        return f"{self.kind}: {self.arg}" if self.arg else self.kind
+
+
+def _describe_target_with_sha(
+    kind: str,
+    arg: str,
+    start_line: int | None,
+    end_line: int | None,
+    expected_sha: str,
+) -> str:
+    target = arg
+    if start_line is not None and end_line is not None:
+        target = f"{target}:{start_line}-{end_line}"
+    if expected_sha:
+        target = f"{target} [sha:{expected_sha}]"
+    return f"{kind}: {target}"
 
 
 @dataclass(slots=True)
@@ -94,37 +130,69 @@ class _GrepScanResult:
     parsed_matches: int = 0
 
 
-def _parse_read_target(raw: str) -> tuple[str, int | None, int | None, str]:
-    cleaned = raw.strip().strip("`").strip()
+def _extract_expected_sha(raw: str) -> tuple[str, str, str]:
+    cleaned = raw.strip()
+    if len(cleaned) >= 2 and cleaned[0] == "`" and cleaned[-1] == "`":
+        cleaned = cleaned[1:-1].strip()
+    match = SHA_TAG_RE.search(cleaned)
+    if match:
+        raw_sha = match.group(1)
+        if not SHA_HEX_RE.fullmatch(raw_sha):
+            return "", "", f"invalid sha tag '[sha:{raw_sha}]' (expected 8-64 hex chars)"
+        target = cleaned[: match.start()].strip().strip("`").strip()
+        if "[sha:" in target:
+            return "", "", "invalid sha tag: duplicate or misplaced [sha:...]"
+        return target, raw_sha.lower(), ""
+    if "[sha:" in cleaned:
+        return "", "", "invalid sha tag: expected trailing [sha:<8-64 hex>]"
+    return cleaned.strip("`").strip(), "", ""
+
+
+def _parse_read_target(raw: str) -> tuple[str, int | None, int | None, str, str]:
+    cleaned, expected_sha, sha_err = _extract_expected_sha(raw)
+    if sha_err:
+        return "", None, None, "", sha_err
     if not cleaned:
-        return "", None, None, "пустой путь для READ"
+        return "", None, None, "", "пустой путь для READ"
     rm = RANGE_RE.match(cleaned)
     if rm:
         path = rm.group(1).strip()
         start = int(rm.group(2))
         end = int(rm.group(3))
         if not path:
-            return "", None, None, f"пустой путь в диапазоне '{cleaned}'"
+            return "", None, None, "", f"пустой путь в диапазоне '{cleaned}'"
         if start < 1 or end < start:
-            return path, None, None, f"некорректный диапазон строк '{start}-{end}'"
-        return path, start, end, ""
+            return path, None, None, "", f"некорректный диапазон строк '{start}-{end}'"
+        return path, start, end, expected_sha, ""
     sm = SINGLE_LINE_RE.match(cleaned)
     if sm:
         path = sm.group(1).strip()
         line_no = int(sm.group(2))
         if not path:
-            return "", None, None, f"пустой путь в '{cleaned}'"
+            return "", None, None, "", f"пустой путь в '{cleaned}'"
         if line_no < 1:
-            return path, None, None, f"некорректный номер строки '{line_no}'"
-        return path, max(1, line_no - SINGLE_LINE_BEFORE), line_no + SINGLE_LINE_AFTER, ""
-    return cleaned, None, None, ""
+            return path, None, None, "", f"некорректный номер строки '{line_no}'"
+        return (
+            path,
+            max(1, line_no - SINGLE_LINE_BEFORE),
+            line_no + SINGLE_LINE_AFTER,
+            expected_sha,
+            "",
+        )
+    return cleaned, None, None, expected_sha, ""
 
 
 def _parse_read_op(raw_arg: str) -> RequestOp:
-    path, start, end, err = _parse_read_target(raw_arg)
+    path, start, end, expected_sha, err = _parse_read_target(raw_arg)
     if err:
         return RequestOp("ERROR", raw_arg, error=err)
-    return RequestOp("READ", path, start_line=start, end_line=end)
+    return RequestOp(
+        "READ",
+        path,
+        start_line=start,
+        end_line=end,
+        expected_sha=expected_sha,
+    )
 
 
 def _parse_grep_op(raw_arg: str) -> RequestOp:
@@ -149,16 +217,39 @@ def _parse_directive_line(body: str) -> RequestOp:
         return _parse_read_op(raw_arg)
     if kind == "GREP":
         return _parse_grep_op(raw_arg)
-    cleaned = raw_arg.strip("`").strip()
     if kind == "SIG":
-        if not cleaned:
+        target, expected_sha, sha_err = _extract_expected_sha(raw_arg)
+        if sha_err:
+            return RequestOp("ERROR", raw_arg, error=sha_err)
+        if not target:
             return RequestOp("ERROR", raw_arg, error="пустой путь для SIG")
-        return RequestOp("SIG", cleaned)
+        return RequestOp("SIG", target, expected_sha=expected_sha)
+    cleaned = raw_arg.strip("`").strip()
     if kind == "GLOB":
         if not cleaned:
             return RequestOp("ERROR", raw_arg, error="пустая маска для GLOB")
         return RequestOp("GLOB", cleaned)
     return RequestOp("TEST", cleaned)
+
+
+def _parse_request_block_line(
+    raw_line: str,
+    stripped: str,
+    ops: list[RequestOp],
+    block_has_ops: bool,
+) -> tuple[bool, bool]:
+    if stripped == REQUEST_END_MARKER:
+        if not block_has_ops:
+            ops.append(RequestOp("ERROR", "", error="empty REQUEST block"))
+        return False, False
+    if stripped in (SEARCH_START_MARKER, CONTENT_START_MARKER, REQUEST_START_MARKER):
+        ops.append(RequestOp("ERROR", "", error="незакрытый блок REQUEST перед новым маркером"))
+        return stripped == REQUEST_START_MARKER, False
+    body = raw_line.strip()
+    if body and not body.startswith("#"):
+        ops.append(_parse_directive_line(body))
+        return True, True
+    return True, block_has_ops
 
 
 def parse_request_ops(text: str) -> list[RequestOp]:
@@ -168,32 +259,245 @@ def parse_request_ops(text: str) -> list[RequestOp]:
 
     ops: list[RequestOp] = []
     in_request = False
+    block_has_ops = False
     for raw_line in normalized.split("\n"):
         stripped = raw_line.rstrip(" \t")
-        if not in_request:
-            in_request = stripped == REQUEST_START_MARKER
-            continue
-        if stripped == REQUEST_END_MARKER:
-            in_request = False
-            continue
-        if stripped in (SEARCH_START_MARKER, CONTENT_START_MARKER, REQUEST_START_MARKER):
-            ops.append(RequestOp("ERROR", "", error="незакрытый блок REQUEST перед новым маркером"))
-            in_request = stripped == REQUEST_START_MARKER
-            continue
-        body = raw_line.strip()
-        if body and not body.startswith("#"):
-            ops.append(_parse_directive_line(body))
+        if in_request:
+            in_request, block_has_ops = _parse_request_block_line(
+                raw_line, stripped, ops, block_has_ops
+            )
+        elif stripped == REQUEST_START_MARKER:
+            in_request = True
+            block_has_ops = False
 
     if in_request:
         ops.append(RequestOp("ERROR", "", error="незакрытый блок REQUEST (нет >>>>>>> END)"))
     return ops
 
 
+@dataclass(slots=True)
+class _LoadedFile:
+    norm_text: str
+    sha8: str
+    lines: list[str]
+    meta_tags: tuple[str, ...]
+
+
 def _list_repo_files(repo_root: Path, ignore_pattern: str) -> list[str]:
     files = git_ls_files(repo_root, ["--cached", "--others", "--exclude-standard"])
     if not files:
         files = walk_repo_files(repo_root)
-    return [f for f in files if not is_ignored_repo_path(f, ignore_pattern)]
+    seen: set[str] = set()
+    result: list[str] = []
+    for raw_path in files:
+        norm_path = raw_path.replace("\\", "/")
+        while norm_path.startswith("./"):
+            norm_path = norm_path[2:]
+        if not norm_path or norm_path in seen:
+            continue
+        if is_ignored_repo_path(norm_path, ignore_pattern):
+            continue
+        resolved = safe_resolve_repo_path(repo_root, norm_path, reject_symlinks=True)
+        if resolved is None or not resolved[0].is_file():
+            continue
+        seen.add(norm_path)
+        result.append(norm_path)
+    return result
+
+
+def _detect_eol_tags(raw_text: str) -> list[str]:
+    if not raw_text:
+        return []
+    has_crlf = "\r\n" in raw_text
+    without_crlf = raw_text.replace("\r\n", "")
+    has_cr = "\r" in without_crlf
+    has_lf = "\n" in without_crlf
+    tags: list[str] = []
+    kinds = sum((has_crlf, has_cr, has_lf))
+    if kinds > 1:
+        tags.append("mixed")
+    elif has_crlf:
+        tags.append("crlf")
+    elif has_cr:
+        tags.append("cr")
+    if not raw_text.endswith(("\n", "\r")):
+        tags.append("no-trailing-newline")
+    return tags
+
+
+def _read_repo_text_file(target: Path) -> tuple[_LoadedFile | None, str | None]:
+    try:
+        raw_bytes = target.read_bytes()
+    except OSError:
+        return None, "Failed to read file."
+    if b"\x00" in raw_bytes:
+        return None, "Rejected: binary file detected (contains NUL bytes)."
+    tags: list[str] = []
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        raw_text = raw_bytes.decode("utf-8", errors="replace")
+        tags.append("invalid-utf8")
+    tags.extend(_detect_eol_tags(raw_text))
+    norm_text = normalize_newlines(raw_text).replace("\r", "\n")
+    return (
+        _LoadedFile(
+            norm_text=norm_text,
+            sha8=norm_sha8(norm_text),
+            lines=norm_text.splitlines(),
+            meta_tags=tuple(tags),
+        ),
+        None,
+    )
+
+
+def _sha_matches(expected_sha: str, norm_text: str, actual_sha8: str) -> bool:
+    exp = expected_sha.lower()
+    if len(exp) == len(actual_sha8):
+        return exp == actual_sha8.lower()
+    if len(exp) > len(actual_sha8):
+        full_sha = hashlib.sha256(norm_text.encode("utf-8")).hexdigest()
+        return full_sha.startswith(exp) and actual_sha8.lower() == full_sha[: len(actual_sha8)]
+    return False
+
+
+def _meta_tags_suffix(meta_tags: tuple[str, ...]) -> str:
+    return f", {', '.join(meta_tags)}" if meta_tags else ""
+
+
+def _common_suffix_len(a_parts: list[str], b_parts: list[str]) -> int:
+    count = 0
+    for pa, pb in zip(reversed(a_parts), reversed(b_parts), strict=False):
+        if pa != pb:
+            break
+        count += 1
+    return count
+
+
+def _collect_close_matches(
+    query: str,
+    mapping: dict[str, list[str]],
+    *,
+    cutoff: float,
+    limit: int,
+    seen: set[str],
+    out: list[str],
+) -> None:
+    if not query or len(out) >= limit:
+        return
+    for key in difflib.get_close_matches(query, list(mapping), n=limit, cutoff=cutoff):
+        for cand in sorted(mapping[key], key=lambda p: (len(p), p)):
+            if cand not in seen:
+                seen.add(cand)
+                out.append(cand)
+                if len(out) >= limit:
+                    return
+
+
+def _casefold_parts(path: PurePosixPath) -> list[str]:
+    return [part.casefold() for part in path.parts if part and part != "."]
+
+
+def _score_suggestion_candidate(
+    cand: str,
+    req_posix: PurePosixPath,
+    req_parts: list[str],
+    req_name: str,
+    req_stem: str,
+) -> tuple[int, int, int, int, str] | None:
+    cand_posix = PurePosixPath(cand)
+    cand_parts = _casefold_parts(cand_posix)
+    cand_name = cand_posix.name.casefold()
+    cand_stem = cand_posix.stem.casefold()
+    if req_name and cand_name == req_name:
+        suf_len = _common_suffix_len(req_parts, cand_parts)
+        return (0, -suf_len, int(cand_posix.name != req_posix.name), len(cand), cand)
+    if req_stem and cand_stem == req_stem:
+        dir_suf = _common_suffix_len(req_parts[:-1], cand_parts[:-1])
+        return (1, -dir_suf, int(cand_posix.stem != req_posix.stem), len(cand), cand)
+    name_suf = bool(req_name) and cand_name.endswith(req_name)
+    stem_suf = bool(req_stem) and cand_stem.endswith(req_stem)
+    if name_suf or stem_suf:
+        dir_suf = _common_suffix_len(req_parts[:-1], cand_parts[:-1])
+        return (2, -dir_suf, 0, len(cand), cand)
+    return None
+
+
+def _index_suggestion_candidates(
+    pool: list[str],
+    req_posix: PurePosixPath,
+    req_parts: list[str],
+    req_name: str,
+    req_stem: str,
+) -> tuple[
+    list[tuple[tuple[int, int, int, int, str], str]],
+    dict[str, list[str]],
+    dict[str, list[str]],
+]:
+    ranked: list[tuple[tuple[int, int, int, int, str], str]] = []
+    by_full_key: dict[str, list[str]] = {}
+    by_name_key: dict[str, list[str]] = {}
+    for cand in pool:
+        by_full_key.setdefault(cand.casefold(), []).append(cand)
+        by_name_key.setdefault(PurePosixPath(cand).name.casefold(), []).append(cand)
+        score = _score_suggestion_candidate(cand, req_posix, req_parts, req_name, req_stem)
+        if score is not None:
+            ranked.append((score, cand))
+    return ranked, by_full_key, by_name_key
+
+
+def _suggest_similar_paths(
+    repo_root: Path,
+    requested: str,
+    ignore_pattern: str,
+    *,
+    limit: int = MAX_PATH_SUGGESTIONS,
+) -> list[str]:
+    req_norm = requested.replace("\\", "/").strip()
+    while req_norm.startswith("./"):
+        req_norm = req_norm[2:]
+    if not req_norm:
+        return []
+
+    pool = _list_repo_files(repo_root, ignore_pattern)
+    if not pool:
+        return []
+
+    req_posix = PurePosixPath(req_norm)
+    req_parts = _casefold_parts(req_posix)
+    req_name = req_posix.name.casefold()
+    req_stem = req_posix.stem.casefold()
+
+    ranked, by_full_key, by_name_key = _index_suggestion_candidates(
+        pool, req_posix, req_parts, req_name, req_stem
+    )
+    seen: set[str] = set()
+    suggestions: list[str] = []
+    for _, cand in sorted(ranked):
+        if cand in seen:
+            continue
+        seen.add(cand)
+        suggestions.append(cand)
+        if len(suggestions) >= limit:
+            return suggestions
+
+    _collect_close_matches(
+        req_norm.casefold(), by_full_key, cutoff=0.55, limit=limit, seen=seen, out=suggestions
+    )
+    _collect_close_matches(
+        req_name, by_name_key, cutoff=0.6, limit=limit, seen=seen, out=suggestions
+    )
+    return suggestions
+
+
+def _format_file_not_found(repo_root: Path, requested: str, ignore_pattern: str) -> str:
+    req_norm = requested.replace("\\", "/").strip()
+    suggestions = _suggest_similar_paths(repo_root, req_norm, ignore_pattern)
+    if suggestions:
+        lines = "\n".join(f"- `{path}`" for path in suggestions)
+        return f"File not found. Did you mean:\n{lines}"
+    name = PurePosixPath(req_norm).name or req_norm
+    return f"File not found. Try `GLOB: *{name}`."
 
 
 def _slice_numbered_lines(lines: list[str], start_idx: int, end_idx: int) -> tuple[str, int]:
@@ -220,16 +524,18 @@ def _format_read_range(
     *,
     start_line: int,
     end_line: int,
+    meta_tags: tuple[str, ...] = (),
 ) -> str:
     total = len(lines)
+    meta = _meta_tags_suffix(meta_tags)
     if start_line > total:
         return (
             f"## File: {rel} [sha:{sha8}] "
-            f"(строка {start_line} вне диапазона, всего {total} строк)"
+            f"(line {start_line} out of range, file has {total} lines{meta})"
         )
     req_end = min(end_line, total)
     numbered, end = _slice_numbered_lines(lines, start_line, req_end)
-    header = f"## File: {rel} [sha:{sha8}] (строки {start_line}-{end} из {total})"
+    header = f"## File: {rel} [sha:{sha8}] (lines {start_line}-{end} of {total}{meta})"
     return f"{header}\n{_code_fence(numbered, lang)}"
 
 
@@ -239,75 +545,104 @@ def _format_read_auto_window(
     sha8: str,
     lines: list[str],
     lang: str,
+    *,
+    meta_tags: tuple[str, ...] = (),
 ) -> str:
     total = len(lines)
+    meta = _meta_tags_suffix(meta_tags)
     limit_end = min(total, AUTO_WINDOW_LINES)
     numbered, end = _slice_numbered_lines(lines, 1, limit_end)
-    header = f"## File: {rel} [sha:{sha8}] (показаны строки 1-{end} из {total})"
+    header = f"## File: {rel} [sha:{sha8}] (showing lines 1-{end} of {total}{meta})"
     parts = [f"{header}\n{_code_fence(numbered, lang)}"]
     sig = extract_signatures(target, max_lines=MAX_AUTO_SIG_LINES)
     if sig:
-        parts.append(f"### Сигнатуры `{rel}`\n{_code_fence(sig, lang)}")
+        parts.append(f"### Signatures `{rel}`\n{_code_fence(sig, lang)}")
     if end < total:
         next_end = min(total, end + AUTO_WINDOW_LINES)
-        parts.append(f"> Файл большой — добери нужный участок: `READ: {rel}:{end + 1}-{next_end}`")
+        parts.append(f"> Large file — fetch the next range: `READ: {rel}:{end + 1}-{next_end}`")
     return "\n\n".join(parts)
 
 
 def _exec_read(repo_root: Path, op: RequestOp, ignore_pattern: str) -> str:
     resolved = safe_resolve_repo_path(repo_root, op.arg, reject_symlinks=True)
     if resolved is None:
-        return f"## READ: {op.arg}\nОтклонено: небезопасный путь или симлинк вне репозитория."
+        return f"## READ: {op.arg}\nRejected: unsafe path or symlink outside repository."
     target, posix_rel = resolved
     rel = posix_rel.as_posix()
     if is_ignored_repo_path(rel, ignore_pattern):
-        return f"## READ: {rel}\nОтклонено: файл исключён политикой безопасности/игнора."
+        return f"## READ: {rel}\nRejected: file excluded by security/ignore policy."
     if not target.is_file():
-        return f"## READ: {rel}\nФайл не найден. Попробуйте `GLOB: *{posix_rel.name}`."
+        hint = _format_file_not_found(repo_root, op.arg, ignore_pattern)
+        return f"## READ: {rel}\n{hint}"
 
-    raw = target.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
-    sha8 = norm_sha8(raw)
-    lines = raw.splitlines()
-    total = len(lines)
+    loaded, read_err = _read_repo_text_file(target)
+    if read_err is not None or loaded is None:
+        return f"## READ: {rel}\n{read_err or 'Failed to read file.'}"
+    if op.expected_sha and _sha_matches(op.expected_sha, loaded.norm_text, loaded.sha8):
+        return f"## File: {rel} — UNCHANGED [sha:{loaded.sha8}]"
+
+    total = len(loaded.lines)
     if total == 0:
-        return f"## File: {rel} [sha:{sha8}] (пустой файл)"
+        return f"## File: {rel} [sha:{loaded.sha8}] (empty file)"
 
     lang = _lang_for_path(target)
     if op.start_line is not None and op.end_line is not None:
         return _format_read_range(
-            rel, sha8, lines, lang, start_line=op.start_line, end_line=op.end_line
+            rel,
+            loaded.sha8,
+            loaded.lines,
+            lang,
+            start_line=op.start_line,
+            end_line=op.end_line,
+            meta_tags=loaded.meta_tags,
         )
-    if total > AUTO_WINDOW_THRESHOLD or len(raw) > MAX_READ_CHARS:
-        return _format_read_auto_window(target, rel, sha8, lines, lang)
+    if total > AUTO_WINDOW_THRESHOLD or len(loaded.norm_text) > MAX_READ_CHARS:
+        return _format_read_auto_window(
+            target,
+            rel,
+            loaded.sha8,
+            loaded.lines,
+            lang,
+            meta_tags=loaded.meta_tags,
+        )
 
-    numbered = "\n".join(f"{idx}| {lines[idx - 1]}" for idx in range(1, total + 1))
-    return f"## File: {rel} [sha:{sha8}] ({total} строк)\n{_code_fence(numbered, lang)}"
+    meta = _meta_tags_suffix(loaded.meta_tags)
+    numbered = "\n".join(f"{idx}| {loaded.lines[idx - 1]}" for idx in range(1, total + 1))
+    header = f"## File: {rel} [sha:{loaded.sha8}] ({total} lines{meta})"
+    return f"{header}\n{_code_fence(numbered, lang)}"
 
 
 def _exec_sig(repo_root: Path, op: RequestOp, ignore_pattern: str) -> str:
     resolved = safe_resolve_repo_path(repo_root, op.arg, reject_symlinks=True)
     if resolved is None:
-        return f"## SIG: {op.arg}\nОтклонено: небезопасный путь или симлинк вне репозитория."
+        return f"## SIG: {op.arg}\nRejected: unsafe path or symlink outside repository."
     target, posix_rel = resolved
     rel = posix_rel.as_posix()
     if is_ignored_repo_path(rel, ignore_pattern):
-        return f"## SIG: {rel}\nОтклонено: файл исключён политикой безопасности/игнора."
+        return f"## SIG: {rel}\nRejected: file excluded by security/ignore policy."
     if not target.is_file():
-        return f"## SIG: {rel}\nФайл не найден. Попробуйте `GLOB: *{posix_rel.name}`."
+        hint = _format_file_not_found(repo_root, op.arg, ignore_pattern)
+        return f"## SIG: {rel}\n{hint}"
+
+    loaded, read_err = _read_repo_text_file(target)
+    if read_err is not None or loaded is None:
+        return f"## SIG: {rel}\n{read_err or 'Failed to read file.'}"
+    if op.expected_sha and _sha_matches(op.expected_sha, loaded.norm_text, loaded.sha8):
+        return f"## SIG: {rel} — UNCHANGED [sha:{loaded.sha8}]"
 
     sig = extract_signatures(target, max_lines=MAX_SIG_LINES)
     if not sig:
         return (
             f"## SIG: {rel}\n"
-            f"AST-сигнатуры не поддерживаются или пусты для этого файла. Используйте `READ: {rel}`."
+            "AST signatures are not supported or empty for this file. "
+            f"Use `READ: {rel}`."
         )
-    raw = target.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
-    sha8 = norm_sha8(raw)
     lang = _lang_for_path(target)
+    meta_paren = f" ({', '.join(loaded.meta_tags)})" if loaded.meta_tags else ""
     return (
-        f"## SIG: {rel} [sha:{sha8}]\n"
+        f"## SIG: {rel} [sha:{loaded.sha8}]{meta_paren}\n"
         f"{_code_fence(sig, lang)}\n"
-        f"> Для полной реализации: `READ: {rel}`"
+        f"> For full implementation: `READ: {rel}`"
     )
 
 
@@ -337,22 +672,22 @@ def _normalize_glob_pattern(repo_root: Path, raw_arg: str) -> str | None:
 def _exec_glob(repo_root: Path, op: RequestOp, ignore_pattern: str) -> str:
     norm_pat = _normalize_glob_pattern(repo_root, op.arg)
     if norm_pat is None:
-        return f"## GLOB: {op.arg}\nОтклонено: путь вне репозитория."
+        return f"## GLOB: {op.arg}\nRejected: path outside repository."
 
     pool = _list_repo_files(repo_root, ignore_pattern)
     hits = [f for f in pool if match_repo_glob(f, norm_pat)]
     if not hits:
-        return f"## GLOB: {op.arg}\nСовпадений не найдено."
+        return f"## GLOB: {op.arg}\nNo matches found."
 
     shown = hits[:MAX_GLOB_RESULTS]
     body = "\n".join(shown)
     note = ""
     if len(hits) > MAX_GLOB_RESULTS:
         note = (
-            f"\n> Показано {MAX_GLOB_RESULTS} из {len(hits)}. "
-            "Сузьте маску: `GLOB: подпапка/маска`."
+            f"\n> Showing {MAX_GLOB_RESULTS} of {len(hits)}. "
+            "Narrow the pattern: `GLOB: subdir/pattern`."
         )
-    return f"## GLOB: {op.arg} ({len(hits)} найдено)\n{_code_fence(body, 'text')}{note}"
+    return f"## GLOB: {op.arg} ({len(hits)} found)\n{_code_fence(body, 'text')}{note}"
 
 
 def _is_trivial_import_line(line_text: str) -> bool:
@@ -553,7 +888,7 @@ def _build_grep_context_lines(
         match_count += file_count
 
     if quota.omitted > 0:
-        out_lines.append(f"... (+{quota.omitted} строк импорта скрыто)")
+        out_lines.append(f"... (+{quota.omitted} import lines hidden)")
 
     return out_lines, used_context, match_count
 
@@ -565,15 +900,15 @@ def _resolve_grep_scope(repo_root: Path, raw_scope: str) -> tuple[str | None, st
     if scope_norm == ".":
         return None, None
     if _is_unsafe_path_prefix(scope_norm) or scope_norm.startswith(":"):
-        return None, "Отклонено: путь вне репозитория."
+        return None, "Rejected: path outside repository."
     scope_posix = PurePosixPath(scope_norm)
     is_git_dir = bool(scope_posix.parts) and scope_posix.parts[0].casefold() == ".git"
     if is_git_dir or is_inside_undo_dir(scope_posix):
-        return None, "Отклонено: небезопасный путь."
+        return None, "Rejected: unsafe path."
     if "*" not in scope_norm and "?" not in scope_norm:
         resolved = safe_resolve_repo_path(repo_root, scope_norm, reject_symlinks=True)
         if resolved is None:
-            return None, "Отклонено: небезопасный путь."
+            return None, "Rejected: unsafe path."
         scope_norm = resolved[1].as_posix()
     return scope_norm, None
 
@@ -597,14 +932,18 @@ def _run_git_grep(
             errors="replace",
             timeout=GREP_TIMEOUT_SECONDS,
         )
+    except FileNotFoundError:
+        return None, f"## GREP: {label}\n`git` not found in environment."
+    except subprocess.TimeoutExpired:
+        return None, f"## GREP: {label}\n`git grep` timed out after {GREP_TIMEOUT_SECONDS}s."
     except (subprocess.SubprocessError, OSError) as exc:
-        return None, f"## GREP: {pattern}\nОшибка запуска git grep: {exc}"
+        return None, f"## GREP: {label}\nError running git grep: {exc}"
 
     if res.returncode == 1:
-        return None, f"## GREP: {label}\nСовпадений не найдено."
+        return None, f"## GREP: {label}\nNo matches found."
     if res.returncode != 0:
         err = res.stderr.strip() or f"exit {res.returncode}"
-        return None, f"## GREP: {pattern}\nОшибка шаблона: {err}"
+        return None, f"## GREP: {label}\nInvalid pattern: {err}"
     return res.stdout.splitlines(), None
 
 
@@ -699,9 +1038,9 @@ def _format_grep_context_block(
     radius: int,
     used_ctx: bool,
 ) -> str:
-    ctx_note = f", контекст ±{radius}" if used_ctx else ""
+    ctx_note = f", context ±{radius}" if used_ctx else ""
     return (
-        f"## GREP: {label} ({match_count} совпадений{ctx_note})\n"
+        f"## GREP: {label} ({match_count} matches{ctx_note})\n"
         f"{_code_fence(chr(10).join(ctx_lines), 'text')}"
     )
 
@@ -732,7 +1071,7 @@ def _try_format_grep_context(
             max_import_only_lines=MAX_GREP_IMPORT_LINES,
         )
         if not ctx_lines:
-            return f"## GREP: {label}\nСовпадений не найдено."
+            return f"## GREP: {label}\nNo matches found."
         ctx_chars = sum(len(ln) + 1 for ln in ctx_lines)
         if len(ctx_lines) <= max_lines and ctx_chars <= max_chars:
             return _format_grep_context_block(label, ctx_lines, match_count, cand_radius, used_ctx)
@@ -753,11 +1092,11 @@ def _exec_grep(
 
     raw_lines, run_err = _run_git_grep(repo_root, op.arg, scope_arg, label)
     if run_err is not None or raw_lines is None:
-        return run_err or f"## GREP: {label}\nСовпадений не найдено."
+        return run_err or f"## GREP: {label}\nNo matches found."
 
     scan = _scan_grep_output(repo_root, raw_lines, ignore_pattern)
     if not scan.filtered:
-        return f"## GREP: {label}\nСовпадений не найдено."
+        return f"## GREP: {label}\nNo matches found."
 
     ctx_block = _try_format_grep_context(repo_root, label, scan, ignore_pattern, token_budget)
     if ctx_block is not None:
@@ -767,12 +1106,12 @@ def _exec_grep(
     note = ""
     if len(scan.filtered) > MAX_GREP_RESULTS:
         note = (
-            f"\n> Показано {MAX_GREP_RESULTS} из {len(scan.filtered)} совпадений. "
-            f"Сузьте: `GREP: {op.arg} | путь/к/папке`."
+            f"\n> Showing {MAX_GREP_RESULTS} of {len(scan.filtered)} matches. "
+            f"Narrow scope: `GREP: {op.arg} | path/to/dir`."
         )
     body = chr(10).join(shown)
     return (
-        f"## GREP: {label} ({len(scan.filtered)} совпадений)\n"
+        f"## GREP: {label} ({len(scan.filtered)} matches)\n"
         f"{_code_fence(body, 'text')}{note}"
     )
 
@@ -781,19 +1120,19 @@ def _build_python_test_cmd(repo_root: Path, label: str) -> tuple[list[str] | Non
     if label.lower() == "ruff":
         ruff_exe = resolve_venv_bin(repo_root, "ruff")
         if not ruff_exe:
-            return None, "## TEST: ruff\n`ruff` не найден в окружении."
+            return None, "## TEST: ruff\n`ruff` not found in environment."
         return [ruff_exe, "check", "."], None
 
     pytest_exe = resolve_venv_bin(repo_root, "pytest")
     if not pytest_exe:
-        return None, f"## TEST: {label}\n`pytest` не найден в окружении."
+        return None, f"## TEST: {label}\n`pytest` not found in environment."
     if label.lower() in ("all", "."):
         return [pytest_exe, "-q"], None
     if label.startswith("-"):
-        return None, f"## TEST: {label}\nОтклонено: флаги запрещены."
+        return None, f"## TEST: {label}\nRejected: CLI flags are not allowed."
     resolved = safe_resolve_repo_path(repo_root, label, reject_symlinks=True)
     if resolved is None or not resolved[0].exists():
-        return None, f"## TEST: {label}\nТестовый путь не найден в репозитории."
+        return None, f"## TEST: {label}\nTest path not found in repository."
     return [pytest_exe, "-q", resolved[1].as_posix()], None
 
 
@@ -805,13 +1144,13 @@ def _build_android_test_cmd(repo_root: Path, label: str) -> tuple[list[str] | No
         require_wrapper=False,
     )
     if runner is None:
-        return None, f"## TEST: {label}\nНе найден ai-gradle / gradlew."
+        return None, f"## TEST: {label}\n`ai-gradle` / `gradlew` not found in environment."
     _, base = runner
     if label.lower() in ("all", "."):
         return base, None
     if SAFE_GRADLE_TEST_RE.fullmatch(label):
         return [*base, "--tests", label], None
-    return None, f"## TEST: {label}\nОтклонено: недопустимый фильтр теста."
+    return None, f"## TEST: {label}\nRejected: invalid test filter."
 
 
 def _build_test_cmd(
@@ -823,7 +1162,7 @@ def _build_test_cmd(
         return _build_python_test_cmd(repo_root, label)
     if stack == "android":
         return _build_android_test_cmd(repo_root, label)
-    return None, f"## TEST: {label}\nАвтозапуск тестов для стека `{stack}` не настроен."
+    return None, f"## TEST: {label}\nAutomated tests are not configured for stack `{stack}`."
 
 
 def _format_test_result(
@@ -841,7 +1180,7 @@ def _format_test_result(
             repo_root=repo_root,
         ).strip()
         status = f"FAILED (exit {res.returncode})"
-    body = body or "(вывод пуст)"
+    body = body or "(no output)"
     return f"## TEST: {label} — {status}\n{_code_fence(body, 'text')}"
 
 
@@ -850,13 +1189,13 @@ def _exec_test(repo_root: Path, op: RequestOp, *, stack: str, allow_test: bool) 
     if not allow_test:
         return (
             f"## TEST: {label}\n"
-            "Отклонено: запуск тестов из `REQUEST` выключен "
-            "(перезапустите с `ai-apply --watch --allow-test` или `--allow-test`)."
+            "Rejected: running tests from `REQUEST` is disabled "
+            "(re-run with `ai-apply --watch --allow-test` or `--allow-test`)."
         )
 
     cmd, err = _build_test_cmd(repo_root, label, stack)
     if err is not None or cmd is None:
-        return err or f"## TEST: {label}\nНе удалось сформировать команду запуска."
+        return err or f"## TEST: {label}\nFailed to build test command."
 
     try:
         res = subprocess.run(
@@ -870,8 +1209,10 @@ def _exec_test(repo_root: Path, op: RequestOp, *, stack: str, allow_test: bool) 
             errors="replace",
             timeout=TEST_TIMEOUT_SECONDS,
         )
+    except subprocess.TimeoutExpired:
+        return f"## TEST: {label}\nTimed out after {TEST_TIMEOUT_SECONDS}s."
     except (subprocess.SubprocessError, OSError):
-        return f"## TEST: {label}\nОшибка запуска: не удалось выполнить команду."
+        return f"## TEST: {label}\nLaunch error: failed to run command."
 
     return _format_test_result(repo_root, label, res)
 
@@ -897,7 +1238,7 @@ def _execute_single_op(
         return _exec_grep(repo_root, op, ignore_pattern, token_budget=remaining_tokens)
     if op.kind == "TEST":
         return _exec_test(repo_root, op, stack=stack, allow_test=allow_test)
-    return f"## ERROR\nНеизвестная операция: {op.kind}"
+    return f"## ERROR\nUnknown operation: {op.kind}"
 
 
 def _close_unterminated_fence(text: str) -> str:

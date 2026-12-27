@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 # Маркеры исходящих промптов: по ним ai-apply --watch игнорирует собственный вывод скриптов ai-*
 PROMPT_OUTPUT_MARKER = "Правила вывода:"
-REQUEST_RESPONSE_MARKER = "### Контекст по запросу (ai-kit)"
+REQUEST_RESPONSE_MARKER = "### REQUEST Context (ai-kit)"
 WATCH_IGNORE_MARKERS = (
     PROMPT_OUTPUT_MARKER,
     REQUEST_RESPONSE_MARKER,

@@ -11,6 +11,7 @@ AUTO_DIFF_MODES = frozenset({"review", "commit", "agent", "off"})
 class AiKitConfig:
     max_tokens: int = 24000
     max_tokens_ctx: int = 28000
+    max_req_tokens: int | None = None
     extra_packages: list[str] = field(default_factory=list)
     ignore_rules: list[str] = field(default_factory=list)
     extra_excludes: list[str] = field(default_factory=list)
@@ -53,6 +54,8 @@ def _merge_config_data(cfg: AiKitConfig, data: dict[str, object]) -> None:
         cfg.max_tokens = max_tokens
     if (max_tokens_ctx := _parse_positive_int(data.get("max_tokens_ctx"))) is not None:
         cfg.max_tokens_ctx = max_tokens_ctx
+    if (max_req_tokens := _parse_positive_int(data.get("max_req_tokens"))) is not None:
+        cfg.max_req_tokens = max_req_tokens
     _extend_str_list(cfg.extra_packages, data.get("extra_packages"))
     _extend_str_list(cfg.ignore_rules, data.get("ignore_rules"))
     _extend_str_list(cfg.extra_excludes, data.get("extra_excludes"))

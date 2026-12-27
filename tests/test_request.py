@@ -157,10 +157,10 @@ def test_execute_request_read_sig_glob_grep(tmp_path: Path, monkeypatch) -> None
     assert "1| def alpha(x: int) -> int:" in resp
     assert "def beta() -> str: ..." in resp
     assert "src/demo.py" in resp
-    assert "Совпадений не найдено." in resp
-    assert "исключён политикой безопасности" in resp
-    assert "небезопасный путь" in resp
-    assert "выключен" in resp
+    assert "No matches found." in resp
+    assert "excluded by security/ignore policy" in resp
+    assert "unsafe path" in resp
+    assert "disabled" in resp
 
 
 def test_execute_request_large_file_window_and_secret_block(tmp_path: Path, monkeypatch) -> None:
@@ -174,9 +174,9 @@ def test_execute_request_large_file_window_and_secret_block(tmp_path: Path, monk
     monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
     rc, resp = execute_request_text("<<<<<<< REQUEST\nREAD: big.py\n>>>>>>> END\n", repo)
     assert rc == 0
-    assert "показаны строки 1-250 из 360" in resp
+    assert "showing lines 1-250 of 360" in resp
     assert "READ: big.py:251-360" in resp
-    assert "Сигнатуры `big.py`" in resp
+    assert "Signatures `big.py`" in resp
 
     monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: False)
     rc_blocked, resp_blocked = execute_request_text("<<<<<<< REQUEST\nREAD: big.py:1-5\n>>>>>>> END\n", repo)
@@ -267,9 +267,9 @@ def test_execute_request_char_limit_out_of_range_grep_and_allow_secrets(
     rc, resp = execute_request_text(req, repo)
     assert rc == 0
     assert "READ: long_lines.py:" in resp
-    assert "строка 99 вне диапазона, всего 2 строк" in resp
+    assert "line 99 out of range, file has 2 lines" in resp
     assert "untracked.py:1:" in resp
-    assert "Отклонено: небезопасный путь." in resp
+    assert "Rejected: unsafe path." in resp
 
     monkeypatch.setattr("ai_kit.core.secrets.shutil.which", lambda _name: None)
     secret_req = "<<<<<<< REQUEST\nREAD: secret.py\n>>>>>>> END\n"
@@ -311,7 +311,7 @@ def test_execute_request_grep_context_and_window_merge(tmp_path: Path, monkeypat
     monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
     rc, resp = execute_request_text("<<<<<<< REQUEST\nGREP: target_sym\n>>>>>>> END\n", repo)
     assert rc == 0
-    assert "(3 совпадений, контекст ±6)" in resp
+    assert "(3 matches, context ±6)" in resp
     assert "merged.py-1-line_1 = 1" in resp
     assert "merged.py:3:target_sym = 3" in resp
     assert "merged.py-4-line_4 = 4" in resp
@@ -351,11 +351,11 @@ def test_execute_request_grep_no_context_when_many_matches_or_files(
     """)
     rc, resp = execute_request_text(req, repo)
     assert rc == 0
-    assert "контекст ±" not in resp
-    assert "(22 совпадений)" in resp
+    assert "context ±" not in resp
+    assert "(22 matches)" in resp
     assert "before_0" not in resp
     assert "after_0" not in resp
-    assert "(11 совпадений)" in resp
+    assert "(11 matches)" in resp
     assert "ctx_a" not in resp
     assert "ctx_b" not in resp
 
@@ -385,7 +385,7 @@ def test_execute_request_grep_context_filters_ignore_secrets_and_symlinks(
 
     rc_allowed, resp_allowed = execute_request_text(req, repo, allow_secrets=True)
     assert rc_allowed == 0
-    assert "(1 совпадений, контекст ±6)" in resp_allowed
+    assert "(1 matches, context ±6)" in resp_allowed
     assert "app.py:3:needle_token = 42" in resp_allowed
     assert "app.py-2-SECRET_NEAR" in resp_allowed
     assert ".env" not in resp_allowed
@@ -452,6 +452,100 @@ def test_parse_request_ops_edge_cases() -> None:
     assert "нет >>>>>>> END" in unclosed_ops[1].error
 
 
+def test_parse_request_ops_sha_tags_and_empty_blocks() -> None:
+    sha8 = "0123abcd"
+    sha64 = "a" * 64
+    text = textwrap.dedent(f"""\
+    <<<<<<< REQUEST
+    READ: src/a.py [sha:{sha8}]
+    READ: src/b.py:10-20 [sha:{sha8.upper()}]
+    READ: src/c.py:5 [sha:{sha64}]
+    READ: `src/d.py` [sha:{sha8}]
+    READ: `src/e.py [sha:{sha8}]`
+    READ: app/users/[id]/page.tsx [sha:{sha8}]
+    SIG: src/a.py [sha:{sha8.upper()}]
+    SIG: `src/b.py` [sha:{sha8}]
+    >>>>>>> END
+    """)
+    ops = parse_request_ops(text)
+    assert len(ops) == 8
+    assert ops[0].kind == "READ" and ops[0].arg == "src/a.py" and ops[0].expected_sha == sha8
+    assert ops[0].describe() == f"READ: src/a.py [sha:{sha8}]"
+    assert (ops[1].arg, ops[1].start_line, ops[1].end_line, ops[1].expected_sha) == (
+        "src/b.py",
+        10,
+        20,
+        sha8,
+    )
+    assert ops[1].describe() == f"READ: src/b.py:10-20 [sha:{sha8}]"
+    assert (ops[2].arg, ops[2].start_line, ops[2].end_line, ops[2].expected_sha) == (
+        "src/c.py",
+        1,
+        30,
+        sha64,
+    )
+    assert ops[3].arg == "src/d.py" and ops[3].expected_sha == sha8
+    assert ops[4].arg == "src/e.py" and ops[4].expected_sha == sha8
+    assert ops[5].arg == "app/users/[id]/page.tsx" and ops[5].expected_sha == sha8
+    assert ops[6].kind == "SIG" and ops[6].arg == "src/a.py" and ops[6].expected_sha == sha8
+    assert ops[6].describe() == f"SIG: src/a.py [sha:{sha8}]"
+    assert ops[7].kind == "SIG" and ops[7].arg == "src/b.py" and ops[7].expected_sha == sha8
+
+    bad_sha = parse_request_ops(
+        textwrap.dedent(f"""\
+        <<<<<<< REQUEST
+        READ: src/a.py [sha:]
+        READ: src/a.py [sha:1234567]
+        READ: src/a.py [sha:{"a" * 65}]
+        READ: src/a.py [sha:zzzzzzzz]
+        READ: src/a.py [sha:0123abcd
+        READ: src/a.py [sha:0123abcd] extra
+        READ: src/a.py [sha:0123abcd] [sha:deadbeef]
+        SIG: src/a.py [sha:bad]
+        READ: [sha:0123abcd]
+        SIG: [sha:0123abcd]
+        >>>>>>> END
+        """)
+    )
+    assert len(bad_sha) == 10
+    assert all(op.kind == "ERROR" for op in bad_sha)
+    assert all("invalid sha tag" in op.error for op in bad_sha[:8])
+    assert "пустой путь для READ" in bad_sha[8].error
+    assert "пустой путь для SIG" in bad_sha[9].error
+
+    empty_ops = parse_request_ops(
+        textwrap.dedent("""\
+        <<<<<<< REQUEST
+        >>>>>>> END
+        <<<<<<< REQUEST
+
+        >>>>>>> END
+        <<<<<<< REQUEST
+        # comment only
+          # another comment
+        >>>>>>> END
+        <<<<<<< REQUEST
+        READ: ok.py
+        >>>>>>> END
+        <<<<<<< REQUEST
+        # empty after valid block
+        >>>>>>> END
+        """)
+    )
+    assert len(empty_ops) == 5
+    assert [op.kind for op in empty_ops] == ["ERROR", "ERROR", "ERROR", "READ", "ERROR"]
+    assert empty_ops[0].error == "empty REQUEST block"
+    assert empty_ops[1].error == "empty REQUEST block"
+    assert empty_ops[2].error == "empty REQUEST block"
+    assert empty_ops[3].arg == "ok.py"
+    assert empty_ops[4].error == "empty REQUEST block"
+
+    unclosed_empty = parse_request_ops("<<<<<<< REQUEST\n# only comment\n")
+    assert len(unclosed_empty) == 1
+    assert unclosed_empty[0].kind == "ERROR"
+    assert "нет >>>>>>> END" in unclosed_empty[0].error
+
+
 def test_exec_read_sig_and_glob_edge_cases(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -492,19 +586,19 @@ def test_exec_read_sig_and_glob_edge_cases(
     """)
     rc, resp = execute_request_text(req, repo, max_tokens=60000)
     assert rc == 0
-    assert "Файл не найден. Попробуйте `GLOB: *missing.py`." in resp
-    assert "## File: empty.txt" in resp and "(пустой файл)" in resp
+    assert "File not found. Try `GLOB: *missing.py`." in resp
+    assert "## File: empty.txt" in resp and "(empty file)" in resp
     assert "## File: one_huge.txt" in resp and "..." in resp
-    assert "## File: big_plain.txt" in resp and "### Сигнатуры" not in resp
-    assert "Отклонено: небезопасный путь или симлинк вне репозитория." in resp
-    assert "Отклонено: файл исключён политикой безопасности/игнора." in resp
-    assert "AST-сигнатуры не поддерживаются" in resp
+    assert "## File: big_plain.txt" in resp and "### Signatures" not in resp
+    assert "Rejected: unsafe path or symlink outside repository." in resp
+    assert "Rejected: file excluded by security/ignore policy." in resp
+    assert "AST signatures are not supported" in resp
     assert "## GLOB: ." in resp and "src/notes.txt" in resp
     assert "## GLOB: ./src/*.txt" in resp
-    assert "## GLOB: src (1 найдено)" in resp
-    assert "## GLOB: ../escape/*\nОтклонено: путь вне репозитория." in resp
-    assert "## GLOB: nonexistent/*.py\nСовпадений не найдено." in resp
-    assert "Показано 60 из 65." in resp
+    assert "## GLOB: src (1 found)" in resp
+    assert "## GLOB: ../escape/*\nRejected: path outside repository." in resp
+    assert "## GLOB: nonexistent/*.py\nNo matches found." in resp
+    assert "Showing 60 of 65." in resp
 
     monkeypatch.setattr("ai_kit.core.request.git_ls_files", lambda *_a, **_kw: [])
     rc_walk, resp_walk = execute_request_text(
@@ -514,7 +608,7 @@ def test_exec_read_sig_and_glob_edge_cases(
     )
     assert rc_walk == 0
     assert "big_plain.txt" in resp_walk
-    assert "Показано 60 из 70." in resp_walk
+    assert "Showing 60 of 70." in resp_walk
 
 
 def test_exec_grep_edge_cases_and_context_fallbacks(
@@ -558,11 +652,11 @@ def test_exec_grep_edge_cases_and_context_fallbacks(
     """)
     rc, resp = execute_request_text(req, repo, max_tokens=40000)
     assert rc == 0
-    assert "## GREP: sym_dot | . (1 совпадений, контекст ±6)" in resp
-    assert "## GREP: sym_dot | ../outside\nОтклонено: путь вне репозитория." in resp
-    assert "## GREP: sym_dot | :top\nОтклонено: путь вне репозитория." in resp
-    assert "## GREP: [unclosed\nОшибка шаблона:" in resp
-    assert "Показано 40 из 45 совпадений." in resp
+    assert "## GREP: sym_dot | . (1 matches, context ±6)" in resp
+    assert "## GREP: sym_dot | ../outside\nRejected: path outside repository." in resp
+    assert "## GREP: sym_dot | :top\nRejected: path outside repository." in resp
+    assert "## GREP: [unclosed\nInvalid pattern:" in resp
+    assert "Showing 40 of 45 matches." in resp
     assert "..." in resp
 
     if has_symlink:
@@ -571,7 +665,7 @@ def test_exec_grep_edge_cases_and_context_fallbacks(
             repo,
         )
         assert rc_sym == 0
-        assert "Отклонено: небезопасный путь." in resp_sym
+        assert "Rejected: unsafe path." in resp_sym
 
     rc_tight, resp_tight = execute_request_text(
         "<<<<<<< REQUEST\nGREP: tight_sym\n>>>>>>> END\n",
@@ -579,8 +673,8 @@ def test_exec_grep_edge_cases_and_context_fallbacks(
         max_tokens=400,
     )
     assert rc_tight == 0
-    assert "(15 совпадений)" in resp_tight
-    assert "контекст ±" not in resp_tight
+    assert "(15 matches)" in resp_tight
+    assert "context ±" not in resp_tight
 
     # Test _build_grep_context_lines defensive fallbacks directly
     (repo / "src" / "bin.dat").write_bytes(b"sym\x00binary\n")
@@ -635,7 +729,19 @@ def test_exec_grep_edge_cases_and_context_fallbacks(
     )
     rc_err, resp_err = execute_request_text("<<<<<<< REQUEST\nGREP: sym_dot\n>>>>>>> END\n", repo)
     assert rc_err == 0
-    assert "Ошибка запуска git grep: git missing" in resp_err
+    assert "Error running git grep: git missing" in resp_err
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: (_ for _ in ()).throw(FileNotFoundError("git")),
+    )
+    rc_no_git, resp_no_git = execute_request_text(
+        "<<<<<<< REQUEST\nGREP: sym_dot\n>>>>>>> END\n",
+        repo,
+    )
+    assert rc_no_git == 0
+    assert "`git` not found in environment." in resp_no_git
 
     monkeypatch.setattr(
         subprocess,
@@ -668,7 +774,7 @@ def test_exec_grep_edge_cases_and_context_fallbacks(
         repo,
     )
     assert rc_empty == 0
-    assert "Совпадений не найдено." in resp_empty
+    assert "No matches found." in resp_empty
 
 
 def test_exec_test_branches_python_android_and_errors(
@@ -688,8 +794,8 @@ def test_exec_test_branches_python_android_and_errors(
         allow_test=True,
     )
     assert rc_no_bin == 0
-    assert "`ruff` не найден в окружении." in resp_no_bin
-    assert "`pytest` не найден в окружении." in resp_no_bin
+    assert "`ruff` not found in environment." in resp_no_bin
+    assert "`pytest` not found in environment." in resp_no_bin
 
     monkeypatch.setattr("ai_kit.core.request.resolve_venv_bin", lambda _r, name: name)
     monkeypatch.setattr(
@@ -713,10 +819,10 @@ def test_exec_test_branches_python_android_and_errors(
     assert rc_py == 0
     assert "## TEST: ruff — OK" in resp_py
     assert "## TEST: all — OK" in resp_py
-    assert "(вывод пуст)" in resp_py
+    assert "(no output)" in resp_py
     assert "## TEST: . — OK" in resp_py
-    assert "Отклонено: флаги запрещены." in resp_py
-    assert "Тестовый путь не найден в репозитории." in resp_py
+    assert "Rejected: CLI flags are not allowed." in resp_py
+    assert "Test path not found in repository." in resp_py
 
     monkeypatch.setattr(
         subprocess,
@@ -729,8 +835,21 @@ def test_exec_test_branches_python_android_and_errors(
         allow_test=True,
     )
     assert rc_run_err == 0
-    assert "Ошибка запуска: не удалось выполнить команду." in resp_run_err
+    assert "Launch error: failed to run command." in resp_run_err
     assert "spawn fail" not in resp_run_err
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd, 60)),
+    )
+    rc_timeout, resp_timeout = execute_request_text(
+        "<<<<<<< REQUEST\nTEST: all\n>>>>>>> END\n",
+        repo,
+        allow_test=True,
+    )
+    assert rc_timeout == 0
+    assert "Timed out after 60s." in resp_timeout
 
     monkeypatch.setattr("ai_kit.core.request.detect_stack", lambda _r: "android")
     monkeypatch.setattr("ai_kit.core.request.find_gradle_runner", lambda *_a, **_kw: None)
@@ -740,7 +859,7 @@ def test_exec_test_branches_python_android_and_errors(
         allow_test=True,
     )
     assert rc_no_gradle == 0
-    assert "Не найден ai-gradle / gradlew." in resp_no_gradle
+    assert "`ai-gradle` / `gradlew` not found in environment." in resp_no_gradle
 
     monkeypatch.setattr(
         "ai_kit.core.request.find_gradle_runner",
@@ -765,7 +884,7 @@ def test_exec_test_branches_python_android_and_errors(
     assert rc_and == 0
     assert "## TEST: all — OK" in resp_and
     assert "## TEST: com.example.DemoTest — OK" in resp_and
-    assert "Отклонено: недопустимый фильтр теста." in resp_and
+    assert "Rejected: invalid test filter." in resp_and
 
     monkeypatch.setattr("ai_kit.core.request.detect_stack", lambda _r: "generic")
     rc_gen, resp_gen = execute_request_text(
@@ -774,7 +893,7 @@ def test_exec_test_branches_python_android_and_errors(
         allow_test=True,
     )
     assert rc_gen == 0
-    assert "Автозапуск тестов для стека `generic` не настроен." in resp_gen
+    assert "Automated tests are not configured for stack `generic`." in resp_gen
 
 
 def test_execute_request_text_prompt_empty_error_and_multiop_truncation(
@@ -811,7 +930,7 @@ def test_execute_request_text_prompt_empty_error_and_multiop_truncation(
     )
     rc_weird, resp_weird = execute_request_text("<<<<<<< REQUEST\nREAD: a.txt\n>>>>>>> END\n", repo)
     assert rc_weird == 0
-    assert "## ERROR\nНеизвестная операция: WEIRD" in resp_weird
+    assert "## ERROR\nUnknown operation: WEIRD" in resp_weird
 
 
 def test_exec_test_exception_does_not_leak_raw_error(
@@ -838,7 +957,195 @@ def test_exec_test_exception_does_not_leak_raw_error(
         allow_test=True,
     )
     assert rc == 0
-    assert "Ошибка запуска: не удалось выполнить команду." in resp
+    assert "Launch error: failed to run command." in resp
     assert exc_message not in resp
     assert marker not in resp
     assert "/secret/internal/path" not in resp
+
+
+def test_exec_read_eol_metadata_encoding_and_binary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_git_repo(tmp_path)
+    (repo / "crlf.py").write_bytes(b"a = 1\r\nb = 2\r\n")
+    (repo / "cr.txt").write_bytes(b"line1\rline2\r")
+    (repo / "mixed.txt").write_bytes(b"one\r\ntwo\nthree")
+    (repo / "no_nl.py").write_bytes(b"x = 1\ny = 2")
+    (repo / "empty.txt").write_bytes(b"")
+    (repo / "bad_utf8.txt").write_bytes(b"ok\xffline\n")
+    (repo / "blob.bin").write_bytes(b"\x89PNG\r\n\x00\x01\x02")
+    _commit_all(repo)
+
+    expected_crlf_sha = norm_sha8("a = 1\nb = 2\n")
+    monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
+    req = textwrap.dedent("""\
+    <<<<<<< REQUEST
+    READ: crlf.py
+    READ: cr.txt
+    READ: mixed.txt
+    READ: no_nl.py
+    READ: empty.txt
+    READ: bad_utf8.txt
+    READ: blob.bin
+    SIG: blob.bin
+    >>>>>>> END
+    """)
+    rc, resp = execute_request_text(req, repo, max_tokens=20000)
+    assert rc == 0
+    assert f"## File: crlf.py [sha:{expected_crlf_sha}] (2 lines, crlf)" in resp
+    assert "## File: cr.txt" in resp and "(2 lines, cr)" in resp
+    assert "## File: mixed.txt" in resp and "(3 lines, mixed, no-trailing-newline)" in resp
+    assert "## File: no_nl.py" in resp and "(2 lines, no-trailing-newline)" in resp
+    assert "## File: empty.txt" in resp and "(empty file)" in resp
+    assert "## File: bad_utf8.txt" in resp and "(1 lines, invalid-utf8)" in resp
+    assert "ok\ufffdline" in resp
+    assert "## READ: blob.bin\nRejected: binary file detected (contains NUL bytes)." in resp
+    assert "## SIG: blob.bin\nRejected: binary file detected (contains NUL bytes)." in resp
+
+
+def test_exec_read_sig_sha_unchanged_mismatch_and_security_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    repo = _init_git_repo(repo_dir)
+    (repo / "src").mkdir()
+    body = "def greet(name: str) -> str:\n    return name\n"
+    crlf_body = body.replace("\n", "\r\n")
+    (repo / "src" / "mod.py").write_bytes(crlf_body.encode("utf-8"))
+    (repo / "empty.txt").write_bytes(b"")
+    (repo / ".env").write_text("SECRET=123\n", encoding="utf-8")
+    _commit_all(repo)
+
+    sha8 = norm_sha8(body)
+    sha64 = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    env_sha = norm_sha8("SECRET=123\n")
+    empty_sha = norm_sha8("")
+
+    outside = tmp_path / "outside.py"
+    outside.write_text("ext = 1\n", encoding="utf-8")
+    outside_sha = norm_sha8("ext = 1\n")
+    link = repo / "link.py"
+    has_symlink = True
+    try:
+        link.symlink_to(outside)
+    except OSError:
+        has_symlink = False
+
+    monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
+    req_lines = [
+        "<<<<<<< REQUEST",
+        f"READ: src/mod.py [sha:{sha8}]",
+        f"READ: src/mod.py:1-1 [sha:{sha64}]",
+        f"SIG: src/mod.py [sha:{sha8}]",
+        f"READ: empty.txt [sha:{empty_sha}]",
+        "READ: src/mod.py [sha:deadbeef]",
+        "SIG: src/mod.py [sha:deadbeef]",
+        f"READ: .env [sha:{env_sha}]",
+        f"SIG: .env [sha:{env_sha}]",
+        f"READ: ../outside.py [sha:{outside_sha}]",
+    ]
+    if has_symlink:
+        req_lines.append(f"READ: link.py [sha:{outside_sha}]")
+        req_lines.append(f"SIG: link.py [sha:{outside_sha}]")
+    req_lines.append(">>>>>>> END")
+
+    rc, resp = execute_request_text("\n".join(req_lines) + "\n", repo, max_tokens=20000)
+    assert rc == 0
+    assert f"## File: src/mod.py — UNCHANGED [sha:{sha8}]" in resp
+    assert f"## SIG: src/mod.py — UNCHANGED [sha:{sha8}]" in resp
+    assert f"## File: empty.txt — UNCHANGED [sha:{empty_sha}]" in resp
+    assert f"## File: src/mod.py [sha:{sha8}] (2 lines, crlf)" in resp
+    assert f"## SIG: src/mod.py [sha:{sha8}] (crlf)" in resp
+    assert "def greet(name: str) -> str: ..." in resp
+    assert "## READ: .env\nRejected: file excluded by security/ignore policy." in resp
+    assert "## SIG: .env\nRejected: file excluded by security/ignore policy." in resp
+    assert "## READ: ../outside.py\nRejected: unsafe path or symlink outside repository." in resp
+    if has_symlink:
+        assert "## READ: link.py\nRejected: unsafe path or symlink outside repository." in resp
+        assert "## SIG: link.py\nRejected: unsafe path or symlink outside repository." in resp
+
+
+def test_exec_read_sig_file_not_found_suggestions_and_ignore_filter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    repo = _init_git_repo(repo_dir)
+    (repo / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    for rel in (
+        "src/a/config.py",
+        "src/b/config.py",
+        "lib/config.py",
+        "extra/config.py",
+        "src/request.py",
+        "src/app/UserService.kt",
+        "src/demo.kt",
+        "src/deleted_item.py",
+        ".env",
+        "secret/config.py",
+    ):
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("x = 1\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("secret/\n", encoding="utf-8")
+    _commit_all(repo)
+
+    (repo / "src" / "deleted_item.py").unlink()
+    outside = tmp_path / "outside_config.py"
+    outside.write_text("ext = 1\n", encoding="utf-8")
+    sym_path = repo / "src" / "sub_link" / "config.py"
+    sym_path.parent.mkdir(parents=True, exist_ok=True)
+    has_symlink = True
+    try:
+        sym_path.symlink_to(outside)
+    except OSError:
+        has_symlink = False
+
+    monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
+    req_lines = [
+        "<<<<<<< REQUEST",
+        "READ: wrong/a/config.py",
+        "READ: src/sub/reqeust.py",
+        "READ: src\\app\\userservice.kt",
+        "SIG: src/demo.py",
+        "READ: src/deleted_item.py",
+        "READ: zzz_totally_unrelated_987654.xyz",
+    ]
+    if has_symlink:
+        req_lines.append("READ: wrong/sub_link/config.py")
+    req_lines.append(">>>>>>> END")
+    rc, resp = execute_request_text("\n".join(req_lines) + "\n", repo, max_tokens=20000)
+    assert rc == 0
+
+    sections = resp.split("## ")
+    cfg_sec = next(s for s in sections if s.startswith("READ: wrong/a/config.py"))
+    assert "File not found. Did you mean:" in cfg_sec
+    assert "- `src/a/config.py`" in cfg_sec
+    assert "secret/config.py" not in cfg_sec
+    assert ".env" not in cfg_sec
+    assert cfg_sec.count("\n- `") == 3
+
+    typo_sec = next(s for s in sections if s.startswith("READ: src/sub/reqeust.py"))
+    assert "- `src/request.py`" in typo_sec
+
+    win_sec = next(s for s in sections if "userservice.kt" in s.splitlines()[0].casefold())
+    assert "- `src/app/UserService.kt`" in win_sec
+
+    sig_sec = next(s for s in sections if s.startswith("SIG: src/demo.py"))
+    assert "- `src/demo.kt`" in sig_sec
+
+    deleted_sec = next(s for s in sections if s.startswith("READ: src/deleted_item.py"))
+    assert "File not found." in deleted_sec
+    assert "- `src/deleted_item.py`" not in deleted_sec
+
+    fallback_sec = next(s for s in sections if s.startswith("READ: zzz_totally_unrelated"))
+    assert "File not found. Try `GLOB: *zzz_totally_unrelated_987654.xyz`." in fallback_sec
+
+    if has_symlink:
+        sym_sec = next(s for s in sections if s.startswith("READ: wrong/sub_link/config.py"))
+        assert "File not found. Did you mean:" in sym_sec
+        assert "src/sub_link/config.py" not in sym_sec
+        assert sym_sec.count("\n- `") == 3

@@ -64,14 +64,14 @@ def test_exec_read_no_continuation_hint_for_explicit_ranges(
     assert rc_range == 0
     assert "Продолжение:" not in resp_range
     assert "READ: big.py:21-" not in resp_range
-    assert "(строки 10-20 из 360)" in resp_range
+    assert "(lines 10-20 of 360)" in resp_range
 
     rc_auto, resp_auto = execute_request_text(
         "<<<<<<< REQUEST\nREAD: big.py\n>>>>>>> END\n",
         repo,
     )
     assert rc_auto == 0
-    assert "добери нужный участок: `READ: big.py:251-360`" in resp_auto
+    assert "fetch the next range: `READ: big.py:251-360`" in resp_auto
 
 
 def test_exec_grep_budget_higher_ceiling_imports_and_adaptive_radius(
@@ -114,8 +114,8 @@ def test_exec_grep_budget_higher_ceiling_imports_and_adaptive_radius(
     monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
     rc, resp = execute_request_text("<<<<<<< REQUEST\nGREP: helper_fn\n>>>>>>> END\n", repo)
     assert rc == 0
-    assert "контекст ±" in resp
-    assert "### Сигнатуры" not in resp
+    assert "context ±" in resp
+    assert "### Signatures" not in resp
     assert ".env" not in resp
     assert "outside.py" not in resp
     assert "escape_link.py" not in resp
@@ -150,7 +150,7 @@ def test_exec_grep_steps_down_radius_when_budget_is_tight(
     monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
     rc, resp = execute_request_text("<<<<<<< REQUEST\nGREP: call_dense\n>>>>>>> END\n", repo)
     assert rc == 0
-    assert "(12 совпадений, контекст ±5)" in resp or "(12 совпадений, контекст ±4)" in resp
+    assert "(12 matches, context ±5)" in resp or "(12 matches, context ±4)" in resp
 
 
 def test_exec_test_reuses_verify_output_formatter(
@@ -252,7 +252,7 @@ def test_batched_request_combines_all_ops_in_single_round(
     assert "## GLOB: src/**/*.py" in resp
     assert "## SIG: src/lib.py" in resp
     assert "## GREP: def calc | src/" in resp
-    assert f"## File: src/lib.py [sha:{norm_sha8(lib_text)}] (строки 1-2 из 5)" in resp
+    assert f"## File: src/lib.py [sha:{norm_sha8(lib_text)}] (lines 1-2 of 5)" in resp
     assert "## TEST: tests/test_lib.py — OK" in resp
     assert "Продолжение:" not in resp
 
@@ -281,9 +281,9 @@ def test_exec_grep_import_only_quota_limits_and_reports_omitted(
     monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
     rc, resp = execute_request_text("<<<<<<< REQUEST\nGREP: quota_fn\n>>>>>>> END\n", repo)
     assert rc == 0
-    assert "контекст ±6" in resp
+    assert "context ±6" in resp
     assert "pkg/imp_01.py:2:from pkg.extra_1 import quota_fn" in resp
     assert "pkg/imp_01.py:3:" not in resp
     assert "pkg/imp_02.py" not in resp
-    assert "... (+3 строк импорта скрыто)" in resp
+    assert "... (+3 import lines hidden)" in resp
     assert "pkg/use_0.py:1:res = quota_fn()" in resp

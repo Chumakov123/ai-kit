@@ -212,3 +212,51 @@ def test_main_auto_diff_flags_and_config(tmp_path: Path, monkeypatch: pytest.Mon
     monkeypatch.setattr(sys, "stdin", io.StringIO(_write_block("f.txt", "6", directive="NEW_FILE")))
     assert main(["--verify", "--diff"]) == 1
     assert diff_calls == []
+
+
+def test_main_max_req_tokens_precedence_and_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(apply_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    seen_budgets: list[int] = []
+
+    def fake_handle_request(
+        payload: str,
+        repo_root: Path,
+        *,
+        max_req_tokens: int,
+        allow_test: bool,
+        allow_secrets: bool = False,
+        force_clipboard: bool,
+    ) -> tuple[int, str]:
+        seen_budgets.append(max_req_tokens)
+        return 0, "ok"
+
+    monkeypatch.setattr(apply_mod, "_handle_request", fake_handle_request)
+    req_payload = "<<<<<<< REQUEST\nREAD: foo.py\n>>>>>>> END\n"
+
+    monkeypatch.setattr(
+        apply_mod,
+        "load_config",
+        lambda root: AiKitConfig(max_tokens_ctx=28000, max_req_tokens=None),
+    )
+    monkeypatch.setattr(sys, "stdin", io.StringIO(req_payload))
+    assert main([]) == 0
+
+    monkeypatch.setattr(
+        apply_mod,
+        "load_config",
+        lambda root: AiKitConfig(max_tokens_ctx=28000, max_req_tokens=20000),
+    )
+    monkeypatch.setattr(sys, "stdin", io.StringIO(req_payload))
+    assert main([]) == 0
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(req_payload))
+    assert main(["--max-req-tokens", "32000"]) == 0
+
+    assert seen_budgets == [28000, 20000, 32000]
+
+    for bad_value in ("0", "-10", "abc"):
+        with pytest.raises(SystemExit) as exc:
+            main(["--max-req-tokens", bad_value])
+        assert exc.value.code != 0
