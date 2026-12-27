@@ -66,12 +66,25 @@ def test_exec_read_no_continuation_hint_for_explicit_ranges(
     assert "READ: big.py:21-" not in resp_range
     assert "(lines 10-20 of 360)" in resp_range
 
-    rc_auto, resp_auto = execute_request_text(
+    rc_full, resp_full = execute_request_text(
         "<<<<<<< REQUEST\nREAD: big.py\n>>>>>>> END\n",
         repo,
     )
+    assert rc_full == 0
+    assert "(360 lines)" in resp_full
+    assert "fetch the next range:" not in resp_full
+    assert "### Manifest [COMPLETE]" in resp_full
+
+    rc_auto, resp_auto = execute_request_text(
+        "<<<<<<< REQUEST\nREAD: big.py\n>>>>>>> END\n",
+        repo,
+        max_tokens=900,
+    )
     assert rc_auto == 0
-    assert "fetch the next range: `READ: big.py:251-360`" in resp_auto
+    assert "[TRUNCATED]" in resp_auto
+    assert "fetch the next range: `READ: big.py:" in resp_auto
+    assert "### Manifest [TRUNCATED]" in resp_auto
+    assert resp_auto.endswith("<!-- EOF -->")
 
 
 def test_exec_grep_budget_higher_ceiling_imports_and_adaptive_radius(
@@ -255,6 +268,8 @@ def test_batched_request_combines_all_ops_in_single_round(
     assert f"## File: src/lib.py [sha:{norm_sha8(lib_text)}] (lines 1-2 of 5)" in resp
     assert "## TEST: tests/test_lib.py — OK" in resp
     assert "Продолжение:" not in resp
+    assert "### Manifest [COMPLETE]" in resp
+    assert resp.endswith("<!-- EOF -->")
 
 
 def test_exec_grep_import_only_quota_limits_and_reports_omitted(

@@ -19,10 +19,12 @@ from ai_kit.core.contracts import (
 from ai_kit.core.git_repo import norm_sha8, safe_resolve_repo_path
 from ai_kit.core.packer import pack_files_markdown
 from ai_kit.core.request import (
+    EOF_MARKER,
     MAX_GREP_LINE_LEN,
     MAX_READ_CHARS,
     RequestOp,
     _build_grep_context_lines,
+    _clip_first_block_to_budget,
     execute_request_text,
     parse_request_ops,
 )
@@ -172,11 +174,25 @@ def test_execute_request_large_file_window_and_secret_block(tmp_path: Path, monk
     _commit_all(repo)
 
     monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
-    rc, resp = execute_request_text("<<<<<<< REQUEST\nREAD: big.py\n>>>>>>> END\n", repo)
+    rc_full, resp_full = execute_request_text("<<<<<<< REQUEST\nREAD: big.py\n>>>>>>> END\n", repo)
+    assert rc_full == 0
+    assert "(360 lines)" in resp_full
+    assert "READ: big.py:" not in resp_full
+    assert "### Manifest [COMPLETE]" in resp_full
+    assert resp_full.endswith(EOF_MARKER)
+
+    rc, resp = execute_request_text(
+        "<<<<<<< REQUEST\nREAD: big.py\n>>>>>>> END\n",
+        repo,
+        max_tokens=900,
+    )
     assert rc == 0
-    assert "showing lines 1-250 of 360" in resp
-    assert "READ: big.py:251-360" in resp
+    assert "showing lines 1-" in resp
+    assert "[TRUNCATED]" in resp
+    assert "READ: big.py:" in resp
     assert "Signatures `big.py`" in resp
+    assert "### Manifest [TRUNCATED]" in resp
+    assert resp.endswith(EOF_MARKER)
 
     monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: False)
     rc_blocked, resp_blocked = execute_request_text("<<<<<<< REQUEST\nREAD: big.py:1-5\n>>>>>>> END\n", repo)
@@ -294,7 +310,14 @@ def test_execute_request_clips_first_block_preserving_4tick_fence(tmp_path: Path
     )
     assert rc == 0
     assert "````markdown\n" in resp
-    assert "\n````\n\n> Обрезано по бюджету ~300 токенов." in resp
+    assert "\n````" in resp
+    assert "[TRUNCATED]" in resp
+    assert "### Manifest [TRUNCATED]" in resp
+    assert resp.endswith(EOF_MARKER)
+
+    raw_block = "## File: guide.md [sha:0123abcd]\n````markdown\n" + (md_block * 6) + "````"
+    clipped = _clip_first_block_to_budget(raw_block, 100, 10)
+    assert "\n````\n\n> Обрезано по бюджету ~100 токенов." in clipped
 
 
 def test_execute_request_grep_context_and_window_merge(tmp_path: Path, monkeypatch) -> None:
@@ -923,6 +946,9 @@ def test_execute_request_text_prompt_empty_error_and_multiop_truncation(
     assert rc_multi == 0
     assert "## ERROR\nнеизвестная директива: UNKNOWN: bad" in resp_multi
     assert "Оставшиеся запросы (начиная с `READ: b.txt`)" in resp_multi
+    assert "### Manifest [TRUNCATED]" in resp_multi
+    assert "- `OMITTED (budget)` — `READ: b.txt`" in resp_multi
+    assert resp_multi.endswith(EOF_MARKER)
 
     monkeypatch.setattr(
         "ai_kit.core.request.parse_request_ops",

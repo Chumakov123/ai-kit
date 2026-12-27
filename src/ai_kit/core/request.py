@@ -42,8 +42,6 @@ FENCE_OPEN_RE = re.compile(r"^(`{3,})([^`]*)$")
 SHA_TAG_RE = re.compile(r"\[sha:([^\]]*)\]\s*$")
 SHA_HEX_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")
 
-AUTO_WINDOW_THRESHOLD = 300
-AUTO_WINDOW_LINES = 250
 MAX_READ_CHARS = 18000
 MAX_AUTO_SIG_LINES = 40
 MAX_SIG_LINES = 60
@@ -66,8 +64,13 @@ MAX_GREP_IMPORT_LINES = 20
 GREP_TIMEOUT_SECONDS = 10
 TEST_TIMEOUT_SECONDS = 60
 MAX_TEST_OUTPUT_LINES = 45
+COMPACT_TEST_OUTPUT_LINES = 15
 MIN_CLIP_CHARS = 200
 CHARS_PER_TOKEN_ESTIMATE = 3
+MANIFEST_BASE_TOKENS = 40
+MANIFEST_PER_OP_TOKENS = 20
+MIN_READ_BUDGET_TOKENS = 60
+EOF_MARKER = "<!-- EOF -->"
 
 _TRIVIAL_IMPORT_RE = re.compile(r"^\s*(?:import\s+\S|from\s+\S+\s+import\b)")
 
@@ -128,6 +131,14 @@ class _GrepScanResult:
     non_import_files: set[str]
     non_import_matches: int = 0
     parsed_matches: int = 0
+
+
+@dataclass(slots=True)
+class _OpResult:
+    text: str
+    status: str  # "OK" | "UNCHANGED" | "TRUNCATED" | "OMITTED" | "DENIED" | "ERROR"
+    detail: str = ""
+    has_context: bool = False
 
 
 def _extract_expected_sha(raw: str) -> tuple[str, str, str]:
@@ -500,20 +511,49 @@ def _format_file_not_found(repo_root: Path, requested: str, ignore_pattern: str)
     return f"File not found. Try `GLOB: *{name}`."
 
 
-def _slice_numbered_lines(lines: list[str], start_idx: int, end_idx: int) -> tuple[str, int]:
+def _read_char_budget(remaining_tokens: int | None) -> int:
+    if remaining_tokens is None:
+        return MAX_READ_CHARS
+    return max(MIN_CLIP_CHARS, min(MAX_READ_CHARS, remaining_tokens * CHARS_PER_TOKEN_ESTIMATE))
+
+
+def _trim_signatures(sig: str, max_chars: int) -> str:
+    if max_chars <= 0:
+        return ""
+    kept: list[str] = []
+    used = 0
+    for line in sig.splitlines():
+        if kept and used + len(line) + 1 > max_chars:
+            break
+        kept.append(line)
+        used += len(line) + 1
+    return "\n".join(kept)
+
+
+def _slice_numbered_lines(
+    lines: list[str],
+    start_idx: int,
+    end_idx: int,
+    *,
+    max_chars: int = MAX_READ_CHARS,
+) -> tuple[str, int, bool]:
+    limit = max(16, max_chars)
     chunk_lines: list[str] = []
     chars = 0
     actual_end = start_idx - 1
+    clipped = False
     for idx in range(start_idx, end_idx + 1):
         entry = f"{idx}| {lines[idx - 1]}"
-        if chunk_lines and chars + len(entry) + 1 > MAX_READ_CHARS:
+        if chunk_lines and chars + len(entry) + 1 > limit:
+            clipped = True
             break
-        if not chunk_lines and len(entry) > MAX_READ_CHARS:
-            entry = entry[: MAX_READ_CHARS - 3] + "..."
+        if not chunk_lines and len(entry) > limit:
+            entry = entry[: max(4, limit - 3)] + "..."
+            clipped = True
         chunk_lines.append(entry)
         chars += len(entry) + 1
         actual_end = idx
-    return "\n".join(chunk_lines), actual_end
+    return "\n".join(chunk_lines), actual_end, clipped
 
 
 def _format_read_range(
@@ -525,18 +565,33 @@ def _format_read_range(
     start_line: int,
     end_line: int,
     meta_tags: tuple[str, ...] = (),
-) -> str:
+    max_chars: int = MAX_READ_CHARS,
+) -> tuple[str, str]:
     total = len(lines)
     meta = _meta_tags_suffix(meta_tags)
     if start_line > total:
-        return (
+        msg = (
             f"## File: {rel} [sha:{sha8}] "
             f"(line {start_line} out of range, file has {total} lines{meta})"
         )
+        return msg, "ERROR"
     req_end = min(end_line, total)
-    numbered, end = _slice_numbered_lines(lines, start_line, req_end)
-    header = f"## File: {rel} [sha:{sha8}] (lines {start_line}-{end} of {total}{meta})"
-    return f"{header}\n{_code_fence(numbered, lang)}"
+    numbered, end, line_clipped = _slice_numbered_lines(
+        lines, start_line, req_end, max_chars=max_chars
+    )
+    truncated = line_clipped or end < req_end
+    trunc_flag = " [TRUNCATED]" if truncated else ""
+    header = (
+        f"## File: {rel} [sha:{sha8}] "
+        f"(lines {start_line}-{end} of {total}{meta}){trunc_flag}"
+    )
+    parts = [f"{header}\n{_code_fence(numbered, lang)}"]
+    if end < req_end:
+        parts.append(
+            f"> [TRUNCATED] Range incomplete — fetch the next range: "
+            f"`READ: {rel}:{end + 1}-{req_end}`"
+        )
+    return "\n\n".join(parts), "TRUNCATED" if truncated else "OK"
 
 
 def _format_read_auto_window(
@@ -547,47 +602,47 @@ def _format_read_auto_window(
     lang: str,
     *,
     meta_tags: tuple[str, ...] = (),
-) -> str:
+    max_chars: int = MAX_READ_CHARS,
+    include_signatures: bool = True,
+) -> tuple[str, bool]:
     total = len(lines)
     meta = _meta_tags_suffix(meta_tags)
-    limit_end = min(total, AUTO_WINDOW_LINES)
-    numbered, end = _slice_numbered_lines(lines, 1, limit_end)
-    header = f"## File: {rel} [sha:{sha8}] (showing lines 1-{end} of {total}{meta})"
+    numbered, end, line_clipped = _slice_numbered_lines(lines, 1, total, max_chars=max_chars)
+    truncated = line_clipped or end < total
+    trunc_flag = " [TRUNCATED]" if truncated else ""
+    header = f"## File: {rel} [sha:{sha8}] (showing lines 1-{end} of {total}{meta}){trunc_flag}"
     parts = [f"{header}\n{_code_fence(numbered, lang)}"]
-    sig = extract_signatures(target, max_lines=MAX_AUTO_SIG_LINES)
-    if sig:
-        parts.append(f"### Signatures `{rel}`\n{_code_fence(sig, lang)}")
+    if include_signatures and truncated:
+        sig = extract_signatures(target, max_lines=MAX_AUTO_SIG_LINES)
+        if sig:
+            sig_text = _trim_signatures(sig, max(MIN_CLIP_CHARS, max_chars // 2))
+            if sig_text:
+                parts.append(f"### Signatures `{rel}`\n{_code_fence(sig_text, lang)}")
     if end < total:
-        next_end = min(total, end + AUTO_WINDOW_LINES)
-        parts.append(f"> Large file — fetch the next range: `READ: {rel}:{end + 1}-{next_end}`")
-    return "\n\n".join(parts)
+        next_end = min(total, end + max(1, end))
+        parts.append(
+            f"> [TRUNCATED] Budget limit — fetch the next range: "
+            f"`READ: {rel}:{end + 1}-{next_end}`"
+        )
+    return "\n\n".join(parts), truncated
 
 
-def _exec_read(repo_root: Path, op: RequestOp, ignore_pattern: str) -> str:
-    resolved = safe_resolve_repo_path(repo_root, op.arg, reject_symlinks=True)
-    if resolved is None:
-        return f"## READ: {op.arg}\nRejected: unsafe path or symlink outside repository."
-    target, posix_rel = resolved
-    rel = posix_rel.as_posix()
-    if is_ignored_repo_path(rel, ignore_pattern):
-        return f"## READ: {rel}\nRejected: file excluded by security/ignore policy."
-    if not target.is_file():
-        hint = _format_file_not_found(repo_root, op.arg, ignore_pattern)
-        return f"## READ: {rel}\n{hint}"
-
-    loaded, read_err = _read_repo_text_file(target)
-    if read_err is not None or loaded is None:
-        return f"## READ: {rel}\n{read_err or 'Failed to read file.'}"
-    if op.expected_sha and _sha_matches(op.expected_sha, loaded.norm_text, loaded.sha8):
-        return f"## File: {rel} — UNCHANGED [sha:{loaded.sha8}]"
-
+def _format_read_body(
+    target: Path,
+    rel: str,
+    loaded: _LoadedFile,
+    op: RequestOp,
+    *,
+    max_chars: int,
+    include_signatures: bool,
+) -> _OpResult:
     total = len(loaded.lines)
     if total == 0:
-        return f"## File: {rel} [sha:{loaded.sha8}] (empty file)"
+        return _OpResult(f"## File: {rel} [sha:{loaded.sha8}] (empty file)", "OK")
 
     lang = _lang_for_path(target)
     if op.start_line is not None and op.end_line is not None:
-        return _format_read_range(
+        text, status = _format_read_range(
             rel,
             loaded.sha8,
             loaded.lines,
@@ -595,54 +650,115 @@ def _exec_read(repo_root: Path, op: RequestOp, ignore_pattern: str) -> str:
             start_line=op.start_line,
             end_line=op.end_line,
             meta_tags=loaded.meta_tags,
+            max_chars=max_chars,
         )
-    if total > AUTO_WINDOW_THRESHOLD or len(loaded.norm_text) > MAX_READ_CHARS:
-        return _format_read_auto_window(
-            target,
-            rel,
-            loaded.sha8,
-            loaded.lines,
-            lang,
-            meta_tags=loaded.meta_tags,
-        )
+        return _OpResult(text, status)
 
-    meta = _meta_tags_suffix(loaded.meta_tags)
-    numbered = "\n".join(f"{idx}| {loaded.lines[idx - 1]}" for idx in range(1, total + 1))
-    header = f"## File: {rel} [sha:{loaded.sha8}] ({total} lines{meta})"
-    return f"{header}\n{_code_fence(numbered, lang)}"
+    numbered_all = "\n".join(f"{idx}| {loaded.lines[idx - 1]}" for idx in range(1, total + 1))
+    if len(numbered_all) <= max_chars:
+        meta = _meta_tags_suffix(loaded.meta_tags)
+        header = f"## File: {rel} [sha:{loaded.sha8}] ({total} lines{meta})"
+        return _OpResult(f"{header}\n{_code_fence(numbered_all, lang)}", "OK")
+
+    text, truncated = _format_read_auto_window(
+        target,
+        rel,
+        loaded.sha8,
+        loaded.lines,
+        lang,
+        meta_tags=loaded.meta_tags,
+        max_chars=max_chars,
+        include_signatures=include_signatures,
+    )
+    return _OpResult(text, "TRUNCATED" if truncated else "OK")
 
 
-def _exec_sig(repo_root: Path, op: RequestOp, ignore_pattern: str) -> str:
+def _exec_read(
+    repo_root: Path,
+    op: RequestOp,
+    ignore_pattern: str,
+    *,
+    max_chars: int = MAX_READ_CHARS,
+    include_signatures: bool = True,
+) -> _OpResult:
     resolved = safe_resolve_repo_path(repo_root, op.arg, reject_symlinks=True)
     if resolved is None:
-        return f"## SIG: {op.arg}\nRejected: unsafe path or symlink outside repository."
+        return _OpResult(
+            f"## READ: {op.arg}\nRejected: unsafe path or symlink outside repository.",
+            "DENIED",
+            "path",
+        )
     target, posix_rel = resolved
     rel = posix_rel.as_posix()
     if is_ignored_repo_path(rel, ignore_pattern):
-        return f"## SIG: {rel}\nRejected: file excluded by security/ignore policy."
+        return _OpResult(
+            f"## READ: {rel}\nRejected: file excluded by security/ignore policy.",
+            "DENIED",
+            "ignored",
+        )
     if not target.is_file():
         hint = _format_file_not_found(repo_root, op.arg, ignore_pattern)
-        return f"## SIG: {rel}\n{hint}"
+        return _OpResult(f"## READ: {rel}\n{hint}", "ERROR", "not found")
 
     loaded, read_err = _read_repo_text_file(target)
     if read_err is not None or loaded is None:
-        return f"## SIG: {rel}\n{read_err or 'Failed to read file.'}"
+        status = "DENIED" if read_err and "binary" in read_err else "ERROR"
+        return _OpResult(f"## READ: {rel}\n{read_err or 'Failed to read file.'}", status)
     if op.expected_sha and _sha_matches(op.expected_sha, loaded.norm_text, loaded.sha8):
-        return f"## SIG: {rel} — UNCHANGED [sha:{loaded.sha8}]"
+        return _OpResult(f"## File: {rel} — UNCHANGED [sha:{loaded.sha8}]", "UNCHANGED")
+
+    return _format_read_body(
+        target,
+        rel,
+        loaded,
+        op,
+        max_chars=max_chars,
+        include_signatures=include_signatures,
+    )
+
+
+def _exec_sig(repo_root: Path, op: RequestOp, ignore_pattern: str) -> _OpResult:
+    resolved = safe_resolve_repo_path(repo_root, op.arg, reject_symlinks=True)
+    if resolved is None:
+        return _OpResult(
+            f"## SIG: {op.arg}\nRejected: unsafe path or symlink outside repository.",
+            "DENIED",
+            "path",
+        )
+    target, posix_rel = resolved
+    rel = posix_rel.as_posix()
+    if is_ignored_repo_path(rel, ignore_pattern):
+        return _OpResult(
+            f"## SIG: {rel}\nRejected: file excluded by security/ignore policy.",
+            "DENIED",
+            "ignored",
+        )
+    if not target.is_file():
+        hint = _format_file_not_found(repo_root, op.arg, ignore_pattern)
+        return _OpResult(f"## SIG: {rel}\n{hint}", "ERROR", "not found")
+
+    loaded, read_err = _read_repo_text_file(target)
+    if read_err is not None or loaded is None:
+        status = "DENIED" if read_err and "binary" in read_err else "ERROR"
+        return _OpResult(f"## SIG: {rel}\n{read_err or 'Failed to read file.'}", status)
+    if op.expected_sha and _sha_matches(op.expected_sha, loaded.norm_text, loaded.sha8):
+        return _OpResult(f"## SIG: {rel} — UNCHANGED [sha:{loaded.sha8}]", "UNCHANGED")
 
     sig = extract_signatures(target, max_lines=MAX_SIG_LINES)
     if not sig:
-        return (
+        return _OpResult(
             f"## SIG: {rel}\n"
             "AST signatures are not supported or empty for this file. "
-            f"Use `READ: {rel}`."
+            f"Use `READ: {rel}`.",
+            "OK",
         )
     lang = _lang_for_path(target)
     meta_paren = f" ({', '.join(loaded.meta_tags)})" if loaded.meta_tags else ""
-    return (
+    return _OpResult(
         f"## SIG: {rel} [sha:{loaded.sha8}]{meta_paren}\n"
         f"{_code_fence(sig, lang)}\n"
-        f"> For full implementation: `READ: {rel}`"
+        f"> For full implementation: `READ: {rel}`",
+        "OK",
     )
 
 
@@ -669,25 +785,29 @@ def _normalize_glob_pattern(repo_root: Path, raw_arg: str) -> str | None:
     return norm_pat
 
 
-def _exec_glob(repo_root: Path, op: RequestOp, ignore_pattern: str) -> str:
+def _exec_glob(repo_root: Path, op: RequestOp, ignore_pattern: str) -> _OpResult:
     norm_pat = _normalize_glob_pattern(repo_root, op.arg)
     if norm_pat is None:
-        return f"## GLOB: {op.arg}\nRejected: path outside repository."
+        return _OpResult(f"## GLOB: {op.arg}\nRejected: path outside repository.", "DENIED", "path")
 
     pool = _list_repo_files(repo_root, ignore_pattern)
     hits = [f for f in pool if match_repo_glob(f, norm_pat)]
     if not hits:
-        return f"## GLOB: {op.arg}\nNo matches found."
+        return _OpResult(f"## GLOB: {op.arg}\nNo matches found.", "OK")
 
     shown = hits[:MAX_GLOB_RESULTS]
     body = "\n".join(shown)
+    truncated = len(hits) > MAX_GLOB_RESULTS
     note = ""
-    if len(hits) > MAX_GLOB_RESULTS:
+    if truncated:
         note = (
             f"\n> Showing {MAX_GLOB_RESULTS} of {len(hits)}. "
             "Narrow the pattern: `GLOB: subdir/pattern`."
         )
-    return f"## GLOB: {op.arg} ({len(hits)} found)\n{_code_fence(body, 'text')}{note}"
+    return _OpResult(
+        f"## GLOB: {op.arg} ({len(hits)} found)\n{_code_fence(body, 'text')}{note}",
+        "TRUNCATED" if truncated else "OK",
+    )
 
 
 def _is_trivial_import_line(line_text: str) -> bool:
@@ -918,7 +1038,7 @@ def _run_git_grep(
     pattern: str,
     scope_arg: str | None,
     label: str,
-) -> tuple[list[str] | None, str | None]:
+) -> tuple[list[str] | None, _OpResult | None]:
     cmd = ["git", "-C", str(repo_root), "grep", "--untracked", "-n", "-I", "-E", "-e", pattern]
     if scope_arg is not None:
         cmd.extend(["--", scope_arg])
@@ -933,17 +1053,21 @@ def _run_git_grep(
             timeout=GREP_TIMEOUT_SECONDS,
         )
     except FileNotFoundError:
-        return None, f"## GREP: {label}\n`git` not found in environment."
+        return None, _OpResult(f"## GREP: {label}\n`git` not found in environment.", "ERROR")
     except subprocess.TimeoutExpired:
-        return None, f"## GREP: {label}\n`git grep` timed out after {GREP_TIMEOUT_SECONDS}s."
+        return None, _OpResult(
+            f"## GREP: {label}\n`git grep` timed out after {GREP_TIMEOUT_SECONDS}s.",
+            "ERROR",
+            "timeout",
+        )
     except (subprocess.SubprocessError, OSError) as exc:
-        return None, f"## GREP: {label}\nError running git grep: {exc}"
+        return None, _OpResult(f"## GREP: {label}\nError running git grep: {exc}", "ERROR")
 
     if res.returncode == 1:
-        return None, f"## GREP: {label}\nNo matches found."
+        return None, _OpResult(f"## GREP: {label}\nNo matches found.", "OK")
     if res.returncode != 0:
         err = res.stderr.strip() or f"exit {res.returncode}"
-        return None, f"## GREP: {label}\nInvalid pattern: {err}"
+        return None, _OpResult(f"## GREP: {label}\nInvalid pattern: {err}", "ERROR")
     return res.stdout.splitlines(), None
 
 
@@ -1051,7 +1175,7 @@ def _try_format_grep_context(
     scan: _GrepScanResult,
     ignore_pattern: str,
     token_budget: int | None,
-) -> str | None:
+) -> _OpResult | None:
     if not (
         1 <= scan.non_import_matches <= GREP_CONTEXT_MAX_MATCHES
         and 1 <= len(scan.non_import_files) <= GREP_CONTEXT_MAX_FILES
@@ -1071,10 +1195,15 @@ def _try_format_grep_context(
             max_import_only_lines=MAX_GREP_IMPORT_LINES,
         )
         if not ctx_lines:
-            return f"## GREP: {label}\nNo matches found."
+            return _OpResult(f"## GREP: {label}\nNo matches found.", "OK")
         ctx_chars = sum(len(ln) + 1 for ln in ctx_lines)
         if len(ctx_lines) <= max_lines and ctx_chars <= max_chars:
-            return _format_grep_context_block(label, ctx_lines, match_count, cand_radius, used_ctx)
+            has_hidden = bool(ctx_lines and ctx_lines[-1].startswith("... (+"))
+            return _OpResult(
+                _format_grep_context_block(label, ctx_lines, match_count, cand_radius, used_ctx),
+                "TRUNCATED" if has_hidden else "OK",
+                has_context=True,
+            )
     return None
 
 
@@ -1084,59 +1213,74 @@ def _exec_grep(
     ignore_pattern: str,
     *,
     token_budget: int | None = None,
-) -> str:
+    allow_context: bool = True,
+) -> _OpResult:
     label = f"{op.arg} | {op.scope}" if op.scope else op.arg
     scope_arg, scope_err = _resolve_grep_scope(repo_root, op.scope)
     if scope_err is not None:
-        return f"## GREP: {label}\n{scope_err}"
+        return _OpResult(f"## GREP: {label}\n{scope_err}", "DENIED", "path")
 
     raw_lines, run_err = _run_git_grep(repo_root, op.arg, scope_arg, label)
     if run_err is not None or raw_lines is None:
-        return run_err or f"## GREP: {label}\nNo matches found."
+        return run_err or _OpResult(f"## GREP: {label}\nNo matches found.", "OK")
 
     scan = _scan_grep_output(repo_root, raw_lines, ignore_pattern)
     if not scan.filtered:
-        return f"## GREP: {label}\nNo matches found."
+        return _OpResult(f"## GREP: {label}\nNo matches found.", "OK")
 
-    ctx_block = _try_format_grep_context(repo_root, label, scan, ignore_pattern, token_budget)
-    if ctx_block is not None:
-        return ctx_block
+    if allow_context:
+        ctx_result = _try_format_grep_context(repo_root, label, scan, ignore_pattern, token_budget)
+        if ctx_result is not None:
+            return ctx_result
 
     shown = scan.filtered[:MAX_GREP_RESULTS]
+    truncated = len(scan.filtered) > MAX_GREP_RESULTS
     note = ""
-    if len(scan.filtered) > MAX_GREP_RESULTS:
+    if truncated:
         note = (
             f"\n> Showing {MAX_GREP_RESULTS} of {len(scan.filtered)} matches. "
             f"Narrow scope: `GREP: {op.arg} | path/to/dir`."
         )
     body = chr(10).join(shown)
-    return (
-        f"## GREP: {label} ({len(scan.filtered)} matches)\n"
-        f"{_code_fence(body, 'text')}{note}"
+    return _OpResult(
+        f"## GREP: {label} ({len(scan.filtered)} matches)\n{_code_fence(body, 'text')}{note}",
+        "TRUNCATED" if truncated else "OK",
     )
 
 
-def _build_python_test_cmd(repo_root: Path, label: str) -> tuple[list[str] | None, str | None]:
+def _build_python_test_cmd(
+    repo_root: Path, label: str
+) -> tuple[list[str] | None, _OpResult | None]:
     if label.lower() == "ruff":
         ruff_exe = resolve_venv_bin(repo_root, "ruff")
         if not ruff_exe:
-            return None, "## TEST: ruff\n`ruff` not found in environment."
+            return None, _OpResult("## TEST: ruff\n`ruff` not found in environment.", "ERROR")
         return [ruff_exe, "check", "."], None
 
     pytest_exe = resolve_venv_bin(repo_root, "pytest")
     if not pytest_exe:
-        return None, f"## TEST: {label}\n`pytest` not found in environment."
+        return None, _OpResult(f"## TEST: {label}\n`pytest` not found in environment.", "ERROR")
     if label.lower() in ("all", "."):
         return [pytest_exe, "-q"], None
     if label.startswith("-"):
-        return None, f"## TEST: {label}\nRejected: CLI flags are not allowed."
+        return None, _OpResult(
+            f"## TEST: {label}\nRejected: CLI flags are not allowed.",
+            "DENIED",
+            "flags",
+        )
     resolved = safe_resolve_repo_path(repo_root, label, reject_symlinks=True)
     if resolved is None or not resolved[0].exists():
-        return None, f"## TEST: {label}\nTest path not found in repository."
+        return None, _OpResult(
+            f"## TEST: {label}\nTest path not found in repository.",
+            "ERROR",
+            "not found",
+        )
     return [pytest_exe, "-q", resolved[1].as_posix()], None
 
 
-def _build_android_test_cmd(repo_root: Path, label: str) -> tuple[list[str] | None, str | None]:
+def _build_android_test_cmd(
+    repo_root: Path, label: str
+) -> tuple[list[str] | None, _OpResult | None]:
     runner = find_gradle_runner(
         repo_root,
         ["testDebugUnitTest"],
@@ -1144,35 +1288,48 @@ def _build_android_test_cmd(repo_root: Path, label: str) -> tuple[list[str] | No
         require_wrapper=False,
     )
     if runner is None:
-        return None, f"## TEST: {label}\n`ai-gradle` / `gradlew` not found in environment."
+        return None, _OpResult(
+            f"## TEST: {label}\n`ai-gradle` / `gradlew` not found in environment.",
+            "ERROR",
+        )
     _, base = runner
     if label.lower() in ("all", "."):
         return base, None
     if SAFE_GRADLE_TEST_RE.fullmatch(label):
         return [*base, "--tests", label], None
-    return None, f"## TEST: {label}\nRejected: invalid test filter."
+    return None, _OpResult(
+        f"## TEST: {label}\nRejected: invalid test filter.",
+        "DENIED",
+        "filter",
+    )
 
 
 def _build_test_cmd(
     repo_root: Path,
     label: str,
     stack: str,
-) -> tuple[list[str] | None, str | None]:
+) -> tuple[list[str] | None, _OpResult | None]:
     if stack == "python":
         return _build_python_test_cmd(repo_root, label)
     if stack == "android":
         return _build_android_test_cmd(repo_root, label)
-    return None, f"## TEST: {label}\nAutomated tests are not configured for stack `{stack}`."
+    return None, _OpResult(
+        f"## TEST: {label}\nAutomated tests are not configured for stack `{stack}`.",
+        "ERROR",
+    )
 
 
 def _format_test_result(
     repo_root: Path,
     label: str,
     res: subprocess.CompletedProcess[str],
-) -> str:
+) -> _OpResult:
     if res.returncode == 0:
-        body = "\n".join(res.stdout.splitlines()[-MAX_TEST_OUTPUT_LINES:]).strip()
+        all_lines = res.stdout.splitlines()
+        truncated = len(all_lines) > MAX_TEST_OUTPUT_LINES
+        body = "\n".join(all_lines[-MAX_TEST_OUTPUT_LINES:]).strip()
         status = "OK"
+        op_status = "TRUNCATED" if truncated else "OK"
     else:
         body = compact_verify_error(
             res.stdout,
@@ -1180,22 +1337,25 @@ def _format_test_result(
             repo_root=repo_root,
         ).strip()
         status = f"FAILED (exit {res.returncode})"
+        op_status = "OK"
     body = body or "(no output)"
-    return f"## TEST: {label} — {status}\n{_code_fence(body, 'text')}"
+    return _OpResult(f"## TEST: {label} — {status}\n{_code_fence(body, 'text')}", op_status)
 
 
-def _exec_test(repo_root: Path, op: RequestOp, *, stack: str, allow_test: bool) -> str:
+def _exec_test(repo_root: Path, op: RequestOp, *, stack: str, allow_test: bool) -> _OpResult:
     label = op.arg or "all"
     if not allow_test:
-        return (
+        return _OpResult(
             f"## TEST: {label}\n"
             "Rejected: running tests from `REQUEST` is disabled "
-            "(re-run with `ai-apply --watch --allow-test` or `--allow-test`)."
+            "(re-run with `ai-apply --watch --allow-test` or `--allow-test`).",
+            "DENIED",
+            "disabled",
         )
 
     cmd, err = _build_test_cmd(repo_root, label, stack)
     if err is not None or cmd is None:
-        return err or f"## TEST: {label}\nFailed to build test command."
+        return err or _OpResult(f"## TEST: {label}\nFailed to build test command.", "ERROR")
 
     try:
         res = subprocess.run(
@@ -1210,9 +1370,13 @@ def _exec_test(repo_root: Path, op: RequestOp, *, stack: str, allow_test: bool) 
             timeout=TEST_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired:
-        return f"## TEST: {label}\nTimed out after {TEST_TIMEOUT_SECONDS}s."
+        return _OpResult(
+            f"## TEST: {label}\nTimed out after {TEST_TIMEOUT_SECONDS}s.",
+            "ERROR",
+            "timeout",
+        )
     except (subprocess.SubprocessError, OSError):
-        return f"## TEST: {label}\nLaunch error: failed to run command."
+        return _OpResult(f"## TEST: {label}\nLaunch error: failed to run command.", "ERROR")
 
     return _format_test_result(repo_root, label, res)
 
@@ -1225,11 +1389,16 @@ def _execute_single_op(
     stack: str,
     allow_test: bool,
     remaining_tokens: int,
-) -> str:
+) -> _OpResult:
     if op.kind == "ERROR":
-        return f"## ERROR\n{op.error}"
+        return _OpResult(f"## ERROR\n{op.error}", "ERROR")
     if op.kind == "READ":
-        return _exec_read(repo_root, op, ignore_pattern)
+        return _exec_read(
+            repo_root,
+            op,
+            ignore_pattern,
+            max_chars=_read_char_budget(remaining_tokens),
+        )
     if op.kind == "SIG":
         return _exec_sig(repo_root, op, ignore_pattern)
     if op.kind == "GLOB":
@@ -1238,7 +1407,141 @@ def _execute_single_op(
         return _exec_grep(repo_root, op, ignore_pattern, token_budget=remaining_tokens)
     if op.kind == "TEST":
         return _exec_test(repo_root, op, stack=stack, allow_test=allow_test)
-    return f"## ERROR\nUnknown operation: {op.kind}"
+    return _OpResult(f"## ERROR\nUnknown operation: {op.kind}", "ERROR")
+
+
+def _trim_fenced_body(block: str, max_lines: int, *, footer: str = "") -> str | None:
+    header, sep, rest = block.partition("\n")
+    if not sep:
+        return None
+    lines = rest.splitlines()
+    end_idx = len(lines) - 1
+    while end_idx >= 0 and not lines[end_idx].startswith("```"):
+        end_idx -= 1
+    if end_idx < 2 or not lines[0].startswith("```"):
+        return None
+    fence_open, fence_close = lines[0], lines[end_idx]
+    body_lines = lines[1:end_idx]
+    if len(body_lines) <= max_lines:
+        return None
+    parts = [header, fence_open, *body_lines[:max_lines], fence_close]
+    if footer:
+        parts.append(footer)
+    return "\n".join(parts)
+
+
+def _compact_test_block(block: str, max_lines: int = COMPACT_TEST_OUTPUT_LINES) -> str:
+    header, sep, rest = block.partition("\n")
+    if not sep:
+        return block
+    lines = rest.splitlines()
+    if len(lines) < 3 or not lines[0].startswith("```") or not lines[-1].startswith("```"):
+        return block
+    fence_open, fence_close = lines[0], lines[-1]
+    body_lines = lines[1:-1]
+    if len(body_lines) <= max_lines:
+        return block
+    omitted = len(body_lines) - max_lines
+    tail = [f"... (+{omitted} lines omitted)", *body_lines[-max_lines:]]
+    return f"{header}\n{fence_open}\n{chr(10).join(tail)}\n{fence_close}"
+
+
+def _compact_read_result(
+    repo_root: Path,
+    op: RequestOp,
+    result: _OpResult,
+    ignore_pattern: str,
+    avail_tokens: int,
+) -> _OpResult:
+    if result.status in ("ERROR", "DENIED", "UNCHANGED") or avail_tokens < MIN_READ_BUDGET_TOKENS:
+        return result
+    resolved = safe_resolve_repo_path(repo_root, op.arg, reject_symlinks=True)
+    if resolved is None:
+        return result
+    target, posix_rel = resolved
+    rel = posix_rel.as_posix()
+    if is_ignored_repo_path(rel, ignore_pattern) or not target.is_file():
+        return result
+    loaded, read_err = _read_repo_text_file(target)
+    if read_err is not None or loaded is None:
+        return result
+
+    cur_tokens = max(1, estimate_tokens(result.text))
+    base_chars = _read_char_budget(avail_tokens)
+    scaled = max(MIN_CLIP_CHARS, int(base_chars * avail_tokens / cur_tokens * 0.85))
+    caps = tuple(dict.fromkeys((scaled, max(MIN_CLIP_CHARS, scaled // 2), MIN_CLIP_CHARS)))
+    sig_flags: tuple[bool, ...] = (
+        (False,) if op.start_line is not None and op.end_line is not None else (True, False)
+    )
+    for sig_flag in sig_flags:
+        for chars_cap in caps:
+            cand = _format_read_body(
+                target,
+                rel,
+                loaded,
+                op,
+                max_chars=chars_cap,
+                include_signatures=sig_flag,
+            )
+            if estimate_tokens(cand.text) <= avail_tokens:
+                return cand
+    return result
+
+
+def _compact_grep_result(
+    repo_root: Path,
+    op: RequestOp,
+    result: _OpResult,
+    ignore_pattern: str,
+    avail_tokens: int,
+) -> _OpResult:
+    plain = (
+        _exec_grep(
+            repo_root,
+            op,
+            ignore_pattern,
+            token_budget=avail_tokens,
+            allow_context=False,
+        )
+        if result.has_context
+        else result
+    )
+    if estimate_tokens(plain.text) <= avail_tokens:
+        return plain
+    for max_res in (20, 10, 5):
+        footer = (
+            f"> [TRUNCATED] Showing {max_res} matches. "
+            f"Narrow scope: `GREP: {op.arg} | path/to/dir`."
+        )
+        trimmed = _trim_fenced_body(plain.text, max_res, footer=footer)
+        if trimmed is not None and estimate_tokens(trimmed) <= avail_tokens:
+            return _OpResult(trimmed, "TRUNCATED", "budget")
+    return plain
+
+
+def _compact_test_result(result: _OpResult, avail_tokens: int) -> _OpResult:
+    for tail_lines in (COMPACT_TEST_OUTPUT_LINES, 8, 4):
+        compacted_text = _compact_test_block(result.text, max_lines=tail_lines)
+        if compacted_text != result.text and estimate_tokens(compacted_text) <= avail_tokens:
+            return _OpResult(compacted_text, "TRUNCATED", "budget")
+    return result
+
+
+def _compact_op_result(
+    repo_root: Path,
+    op: RequestOp,
+    result: _OpResult,
+    *,
+    ignore_pattern: str,
+    avail_tokens: int,
+) -> _OpResult:
+    if op.kind == "READ":
+        return _compact_read_result(repo_root, op, result, ignore_pattern, avail_tokens)
+    if op.kind == "GREP":
+        return _compact_grep_result(repo_root, op, result, ignore_pattern, avail_tokens)
+    if op.kind == "TEST":
+        return _compact_test_result(result, avail_tokens)
+    return result
 
 
 def _close_unterminated_fence(text: str) -> str:
@@ -1256,7 +1559,7 @@ def _close_unterminated_fence(text: str) -> str:
         ):
             open_fence = ""
     if open_fence:
-        return f"{text}\n{open_fence}"
+        return f"{text.rstrip(chr(10))}\n{open_fence}"
     return text
 
 
@@ -1266,11 +1569,77 @@ def _clip_first_block_to_budget(block: str, max_tokens: int, used_tokens: int) -
     return f"{clipped}\n\n> Обрезано по бюджету ~{max_tokens} токенов."
 
 
+def _format_manifest(entries: list[tuple[str, RequestOp, str]], *, truncated: bool) -> str:
+    flag = "[TRUNCATED]" if truncated else "[COMPLETE]"
+    lines = [f"### Manifest {flag}"]
+    for status, op, detail in entries:
+        label = f"{status} ({detail})" if detail else status
+        lines.append(f"- `{label}` — `{op.describe()}`")
+    return "\n".join(lines)
+
+
+def _resolve_request_budget(repo_root: Path, max_tokens: int | None) -> tuple[int, str, str]:
+    cfg = load_config(repo_root)
+    fallback = cfg.max_req_tokens if cfg.max_req_tokens is not None else cfg.max_tokens_ctx
+    budget = max_tokens if max_tokens is not None else fallback
+    stack = detect_stack(repo_root)
+    ignore_pattern = get_repomix_ignores(stack, cfg.extra_excludes)
+    return budget, stack, ignore_pattern
+
+
+def _append_budget_overflow(
+    sections: list[str],
+    manifest: list[tuple[str, RequestOp, str]],
+    ops: list[RequestOp],
+    idx: int,
+    compacted_text: str,
+    budget: int,
+    used_tokens: int,
+) -> None:
+    op = ops[idx]
+    if len(sections) == 1:
+        sections.append(_clip_first_block_to_budget(compacted_text, budget, used_tokens))
+        manifest.append(("TRUNCATED", op, "budget"))
+        for rem_op in ops[idx + 1 :]:
+            manifest.append(("OMITTED", rem_op, "budget"))
+        return
+    sections.append(
+        f"> Обрезано по бюджету ~{budget} токенов. "
+        f"Оставшиеся запросы (начиная с `{op.describe()}`) "
+        "отправь отдельным REQUEST."
+    )
+    for rem_op in ops[idx:]:
+        manifest.append(("OMITTED", rem_op, "budget"))
+
+
+def _finalize_request_response(
+    sections: list[str],
+    manifest: list[tuple[str, RequestOp, str]],
+    *,
+    budget_truncated: bool,
+    allow_secrets: bool,
+) -> tuple[int, str]:
+    has_incomplete = budget_truncated or any(
+        status in ("TRUNCATED", "OMITTED") for status, _, _ in manifest
+    )
+    if not budget_truncated:
+        sections.append(
+            "> Для правок выдай FILE:/SEARCH/REPLACE (используя [sha:] из READ) "
+            "или WRITE:/CONTENT."
+        )
+    sections.append(_format_manifest(manifest, truncated=has_incomplete))
+    sections.append(EOF_MARKER)
+    response = "\n\n".join(sections)
+    if not check_secrets(response, allow_secrets=allow_secrets):
+        return 2, ""
+    return 0, response
+
+
 def execute_request_text(
     request_text: str,
     repo_root: Path,
     *,
-    max_tokens: int = 16000,
+    max_tokens: int | None = None,
     allow_test: bool = False,
     allow_secrets: bool = False,
 ) -> tuple[int, str]:
@@ -1282,47 +1651,52 @@ def execute_request_text(
     if not ops:
         return 1, "Блоки REQUEST не найдены."
 
-    cfg = load_config(repo_root)
-    stack = detect_stack(repo_root)
-    ignore_pattern = get_repomix_ignores(stack, cfg.extra_excludes)
+    budget, stack, ignore_pattern = _resolve_request_budget(repo_root, max_tokens)
+    reserve_tokens = min(
+        max(0, budget // 4),
+        MANIFEST_BASE_TOKENS + MANIFEST_PER_OP_TOKENS * len(ops),
+    )
 
     sections: list[str] = [REQUEST_RESPONSE_MARKER]
+    manifest: list[tuple[str, RequestOp, str]] = []
     used_tokens = estimate_tokens(REQUEST_RESPONSE_MARKER)
-    truncated = False
+    budget_truncated = False
+    content_budget = max(0, budget - reserve_tokens)
 
-    for op in ops:
-        block = _execute_single_op(
+    for idx, op in enumerate(ops):
+        avail_tokens = max(0, content_budget - used_tokens)
+        result = _execute_single_op(
             repo_root,
             op,
             ignore_pattern=ignore_pattern,
             stack=stack,
             allow_test=allow_test,
-            remaining_tokens=max(0, max_tokens - used_tokens),
+            remaining_tokens=avail_tokens,
         )
-        block_tokens = estimate_tokens(block)
-        if used_tokens + block_tokens > max_tokens:
-            if len(sections) == 1:
-                sections.append(_clip_first_block_to_budget(block, max_tokens, used_tokens))
-            else:
-                sections.append(
-                    f"> Обрезано по бюджету ~{max_tokens} токенов. "
-                    f"Оставшиеся запросы (начиная с `{op.kind}: {op.arg}`) "
-                    "отправь отдельным REQUEST."
+        block_tokens = estimate_tokens(result.text)
+        if used_tokens + block_tokens > content_budget:
+            result = _compact_op_result(
+                repo_root,
+                op,
+                result,
+                ignore_pattern=ignore_pattern,
+                avail_tokens=avail_tokens,
+            )
+            block_tokens = estimate_tokens(result.text)
+            if used_tokens + block_tokens > content_budget:
+                budget_truncated = True
+                _append_budget_overflow(
+                    sections, manifest, ops, idx, result.text, budget, used_tokens
                 )
-            truncated = True
-            break
+                break
 
-        sections.append(block)
+        sections.append(result.text)
+        manifest.append((result.status, op, result.detail))
         used_tokens += block_tokens
 
-    if not truncated:
-        sections.append(
-            "> Для правок выдай FILE:/SEARCH/REPLACE (используя [sha:] из READ) "
-            "или WRITE:/CONTENT."
-        )
-
-    response = "\n\n".join(sections)
-    if not check_secrets(response, allow_secrets=allow_secrets):
-        return 2, ""
-
-    return 0, response
+    return _finalize_request_response(
+        sections,
+        manifest,
+        budget_truncated=budget_truncated,
+        allow_secrets=allow_secrets,
+    )
