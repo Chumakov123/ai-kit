@@ -133,15 +133,17 @@ def test_exec_grep_budget_higher_ceiling_imports_and_adaptive_radius(
     assert "outside.py" not in resp
     assert "escape_link.py" not in resp
 
-    # Trivial import lines stay single-line without ±4..±6 expansion
-    assert "pkg/imp_0.py:2:from pkg.helpers import helper_fn" in resp
-    assert "pkg/imp_0.py-1-# header" not in resp
-    assert "pkg/imp_0.py-3-x = 1" not in resp
+    # Trivial import lines stay single-line without ±2 expansion
+    assert "pkg/imp_0.py (1 matches)\n2: from pkg.helpers import helper_fn" in resp
+    imp_block = next(b for b in resp.split("\n--\n") if "pkg/imp_0.py (1 matches)" in b)
+    assert "1- # header" not in imp_block
+    assert "3- x = 1" not in imp_block
 
-    # Call-site windows include expanded context (at least ±4)
-    assert "pkg/use_0.py-3-pad_3 = 3" in resp
-    assert "pkg/use_0.py:7:res_0 = helper_fn(0)" in resp
-    assert "pkg/use_0.py-11-pad_11 = 11" in resp
+    # Call-site windows include fixed ±2 context
+    assert "pkg/use_0.py (1 matches)" in resp
+    assert "5- pad_5 = 5" in resp
+    assert "7: res_0 = helper_fn(0)" in resp
+    assert "9- pad_9 = 9" in resp
 
 
 def test_exec_grep_steps_down_radius_when_budget_is_tight(
@@ -150,7 +152,7 @@ def test_exec_grep_steps_down_radius_when_budget_is_tight(
     repo = _init_git_repo(tmp_path)
     (repo / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
 
-    # 12 non-import matches across 4 files -> exceeds ±6 line budget (12*13=156 > 140), fits ±5 or ±4
+    # 12 non-import matches across 4 files -> grouped with fixed ±2 context within line budget
     for f_idx in range(4):
         lines: list[str] = []
         for m_idx in range(3):
@@ -163,7 +165,8 @@ def test_exec_grep_steps_down_radius_when_budget_is_tight(
     monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
     rc, resp = execute_request_text("<<<<<<< REQUEST\nGREP: call_dense\n>>>>>>> END\n", repo)
     assert rc == 0
-    assert "(12 matches, context ±5)" in resp or "(12 matches, context ±4)" in resp
+    assert "(12 matches, context ±2)" in resp
+    assert "dense_0.py (3 matches)" in resp
 
 
 def test_exec_test_reuses_verify_output_formatter(
@@ -283,10 +286,14 @@ def test_exec_grep_import_only_quota_limits_and_reports_omitted(
         encoding="utf-8",
     )
     (repo / "pkg" / "imp_01.py").write_text(
-        "\n".join(f"from pkg.extra_{i} import quota_fn" for i in range(4)) + "\n",
+        "\n".join(f"from pkg.mid_{i} import quota_fn" for i in range(8)) + "\n",
         encoding="utf-8",
     )
     (repo / "pkg" / "imp_02.py").write_text(
+        "\n".join(f"from pkg.extra_{i} import quota_fn" for i in range(6)) + "\n",
+        encoding="utf-8",
+    )
+    (repo / "pkg" / "imp_03.py").write_text(
         "from pkg.tail import quota_fn\n",
         encoding="utf-8",
     )
@@ -296,9 +303,12 @@ def test_exec_grep_import_only_quota_limits_and_reports_omitted(
     monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
     rc, resp = execute_request_text("<<<<<<< REQUEST\nGREP: quota_fn\n>>>>>>> END\n", repo)
     assert rc == 0
-    assert "context ±6" in resp
-    assert "pkg/imp_01.py:2:from pkg.extra_1 import quota_fn" in resp
-    assert "pkg/imp_01.py:3:" not in resp
-    assert "pkg/imp_02.py" not in resp
+    assert "context ±2" in resp
+    assert "pkg/imp_00.py (18 matches)" in resp
+    assert "... (+10 more matches in pkg/imp_00.py)" in resp
+    assert "pkg/imp_02.py (6 matches)" in resp
+    assert "4: from pkg.extra_3 import quota_fn" in resp
+    assert "5: from pkg.extra_4 import quota_fn" not in resp
+    assert "pkg/imp_03.py" not in resp
     assert "... (+3 import lines hidden)" in resp
-    assert "pkg/use_0.py:1:res = quota_fn()" in resp
+    assert "pkg/use_0.py (1 matches)\n1: res = quota_fn()" in resp

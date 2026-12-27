@@ -7,6 +7,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from ai_kit.core import packer
+from ai_kit.core.py_compress import compress_python_markdown_sections
+from ai_kit.core.signatures import format_python_skeleton
 
 
 def test_pack_files_markdown_empty_and_whitespace_paths(
@@ -376,3 +378,178 @@ def test_pack_files_markdown_fallback_skips_read_oserror(
     result = packer.pack_files_markdown(tmp_path, ["unreadable.py", "ok.py"])
 
     assert result == "# Files\n\n## File: ok.py\n```python\nx = 2\n```"
+
+
+def test_pack_files_markdown_fallback_normalizes_lone_cr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(packer.shutil, "which", lambda _name: None)
+    (tmp_path / "cr.py").write_text("placeholder", encoding="utf-8")
+
+    original_read_text = Path.read_text
+
+    def fake_read_text(self: Path, *args, **kwargs) -> str:
+        if self.name == "cr.py":
+            return "a = 1\rb = 2\r\nc = 3\r"
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fake_read_text)
+
+    result = packer.pack_files_markdown(tmp_path, ["cr.py"])
+    assert "\r" not in result
+    assert result == "# Files\n\n## File: cr.py\n```python\na = 1\nb = 2\nc = 3\n```"
+
+    numbered = packer.pack_files_markdown(tmp_path, ["cr.py"], line_numbers=True)
+    assert "\r" not in numbered
+    assert numbered == (
+        "# Files\n\n## File: cr.py\n```python\n   1: a = 1\n   2: b = 2\n   3: c = 3\n```"
+    )
+
+
+def test_compress_python_markdown_sections_empty_input(tmp_path: Path) -> None:
+    assert compress_python_markdown_sections("", tmp_path) == ("", 0, 0, 0)
+
+
+def test_compress_python_markdown_sections_replaces_repomix_fragments_and_keeps_others(
+    tmp_path: Path,
+) -> None:
+    src = "import os\n\ndef compute(x: int) -> int:\n    y = x + 1\n    return y\n"
+    (tmp_path / "mod.py").write_text(src, encoding="utf-8")
+    (tmp_path / "README.md").write_text("# Title\n", encoding="utf-8")
+
+    packed = (
+        "# Files\n\n"
+        "## File: mod.py\n"
+        "```python\n"
+        "def compute(x: int) -> int:\n"
+        "⋮----\n"
+        "    return y\n"
+        "```\n\n"
+        "## File: README.md\n"
+        "```markdown\n"
+        "# Title\n"
+        "```"
+    )
+    expected_skeleton = format_python_skeleton(src, max_lines=None)
+
+    updated, py_total, py_compressed, other_total = compress_python_markdown_sections(
+        packed, tmp_path
+    )
+
+    assert (py_total, py_compressed, other_total) == (1, 1, 1)
+    assert "⋮----" not in updated
+    assert updated == (
+        "# Files\n\n"
+        f"## File: mod.py\n```python\n{expected_skeleton}\n```\n\n"
+        "## File: README.md\n```markdown\n# Title\n```"
+    )
+
+    # Second pass is idempotent and reports zero newly compressed sections.
+    repacked, py_total2, py_compressed2, other_total2 = compress_python_markdown_sections(
+        updated, tmp_path
+    )
+    assert repacked == updated
+    assert (py_total2, py_compressed2, other_total2) == (1, 0, 1)
+
+
+def test_compress_python_markdown_sections_crlf_and_cr(tmp_path: Path) -> None:
+    src_bytes = b"def f():\r\n    return 1\rdef g():\r    return 2\r\n"
+    (tmp_path / "mixed.py").write_bytes(src_bytes)
+
+    packed = "# Files\r\n\r\n## File: mixed.py\r```python\r⋮----\r```"
+    expected_skeleton = format_python_skeleton(
+        "def f():\n    return 1\ndef g():\n    return 2\n",
+        max_lines=None,
+    )
+
+    updated, py_total, py_compressed, other_total = compress_python_markdown_sections(
+        packed, tmp_path
+    )
+
+    assert "\r" not in updated
+    assert "⋮----" not in updated
+    assert (py_total, py_compressed, other_total) == (1, 1, 0)
+    assert updated == f"# Files\n\n## File: mixed.py\n```python\n{expected_skeleton}\n```"
+
+
+def test_compress_python_markdown_sections_rejects_unsafe_and_ignored(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside.py"
+    outside.write_text("SECRET = 'outside'\ndef leak():\n    return SECRET\n", encoding="utf-8")
+    (repo / "ignored.py").write_text(
+        "SECRET = 'ignored'\ndef hidden():\n    return SECRET\n",
+        encoding="utf-8",
+    )
+    (repo / "pkg.py").mkdir()
+
+    sections = [
+        "## File: ../outside.py\n```python\n# outside\n```",
+        f"## File: {outside}\n```python\n# abs\n```",
+        "## File: ignored.py\n```python\n# ignored\n```",
+        "## File: missing.py\n```python\n# missing\n```",
+        "## File: pkg.py\n```python\n# dir\n```",
+    ]
+    link = repo / "link.py"
+    try:
+        link.symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pass
+    else:
+        sections.insert(0, "## File: link.py\n```python\n# link\n```")
+
+    packed = "# Files\n\n" + "\n\n".join(sections)
+
+    updated, py_total, py_compressed, other_total = compress_python_markdown_sections(
+        packed, repo, ignore_pattern="ignored.py"
+    )
+
+    assert updated == packed
+    assert (py_total, py_compressed, other_total) == (0, 0, 0)
+    assert "leak" not in updated
+    assert "hidden" not in updated
+
+
+def test_compress_python_markdown_sections_empty_comment_and_syntax_error(tmp_path: Path) -> None:
+    (tmp_path / "empty.py").write_text("", encoding="utf-8")
+    (tmp_path / "comments.py").write_text("# only a comment\n", encoding="utf-8")
+    broken_src = "def broken(:\n    return 1\n"
+    (tmp_path / "broken.py").write_text(broken_src, encoding="utf-8")
+
+    packed = (
+        "# Files\n\n"
+        "## File: empty.py\n```python\n\n```\n\n"
+        "## File: comments.py\n```python\n# only a comment\n```\n\n"
+        "## File: broken.py\n```python\ndef broken(:\n⋮----\n    return 1\n```"
+    )
+
+    updated, py_total, py_compressed, other_total = compress_python_markdown_sections(
+        packed, tmp_path
+    )
+
+    assert (py_total, py_compressed, other_total) == (1, 1, 0)
+    assert "⋮----" not in updated
+    assert updated == (
+        "# Files\n\n"
+        "## File: empty.py\n```python\n\n```\n\n"
+        "## File: comments.py\n```python\n# only a comment\n```\n\n"
+        "## File: broken.py\n```python\ndef broken(:\n    return 1\n```"
+    )
+
+    repacked, py_total2, py_compressed2, other_total2 = compress_python_markdown_sections(
+        updated, tmp_path
+    )
+    assert repacked == updated
+    assert (py_total2, py_compressed2, other_total2) == (1, 0, 0)
+
+
+def test_compress_python_markdown_sections_unclosed_fence(tmp_path: Path) -> None:
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    packed = "## File: a.py\n```python\nx = 1"
+
+    updated, py_total, py_compressed, other_total = compress_python_markdown_sections(
+        packed, tmp_path
+    )
+
+    assert updated == packed
+    assert (py_total, py_compressed, other_total) == (0, 0, 0)

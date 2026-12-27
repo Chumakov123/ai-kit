@@ -105,7 +105,11 @@ def _pack_files_fallback(
         if not fp.is_file():
             continue
         try:
-            raw = fp.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+            raw = (
+                fp.read_text(encoding="utf-8", errors="replace")
+                .replace("\r\n", "\n")
+                .replace("\r", "\n")
+            )
         except OSError:
             continue
         if line_numbers:

@@ -4,7 +4,7 @@ import difflib
 import hashlib
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 
 from ai_kit.core.android import get_repomix_ignores, is_ignored_repo_path, match_repo_glob
@@ -29,7 +29,7 @@ from ai_kit.core.git_repo import (
 from ai_kit.core.packer import code_fence as _code_fence
 from ai_kit.core.packer import lang_for_path as _lang_for_path
 from ai_kit.core.secrets import check_secrets
-from ai_kit.core.signatures import extract_signatures
+from ai_kit.core.signatures import extract_signatures, resolve_python_symbol_range
 from ai_kit.core.stack import detect_stack
 from ai_kit.core.toolchains import find_gradle_runner, resolve_venv_bin
 from ai_kit.core.verify_output import compact_verify_error
@@ -48,13 +48,16 @@ MAX_SIG_LINES = 60
 SINGLE_LINE_BEFORE = 15
 SINGLE_LINE_AFTER = 25
 MAX_GLOB_RESULTS = 60
+GLOB_COLLAPSE_THRESHOLD = 15
 MAX_PATH_SUGGESTIONS = 3
 MAX_GREP_RESULTS = 40
+MAX_GREP_PER_FILE = 8
+MAX_GREP_SUMMARY_FILES = 30
 MAX_GREP_LINE_LEN = 200
 GREP_CONTEXT_MAX_MATCHES = 20
 GREP_CONTEXT_MAX_FILES = 10
-GREP_CONTEXT_RADIUS = 6
-GREP_CONTEXT_RADII = (6, 5, 4, 2)
+GREP_CONTEXT_RADIUS = 2
+GREP_CONTEXT_RADII = (2,)
 GREP_CONTEXT_MAX_LINES = 140
 GREP_CONTEXT_MAX_CHARS = 9000
 MIN_GREP_CONTEXT_CHARS = 600
@@ -84,12 +87,18 @@ class RequestOp:
     end_line: int | None = None
     expected_sha: str = ""
     error: str = ""
+    symbol: str = ""
 
     def describe(self) -> str:
         """Return a canonical single-line directive description for manifests."""
         if self.kind == "READ":
             return _describe_target_with_sha(
-                "READ", self.arg, self.start_line, self.end_line, self.expected_sha
+                "READ",
+                self.arg,
+                self.start_line,
+                self.end_line,
+                self.expected_sha,
+                self.symbol,
             )
         if self.kind == "SIG":
             return _describe_target_with_sha("SIG", self.arg, None, None, self.expected_sha)
@@ -107,9 +116,12 @@ def _describe_target_with_sha(
     start_line: int | None,
     end_line: int | None,
     expected_sha: str,
+    symbol: str = "",
 ) -> str:
     target = arg
-    if start_line is not None and end_line is not None:
+    if symbol:
+        target = f"{target}::{symbol}"
+    elif start_line is not None and end_line is not None:
         target = f"{target}:{start_line}-{end_line}"
     if expected_sha:
         target = f"{target} [sha:{expected_sha}]"
@@ -159,42 +171,61 @@ def _extract_expected_sha(raw: str) -> tuple[str, str, str]:
     return cleaned.strip("`").strip(), "", ""
 
 
-def _parse_read_target(raw: str) -> tuple[str, int | None, int | None, str, str]:
+def _parse_symbolic_read_target(
+    cleaned: str,
+    expected_sha: str,
+) -> tuple[str, int | None, int | None, str, str, str]:
+    path_part, sym_part = cleaned.split("::", 1)
+    path = path_part.strip().strip("`").strip()
+    symbol = sym_part.strip().strip("`").strip()
+    if not path:
+        return "", None, None, "", "", "empty path for READ"
+    if not symbol:
+        return path, None, None, "", "", "empty symbol for READ"
+    if "::" in symbol:
+        return path, None, None, "", "", f"invalid symbol '{symbol}'"
+    return path, None, None, expected_sha, symbol, ""
+
+
+def _parse_read_target(raw: str) -> tuple[str, int | None, int | None, str, str, str]:
     cleaned, expected_sha, sha_err = _extract_expected_sha(raw)
     if sha_err:
-        return "", None, None, "", sha_err
+        return "", None, None, "", "", sha_err
     if not cleaned:
-        return "", None, None, "", "пустой путь для READ"
+        return "", None, None, "", "", "empty path for READ"
+    if "::" in cleaned:
+        return _parse_symbolic_read_target(cleaned, expected_sha)
     rm = RANGE_RE.match(cleaned)
     if rm:
         path = rm.group(1).strip()
         start = int(rm.group(2))
         end = int(rm.group(3))
         if not path:
-            return "", None, None, "", f"пустой путь в диапазоне '{cleaned}'"
+            return "", None, None, "", "", f"empty path in range '{cleaned}'"
         if start < 1 or end < start:
-            return path, None, None, "", f"некорректный диапазон строк '{start}-{end}'"
-        return path, start, end, expected_sha, ""
+            return path, None, None, "", "", f"invalid line range '{start}-{end}'"
+        return path, start, end, expected_sha, "", ""
     sm = SINGLE_LINE_RE.match(cleaned)
     if sm:
         path = sm.group(1).strip()
         line_no = int(sm.group(2))
         if not path:
-            return "", None, None, "", f"пустой путь в '{cleaned}'"
+            return "", None, None, "", "", f"empty path in '{cleaned}'"
         if line_no < 1:
-            return path, None, None, "", f"некорректный номер строки '{line_no}'"
+            return path, None, None, "", "", f"invalid line number '{line_no}'"
         return (
             path,
             max(1, line_no - SINGLE_LINE_BEFORE),
             line_no + SINGLE_LINE_AFTER,
             expected_sha,
             "",
+            "",
         )
-    return cleaned, None, None, expected_sha, ""
+    return cleaned, None, None, expected_sha, "", ""
 
 
 def _parse_read_op(raw_arg: str) -> RequestOp:
-    path, start, end, expected_sha, err = _parse_read_target(raw_arg)
+    path, start, end, expected_sha, symbol, err = _parse_read_target(raw_arg)
     if err:
         return RequestOp("ERROR", raw_arg, error=err)
     return RequestOp(
@@ -203,6 +234,7 @@ def _parse_read_op(raw_arg: str) -> RequestOp:
         start_line=start,
         end_line=end,
         expected_sha=expected_sha,
+        symbol=symbol,
     )
 
 
@@ -214,14 +246,14 @@ def _parse_grep_op(raw_arg: str) -> RequestOp:
     else:
         pattern, scope = raw_arg.strip(), ""
     if not pattern:
-        return RequestOp("ERROR", raw_arg, error="пустой шаблон для GREP")
+        return RequestOp("ERROR", raw_arg, error="empty pattern for GREP")
     return RequestOp("GREP", pattern, scope=scope)
 
 
 def _parse_directive_line(body: str) -> RequestOp:
     match = REQUEST_LINE_RE.match(body)
     if not match:
-        return RequestOp("ERROR", body, error=f"неизвестная директива: {body}")
+        return RequestOp("ERROR", body, error=f"unknown directive: {body}")
 
     kind, raw_arg = match.group(1), match.group(2).strip()
     if kind == "READ":
@@ -233,12 +265,12 @@ def _parse_directive_line(body: str) -> RequestOp:
         if sha_err:
             return RequestOp("ERROR", raw_arg, error=sha_err)
         if not target:
-            return RequestOp("ERROR", raw_arg, error="пустой путь для SIG")
+            return RequestOp("ERROR", raw_arg, error="empty path for SIG")
         return RequestOp("SIG", target, expected_sha=expected_sha)
     cleaned = raw_arg.strip("`").strip()
     if kind == "GLOB":
         if not cleaned:
-            return RequestOp("ERROR", raw_arg, error="пустая маска для GLOB")
+            return RequestOp("ERROR", raw_arg, error="empty pattern for GLOB")
         return RequestOp("GLOB", cleaned)
     return RequestOp("TEST", cleaned)
 
@@ -254,7 +286,7 @@ def _parse_request_block_line(
             ops.append(RequestOp("ERROR", "", error="empty REQUEST block"))
         return False, False
     if stripped in (SEARCH_START_MARKER, CONTENT_START_MARKER, REQUEST_START_MARKER):
-        ops.append(RequestOp("ERROR", "", error="незакрытый блок REQUEST перед новым маркером"))
+        ops.append(RequestOp("ERROR", "", error="unclosed REQUEST block before new marker"))
         return stripped == REQUEST_START_MARKER, False
     body = raw_line.strip()
     if body and not body.startswith("#"):
@@ -282,7 +314,7 @@ def parse_request_ops(text: str) -> list[RequestOp]:
             block_has_ops = False
 
     if in_request:
-        ops.append(RequestOp("ERROR", "", error="незакрытый блок REQUEST (нет >>>>>>> END)"))
+        ops.append(RequestOp("ERROR", "", error="unclosed REQUEST block (missing >>>>>>> END)"))
     return ops
 
 
@@ -707,14 +739,43 @@ def _exec_read(
     if op.expected_sha and _sha_matches(op.expected_sha, loaded.norm_text, loaded.sha8):
         return _OpResult(f"## File: {rel} — UNCHANGED [sha:{loaded.sha8}]", "UNCHANGED")
 
+    read_op, sym_err_result = _resolve_symbol_read_op(target, rel, loaded, op)
+    if sym_err_result is not None:
+        return sym_err_result
+
     return _format_read_body(
         target,
         rel,
         loaded,
-        op,
+        read_op,
         max_chars=max_chars,
         include_signatures=include_signatures,
     )
+
+
+def _resolve_symbol_read_op(
+    target: Path,
+    rel: str,
+    loaded: _LoadedFile,
+    op: RequestOp,
+) -> tuple[RequestOp, _OpResult | None]:
+    if not op.symbol or (op.start_line is not None and op.end_line is not None):
+        return op, None
+    if target.suffix.lower() != ".py":
+        return op, _OpResult(
+            f"## READ: {rel}::{op.symbol}\n"
+            "Symbolic READ is only supported for Python (.py) files.",
+            "ERROR",
+            "unsupported",
+        )
+    span, sym_err = resolve_python_symbol_range(loaded.norm_text, op.symbol)
+    if sym_err is not None or span is None:
+        return op, _OpResult(
+            f"## READ: {rel}::{op.symbol}\n{sym_err or 'Symbol not found.'}",
+            "ERROR",
+            "symbol",
+        )
+    return replace(op, start_line=span[0], end_line=span[1]), None
 
 
 def _exec_sig(repo_root: Path, op: RequestOp, ignore_pattern: str) -> _OpResult:
@@ -785,6 +846,135 @@ def _normalize_glob_pattern(repo_root: Path, raw_arg: str) -> str | None:
     return norm_pat
 
 
+_LINE_COUNT_CHUNK_SIZE = 65536
+
+
+def _count_file_lines(target: Path) -> str:
+    saw_any = False
+    prev_cr = False
+    ends_with_nl = False
+    newlines = 0
+    try:
+        with target.open("rb") as fh:
+            while chunk := fh.read(_LINE_COUNT_CHUNK_SIZE):
+                if b"\x00" in chunk:
+                    return "(binary)"
+                saw_any = True
+                if prev_cr:
+                    if chunk.startswith(b"\n"):
+                        chunk = chunk[1:]
+                    prev_cr = False
+                    if not chunk:
+                        continue
+                prev_cr = chunk.endswith(b"\r")
+                ends_with_nl = chunk.endswith((b"\n", b"\r"))
+                newlines += chunk.replace(b"\r\n", b"\n").replace(b"\r", b"\n").count(b"\n")
+    except OSError:
+        return "(unreadable)"
+    if not saw_any:
+        return "(0 lines)"
+    line_count = newlines if ends_with_nl else newlines + 1
+    return f"({line_count} lines)"
+
+
+def _select_collapsed_glob_dirs(by_dir: dict[str, list[str]]) -> set[str]:
+    collapsed = {d for d, files in by_dir.items() if len(files) > GLOB_COLLAPSE_THRESHOLD}
+    est_lines = sum(1 if d in collapsed else len(files) for d, files in by_dir.items())
+    if est_lines > MAX_GLOB_RESULTS:
+        candidates = sorted(
+            (d for d, files in by_dir.items() if d not in collapsed and len(files) > 1),
+            key=lambda d: (-len(by_dir[d]), d),
+        )
+        for d in candidates:
+            if est_lines <= MAX_GLOB_RESULTS:
+                break
+            collapsed.add(d)
+            est_lines -= len(by_dir[d]) - 1
+    return collapsed
+
+
+def _build_glob_note(
+    by_dir: dict[str, list[str]],
+    collapsed: set[str],
+    total_entries: int,
+) -> str:
+    notes: list[str] = []
+    if total_entries > MAX_GLOB_RESULTS:
+        notes.append(
+            f"> Showing {MAX_GLOB_RESULTS} of {total_entries}. "
+            "Narrow the pattern: `GLOB: subdir/pattern`."
+        )
+    if collapsed:
+        collapsed_sorted = sorted(collapsed)
+        collapsed_files = sum(len(by_dir[d]) for d in collapsed_sorted)
+        dir_word = "directory" if len(collapsed_sorted) == 1 else "directories"
+        hints = ", ".join(
+            "`GLOB: *.ext`" if d == "." else f"`GLOB: {d}/**`"
+            for d in collapsed_sorted[:5]
+        )
+        if len(collapsed_sorted) > 5:
+            hints += f", ... (+{len(collapsed_sorted) - 5} more)"
+        notes.append(
+            f"> Collapsed {len(collapsed_sorted)} {dir_word} ({collapsed_files} files). "
+            f"Narrow: {hints}."
+        )
+    return f"\n{chr(10).join(notes)}" if notes else ""
+
+
+def _format_glob_dir_entries(
+    repo_root: Path,
+    dir_key: str,
+    files: list[str],
+    *,
+    is_collapsed: bool,
+    limit: int | None = None,
+) -> list[str]:
+    if limit is not None and limit <= 0:
+        return []
+    if is_collapsed:
+        label = "./" if dir_key == "." else f"{dir_key}/"
+        return [f"{label} ({len(files)} files)"]
+    selected = sorted(files) if limit is None else sorted(files)[:limit]
+    entries: list[str] = []
+    for rel in selected:
+        resolved = safe_resolve_repo_path(repo_root, rel, reject_symlinks=True)
+        line_tag = (
+            _count_file_lines(resolved[0])
+            if resolved is not None and resolved[0].is_file()
+            else "(unreadable)"
+        )
+        entries.append(f"{rel} {line_tag}")
+    return entries
+
+
+def _format_glob_entries(repo_root: Path, hits: list[str]) -> tuple[str, bool, str]:
+    by_dir: dict[str, list[str]] = {}
+    for rel in hits:
+        dir_key = PurePosixPath(rel).parent.as_posix()
+        by_dir.setdefault(dir_key, []).append(rel)
+
+    collapsed = _select_collapsed_glob_dirs(by_dir)
+    total_entries = sum(1 if d in collapsed else len(files) for d, files in by_dir.items())
+    entries: list[str] = []
+    for d in sorted(by_dir):
+        remaining = MAX_GLOB_RESULTS - len(entries)
+        if remaining <= 0:
+            break
+        entries.extend(
+            _format_glob_dir_entries(
+                repo_root,
+                d,
+                by_dir[d],
+                is_collapsed=d in collapsed,
+                limit=remaining,
+            )
+        )
+
+    truncated = bool(collapsed) or total_entries > MAX_GLOB_RESULTS
+    note = _build_glob_note(by_dir, collapsed, total_entries)
+    return "\n".join(entries), truncated, note
+
+
 def _exec_glob(repo_root: Path, op: RequestOp, ignore_pattern: str) -> _OpResult:
     norm_pat = _normalize_glob_pattern(repo_root, op.arg)
     if norm_pat is None:
@@ -795,15 +985,7 @@ def _exec_glob(repo_root: Path, op: RequestOp, ignore_pattern: str) -> _OpResult
     if not hits:
         return _OpResult(f"## GLOB: {op.arg}\nNo matches found.", "OK")
 
-    shown = hits[:MAX_GLOB_RESULTS]
-    body = "\n".join(shown)
-    truncated = len(hits) > MAX_GLOB_RESULTS
-    note = ""
-    if truncated:
-        note = (
-            f"\n> Showing {MAX_GLOB_RESULTS} of {len(hits)}. "
-            "Narrow the pattern: `GLOB: subdir/pattern`."
-        )
+    body, truncated, note = _format_glob_entries(repo_root, hits)
     return _OpResult(
         f"## GLOB: {op.arg} ({len(hits)} found)\n{_code_fence(body, 'text')}{note}",
         "TRUNCATED" if truncated else "OK",
@@ -904,22 +1086,31 @@ def _apply_import_line_quota(
     return effective
 
 
+def _clip_grep_line(entry: str) -> str:
+    if len(entry) > MAX_GREP_LINE_LEN:
+        return entry[: MAX_GREP_LINE_LEN - 3] + "..."
+    return entry
+
+
 def _format_grep_ranges(
     rel: str,
     file_lines: list[str],
     ranges: list[tuple[int, int]],
     match_set: set[int],
+    *,
+    total_matches: int | None = None,
+    omitted_matches: int = 0,
 ) -> list[str]:
-    block_lines: list[str] = []
+    count = total_matches if total_matches is not None else len(match_set)
+    block_lines: list[str] = [f"{rel} ({count} matches)"]
     for r_idx, (start, end) in enumerate(ranges):
         if r_idx > 0:
             block_lines.append("--")
         for idx in range(start, end + 1):
             sep = ":" if idx in match_set else "-"
-            entry = f"{rel}{sep}{idx}{sep}{file_lines[idx - 1]}"
-            if len(entry) > MAX_GREP_LINE_LEN:
-                entry = entry[: MAX_GREP_LINE_LEN - 3] + "..."
-            block_lines.append(entry)
+            block_lines.append(_clip_grep_line(f"{idx}{sep} {file_lines[idx - 1]}"))
+    if omitted_matches > 0:
+        block_lines.append(f"... (+{omitted_matches} more matches in {rel})")
     return block_lines
 
 
@@ -933,6 +1124,7 @@ def _build_single_file_grep_context(
     radius: int,
     import_lines_by_file: dict[str, set[int]] | None,
     max_import_only_lines: int | None,
+    max_per_file: int | None,
     quota: _ImportQuotaState,
 ) -> tuple[list[str], bool, int]:
     resolved = safe_resolve_repo_path(repo_root, fpath, reject_symlinks=True)
@@ -952,8 +1144,13 @@ def _build_single_file_grep_context(
         precomputed = set(import_lines_by_file.get(fpath, ()))
     file_imports = _resolve_file_imports(line_nos, file_lines, precomputed)
     is_import_only = bool(line_nos) and all(ln in file_imports for ln in line_nos)
+    unique_lines = sorted(set(line_nos))
+    per_file_omitted = 0
+    if max_per_file is not None and len(unique_lines) > max_per_file:
+        per_file_omitted = len(unique_lines) - max_per_file
+        unique_lines = unique_lines[:max_per_file]
     effective_line_nos = _apply_import_line_quota(
-        line_nos,
+        unique_lines,
         is_import_only,
         max_import_only_lines,
         len(raw_lines),
@@ -971,7 +1168,14 @@ def _build_single_file_grep_context(
     if not ranges:
         return list(raw_lines), False, len(raw_lines)
 
-    block_lines = _format_grep_ranges(rel, file_lines, ranges, set(effective_line_nos))
+    block_lines = _format_grep_ranges(
+        rel,
+        file_lines,
+        ranges,
+        set(effective_line_nos),
+        total_matches=len(raw_lines),
+        omitted_matches=per_file_omitted,
+    )
     file_used_ctx = bool(block_lines) and not is_import_only
     return block_lines, file_used_ctx, len(raw_lines)
 
@@ -985,6 +1189,7 @@ def _build_grep_context_lines(
     radius: int = GREP_CONTEXT_RADIUS,
     import_lines_by_file: dict[str, set[int]] | None = None,
     max_import_only_lines: int | None = None,
+    max_per_file: int | None = MAX_GREP_PER_FILE,
 ) -> tuple[list[str], bool, int]:
     out_lines: list[str] = []
     used_context = False
@@ -1001,6 +1206,7 @@ def _build_grep_context_lines(
             radius=radius,
             import_lines_by_file=import_lines_by_file,
             max_import_only_lines=max_import_only_lines,
+            max_per_file=max_per_file,
             quota=quota,
         )
         _append_grep_block(out_lines, block_lines)
@@ -1033,42 +1239,92 @@ def _resolve_grep_scope(repo_root: Path, raw_scope: str) -> tuple[str | None, st
     return scope_norm, None
 
 
+def _exec_git_grep_cmd(
+    repo_root: Path,
+    pattern: str,
+    scope_arg: str | None,
+    *,
+    fixed_strings: bool,
+) -> subprocess.CompletedProcess[str]:
+    mode_flag = "-F" if fixed_strings else "-E"
+    cmd = [
+        "git",
+        "-C",
+        str(repo_root),
+        "grep",
+        "--untracked",
+        "-n",
+        "-I",
+        mode_flag,
+        "-e",
+        pattern,
+    ]
+    if scope_arg is not None:
+        cmd.extend(["--", scope_arg])
+    return subprocess.run(
+        cmd,
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=GREP_TIMEOUT_SECONDS,
+    )
+
+
 def _run_git_grep(
     repo_root: Path,
     pattern: str,
     scope_arg: str | None,
     label: str,
-) -> tuple[list[str] | None, _OpResult | None]:
-    cmd = ["git", "-C", str(repo_root), "grep", "--untracked", "-n", "-I", "-E", "-e", pattern]
-    if scope_arg is not None:
-        cmd.extend(["--", scope_arg])
+) -> tuple[list[str] | None, bool, _OpResult | None]:
+    if not pattern.strip():
+        return None, False, _OpResult(f"## GREP: {label}\nEmpty pattern.", "ERROR")
+
+    literal_fallback = False
     try:
-        res = subprocess.run(
-            cmd,
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=GREP_TIMEOUT_SECONDS,
-        )
+        res = _exec_git_grep_cmd(repo_root, pattern, scope_arg, fixed_strings=False)
+        if res.returncode not in (0, 1):
+            literal_fallback = True
+            res = _exec_git_grep_cmd(repo_root, pattern, scope_arg, fixed_strings=True)
     except FileNotFoundError:
-        return None, _OpResult(f"## GREP: {label}\n`git` not found in environment.", "ERROR")
+        return (
+            None,
+            False,
+            _OpResult(f"## GREP: {label}\n`git` not found in environment.", "ERROR"),
+        )
     except subprocess.TimeoutExpired:
-        return None, _OpResult(
-            f"## GREP: {label}\n`git grep` timed out after {GREP_TIMEOUT_SECONDS}s.",
-            "ERROR",
-            "timeout",
+        return (
+            None,
+            literal_fallback,
+            _OpResult(
+                f"## GREP: {label}\n`git grep` timed out after {GREP_TIMEOUT_SECONDS}s.",
+                "ERROR",
+                "timeout",
+            ),
         )
     except (subprocess.SubprocessError, OSError) as exc:
-        return None, _OpResult(f"## GREP: {label}\nError running git grep: {exc}", "ERROR")
+        return (
+            None,
+            literal_fallback,
+            _OpResult(f"## GREP: {label}\nError running git grep: {exc}", "ERROR"),
+        )
 
+    header_label = f"{label} (literal fallback)" if literal_fallback else label
     if res.returncode == 1:
-        return None, _OpResult(f"## GREP: {label}\nNo matches found.", "OK")
+        return (
+            None,
+            literal_fallback,
+            _OpResult(f"## GREP: {header_label}\nNo matches found.", "OK"),
+        )
     if res.returncode != 0:
         err = res.stderr.strip() or f"exit {res.returncode}"
-        return None, _OpResult(f"## GREP: {label}\nInvalid pattern: {err}", "ERROR")
-    return res.stdout.splitlines(), None
+        return (
+            None,
+            literal_fallback,
+            _OpResult(f"## GREP: {header_label}\nInvalid pattern: {err}", "ERROR"),
+        )
+    return res.stdout.splitlines(), literal_fallback, None
 
 
 def _is_allowed_grep_file(
@@ -1193,18 +1449,114 @@ def _try_format_grep_context(
             radius=cand_radius,
             import_lines_by_file=scan.import_lines_by_file,
             max_import_only_lines=MAX_GREP_IMPORT_LINES,
+            max_per_file=MAX_GREP_PER_FILE,
         )
         if not ctx_lines:
             return _OpResult(f"## GREP: {label}\nNo matches found.", "OK")
         ctx_chars = sum(len(ln) + 1 for ln in ctx_lines)
         if len(ctx_lines) <= max_lines and ctx_chars <= max_chars:
-            has_hidden = bool(ctx_lines and ctx_lines[-1].startswith("... (+"))
+            has_hidden = any(ln.startswith("... (+") for ln in ctx_lines)
             return _OpResult(
                 _format_grep_context_block(label, ctx_lines, match_count, cand_radius, used_ctx),
                 "TRUNCATED" if has_hidden else "OK",
                 has_context=True,
             )
     return None
+
+
+def _format_grep_summary(
+    label: str,
+    pattern: str,
+    scan: _GrepScanResult,
+) -> _OpResult:
+    counts_by_file = {fpath: len(lines) for fpath, lines in scan.raw_by_file.items()}
+    total_matches = len(scan.filtered)
+    total_files = len(counts_by_file)
+    ranked = sorted(counts_by_file.items(), key=lambda item: (-item[1], item[0]))
+    shown = ranked[:MAX_GREP_SUMMARY_FILES]
+    lines = [f"{fpath} ({count} matches)" for fpath, count in shown]
+    if total_files > MAX_GREP_SUMMARY_FILES:
+        lines.append(f"... (+{total_files - MAX_GREP_SUMMARY_FILES} more files)")
+    note = (
+        "\n> Too many matches — counters-only summary. "
+        f"Narrow scope: `GREP: {pattern} | path/to/dir`."
+    )
+    return _OpResult(
+        f"## GREP: {label} ({total_matches} matches in {total_files} files, summary)\n"
+        f"{_code_fence(chr(10).join(lines), 'text')}{note}",
+        "TRUNCATED",
+        "summary",
+    )
+
+
+def _format_grouped_grep_matches(
+    label: str,
+    pattern: str,
+    scan: _GrepScanResult,
+) -> _OpResult:
+    out_lines: list[str] = []
+    shown_matches = 0
+    truncated = False
+    for fpath, raw_lines in scan.raw_by_file.items():
+        if shown_matches >= MAX_GREP_RESULTS:
+            truncated = True
+            break
+        remaining = MAX_GREP_RESULTS - shown_matches
+        file_limit = min(MAX_GREP_PER_FILE, remaining)
+        file_entries: list[str] = []
+        for raw_line in raw_lines[:file_limit]:
+            parts = raw_line.split(":", 2)
+            if len(parts) == 3:
+                file_entries.append(_clip_grep_line(f"{parts[1]}: {parts[2]}"))
+            else:
+                file_entries.append(_clip_grep_line(raw_line))
+        shown_matches += len(file_entries)
+        block = [f"{fpath} ({len(raw_lines)} matches)", *file_entries]
+        omitted = len(raw_lines) - len(file_entries)
+        if omitted > 0:
+            truncated = True
+            block.append(f"... (+{omitted} more matches in {fpath})")
+        _append_grep_block(out_lines, block)
+
+    note = ""
+    if truncated:
+        note = (
+            f"\n> Showing {shown_matches} of {len(scan.filtered)} matches. "
+            f"Narrow scope: `GREP: {pattern} | path/to/dir`."
+        )
+    return _OpResult(
+        f"## GREP: {label} ({len(scan.filtered)} matches)\n"
+        f"{_code_fence(chr(10).join(out_lines), 'text')}{note}",
+        "TRUNCATED" if truncated else "OK",
+    )
+
+
+def _format_grep_fallback(
+    header_label: str,
+    pattern: str,
+    scan: _GrepScanResult,
+) -> _OpResult:
+    if scan.parsed_matches == len(scan.filtered):
+        if (
+            len(scan.filtered) > GREP_CONTEXT_MAX_MATCHES
+            or len(scan.matches_by_file) > GREP_CONTEXT_MAX_FILES
+        ):
+            return _format_grep_summary(header_label, pattern, scan)
+        return _format_grouped_grep_matches(header_label, pattern, scan)
+
+    shown = scan.filtered[:MAX_GREP_RESULTS]
+    truncated = len(scan.filtered) > MAX_GREP_RESULTS
+    note = ""
+    if truncated:
+        note = (
+            f"\n> Showing {MAX_GREP_RESULTS} of {len(scan.filtered)} matches. "
+            f"Narrow scope: `GREP: {pattern} | path/to/dir`."
+        )
+    body = chr(10).join(shown)
+    return _OpResult(
+        f"## GREP: {header_label} ({len(scan.filtered)} matches)\n{_code_fence(body, 'text')}{note}",
+        "TRUNCATED" if truncated else "OK",
+    )
 
 
 def _exec_grep(
@@ -1220,32 +1572,23 @@ def _exec_grep(
     if scope_err is not None:
         return _OpResult(f"## GREP: {label}\n{scope_err}", "DENIED", "path")
 
-    raw_lines, run_err = _run_git_grep(repo_root, op.arg, scope_arg, label)
+    raw_lines, literal_fallback, run_err = _run_git_grep(repo_root, op.arg, scope_arg, label)
     if run_err is not None or raw_lines is None:
         return run_err or _OpResult(f"## GREP: {label}\nNo matches found.", "OK")
 
+    header_label = f"{label} (literal fallback)" if literal_fallback else label
     scan = _scan_grep_output(repo_root, raw_lines, ignore_pattern)
     if not scan.filtered:
-        return _OpResult(f"## GREP: {label}\nNo matches found.", "OK")
+        return _OpResult(f"## GREP: {header_label}\nNo matches found.", "OK")
 
     if allow_context:
-        ctx_result = _try_format_grep_context(repo_root, label, scan, ignore_pattern, token_budget)
+        ctx_result = _try_format_grep_context(
+            repo_root, header_label, scan, ignore_pattern, token_budget
+        )
         if ctx_result is not None:
             return ctx_result
 
-    shown = scan.filtered[:MAX_GREP_RESULTS]
-    truncated = len(scan.filtered) > MAX_GREP_RESULTS
-    note = ""
-    if truncated:
-        note = (
-            f"\n> Showing {MAX_GREP_RESULTS} of {len(scan.filtered)} matches. "
-            f"Narrow scope: `GREP: {op.arg} | path/to/dir`."
-        )
-    body = chr(10).join(shown)
-    return _OpResult(
-        f"## GREP: {label} ({len(scan.filtered)} matches)\n{_code_fence(body, 'text')}{note}",
-        "TRUNCATED" if truncated else "OK",
-    )
+    return _format_grep_fallback(header_label, op.arg, scan)
 
 
 def _build_python_test_cmd(
@@ -1466,12 +1809,28 @@ def _compact_read_result(
     if read_err is not None or loaded is None:
         return result
 
-    cur_tokens = max(1, estimate_tokens(result.text))
+    read_op, sym_err_result = _resolve_symbol_read_op(target, rel, loaded, op)
+    if sym_err_result is not None:
+        return result
+    return _pick_compacted_read(target, rel, loaded, read_op, result, avail_tokens)
+
+
+def _pick_compacted_read(
+    target: Path,
+    rel: str,
+    loaded: _LoadedFile,
+    read_op: RequestOp,
+    fallback: _OpResult,
+    avail_tokens: int,
+) -> _OpResult:
+    cur_tokens = max(1, estimate_tokens(fallback.text))
     base_chars = _read_char_budget(avail_tokens)
     scaled = max(MIN_CLIP_CHARS, int(base_chars * avail_tokens / cur_tokens * 0.85))
     caps = tuple(dict.fromkeys((scaled, max(MIN_CLIP_CHARS, scaled // 2), MIN_CLIP_CHARS)))
     sig_flags: tuple[bool, ...] = (
-        (False,) if op.start_line is not None and op.end_line is not None else (True, False)
+        (False,)
+        if read_op.start_line is not None and read_op.end_line is not None
+        else (True, False)
     )
     for sig_flag in sig_flags:
         for chars_cap in caps:
@@ -1479,13 +1838,13 @@ def _compact_read_result(
                 target,
                 rel,
                 loaded,
-                op,
+                read_op,
                 max_chars=chars_cap,
                 include_signatures=sig_flag,
             )
             if estimate_tokens(cand.text) <= avail_tokens:
                 return cand
-    return result
+    return fallback
 
 
 def _compact_grep_result(

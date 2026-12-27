@@ -35,6 +35,7 @@ from ai_kit.core.git_repo import (
 )
 from ai_kit.core.kotlin_compress import compress_kotlin_markdown_sections
 from ai_kit.core.packer import pack_files_markdown
+from ai_kit.core.py_compress import compress_python_markdown_sections
 from ai_kit.core.secrets import check_secrets
 from ai_kit.core.stack import StackKind, detect_stack
 from ai_kit.core.task_plan import (
@@ -48,6 +49,18 @@ MODES = ("map", "plan", "code", "test", "audit")
 CompressStatus = Literal["full", "partial", "compress"]
 _COMPRESSED_MARKER = "⋮----"
 _COMPRESSED_LEGEND = "> Код сжат (⋮---- = скрытое тело). Для полного файла: READ: путь"
+_PY_COMPRESSED_LEGEND = (
+    "> Код сжат (AST-скелет Python с [Lstart-Lend] и `...`). Для полного файла: READ: путь"
+)
+_MIXED_COMPRESSED_LEGEND = (
+    "> Код сжат (⋮---- = скрытое тело; AST-скелет Python с [Lstart-Lend] и `...`). "
+    "Для полного файла: READ: путь"
+)
+_COMPRESSED_LEGENDS = (
+    _COMPRESSED_LEGEND,
+    _PY_COMPRESSED_LEGEND,
+    _MIXED_COMPRESSED_LEGEND,
+)
 FZF_PREVIEW = 'bat --style=numbers --color=always --line-range :120 {} 2>/dev/null || sed -n "1,120p" {}'
 
 PLAN_WRITE_EXAMPLE = "\n".join([
@@ -313,10 +326,32 @@ def _strip_repomix_preamble(packed: str, *, compressed: bool = False) -> str:
     return _ensure_compressed_legend(cleaned) if compressed else cleaned
 
 
-def _ensure_compressed_legend(cleaned: str) -> str:
-    if _COMPRESSED_MARKER in cleaned and not cleaned.startswith(_COMPRESSED_LEGEND):
-        return f"{_COMPRESSED_LEGEND}\n\n{cleaned}"
-    return cleaned
+def _ensure_compressed_legend(cleaned: str, *, has_py_ast: bool = False) -> str:
+    has_marker = _COMPRESSED_MARKER in cleaned
+    if not has_marker and not has_py_ast:
+        return cleaned
+    if cleaned.startswith(_COMPRESSED_LEGENDS):
+        return cleaned
+    if has_marker and has_py_ast:
+        legend = _MIXED_COMPRESSED_LEGEND
+    elif has_py_ast:
+        legend = _PY_COMPRESSED_LEGEND
+    else:
+        legend = _COMPRESSED_LEGEND
+    return f"{legend}\n\n{cleaned}"
+
+
+def _partition_file_kinds(files: list[str]) -> tuple[bool, bool, bool]:
+    has_py = has_kt = has_other = False
+    for path in files:
+        lower = path.lower()
+        if lower.endswith(".py"):
+            has_py = True
+        elif lower.endswith((".kt", ".kts")):
+            has_kt = True
+        else:
+            has_other = True
+    return has_py, has_kt, has_other
 
 
 @dataclass(slots=True)
@@ -740,30 +775,42 @@ def _warn_repomix_stderr(message: str, stderr_text: str) -> None:
 def _finalize_repomix_compressed(
     cleaned: str,
     stderr_text: str,
+    repo_root: Path,
+    ignore_pattern: str,
     stdin_files: list[str],
     *,
     line_numbers: bool,
 ) -> tuple[str, CompressStatus]:
+    cleaned, _py_total, py_compressed, _py_other = compress_python_markdown_sections(
+        cleaned, repo_root, ignore_pattern
+    )
+    has_py_ast = py_compressed > 0
+    _has_py, has_kt, has_other = _partition_file_kinds(stdin_files)
+    repomix_has_marker = _COMPRESSED_MARKER in cleaned
+
     if line_numbers:
-        has_kt = any(p.lower().endswith((".kt", ".kts")) for p in stdin_files)
-        if has_kt and _COMPRESSED_MARKER not in cleaned:
+        if has_kt and not repomix_has_marker:
             _warn_repomix_stderr(
                 "⚠️  --line-numbers несовместим со встроенным stdlib-сжатием .kt/.kts "
                 "— оставлен вывод repomix.",
                 stderr_text,
             )
-            return cleaned, "full"
+            cleaned = _ensure_compressed_legend(cleaned, has_py_ast=has_py_ast)
+            return cleaned, "partial" if has_py_ast else "full"
+        cleaned = _ensure_compressed_legend(cleaned, has_py_ast=has_py_ast)
+        if has_py_ast and has_other and not repomix_has_marker:
+            return cleaned, "partial"
         return cleaned, "compress"
 
-    cleaned, _kt_total, kt_fallback, other_total = compress_kotlin_markdown_sections(cleaned)
+    cleaned, _kt_total, kt_fallback, _kt_other = compress_kotlin_markdown_sections(cleaned)
     if kt_fallback > 0:
         _warn_repomix_stderr(
             "⚠️  repomix не сжал .kt/.kts — применяю встроенное stdlib-сжатие.",
             stderr_text,
         )
-        cleaned = _ensure_compressed_legend(cleaned)
-        status: CompressStatus = "partial" if other_total > 0 else "compress"
-        return cleaned, status
+    cleaned = _ensure_compressed_legend(cleaned, has_py_ast=has_py_ast)
+    if (has_py_ast or kt_fallback > 0) and has_other and not repomix_has_marker:
+        return cleaned, "partial"
     return cleaned, "compress"
 
 
@@ -773,6 +820,7 @@ def _pack_via_repomix(
     repo_root: Path,
     stdin_files: list[str],
     *,
+    ignore_pattern: str,
     do_compress: bool,
 ) -> tuple[str, CompressStatus, int | None]:
     try:
@@ -799,16 +847,56 @@ def _pack_via_repomix(
         print(f"❌ repomix завершился с ошибкой (код {rm_res.returncode}).", file=sys.stderr)
         return "", "full", 1
 
-    cleaned = _strip_repomix_preamble(packed, compressed=do_compress)
+    cleaned = _strip_repomix_preamble(packed)
     if not do_compress:
         return cleaned, "full", None
     cleaned, status = _finalize_repomix_compressed(
         cleaned,
         rm_res.stderr,
+        repo_root,
+        ignore_pattern,
         stdin_files,
         line_numbers="--output-show-line-numbers" in repomix_args,
     )
     return cleaned, status, None
+
+
+def _format_builtin_fallback_result(
+    packed: str,
+    *,
+    has_py_ast: bool,
+    has_kt_compressed: bool,
+    has_other: bool,
+    uncompressed_kt: bool,
+    missing_flags: str,
+) -> tuple[str, CompressStatus]:
+    kinds: list[str] = []
+    if has_py_ast:
+        kinds.append("AST-скелет .py")
+    if has_kt_compressed:
+        kinds.append("stdlib-сжатие .kt/.kts")
+
+    if not kinds:
+        if not uncompressed_kt:
+            print(
+                "⚠️  repomix не найден — использую встроенный форматер "
+                "(без --compress/--diff/--logs).",
+                file=sys.stderr,
+            )
+        return packed, "full"
+
+    desc = " + ".join(kinds)
+    is_partial = has_other or uncompressed_kt
+    if not uncompressed_kt:
+        detail = (
+            f"частичное сжатие: {desc}{missing_flags}" if has_other else f"{desc}{missing_flags}"
+        )
+        print(
+            f"⚠️  repomix не найден — использую встроенный форматер ({detail}).",
+            file=sys.stderr,
+        )
+    status: CompressStatus = "partial" if is_partial else "compress"
+    return _ensure_compressed_legend(packed, has_py_ast=has_py_ast), status
 
 
 def _pack_builtin_fallback(
@@ -838,41 +926,35 @@ def _pack_builtin_fallback(
             )
         return packed, "full", None
 
+    packed, _py_total, py_compressed, _py_other = compress_python_markdown_sections(
+        packed, repo_root, ignore_pattern
+    )
+    _has_py, has_kt, has_other = _partition_file_kinds(stdin_files)
+    missing_flags = ", без --diff/--logs" if (args.diff or include_logs) else ""
+
     if args.line_numbers:
-        if any(p.lower().endswith((".kt", ".kts")) for p in stdin_files):
+        if has_kt:
             print(
                 "⚠️  repomix не найден — --line-numbers несовместим со встроенным "
                 "stdlib-сжатием .kt/.kts (без --compress/--diff/--logs).",
                 file=sys.stderr,
             )
-        else:
-            print(
-                "⚠️  repomix не найден — использую встроенный форматер (без --compress/--diff/--logs).",
-                file=sys.stderr,
-            )
-        return packed, "full", None
+        has_kt_compressed = False
+        uncompressed_kt = has_kt
+    else:
+        packed, kt_total, _kt_fallback, _kt_other = compress_kotlin_markdown_sections(packed)
+        has_kt_compressed = kt_total > 0
+        uncompressed_kt = False
 
-    packed, kt_total, _kt_fallback, other_total = compress_kotlin_markdown_sections(packed)
-    missing_flags = ", без --diff/--logs" if (args.diff or include_logs) else ""
-    if kt_total > 0 and other_total == 0:
-        print(
-            f"⚠️  repomix не найден — использую встроенный форматер "
-            f"(stdlib-сжатие .kt/.kts{missing_flags}).",
-            file=sys.stderr,
-        )
-        return _ensure_compressed_legend(packed), "compress", None
-    if kt_total > 0 and other_total > 0:
-        print(
-            f"⚠️  repomix не найден — использую встроенный форматер "
-            f"(частичное сжатие: только .kt/.kts{missing_flags}).",
-            file=sys.stderr,
-        )
-        return _ensure_compressed_legend(packed), "partial", None
-    print(
-        "⚠️  repomix не найден — использую встроенный форматер (без --compress/--diff/--logs).",
-        file=sys.stderr,
+    result, status = _format_builtin_fallback_result(
+        packed,
+        has_py_ast=py_compressed > 0,
+        has_kt_compressed=has_kt_compressed,
+        has_other=has_other,
+        uncompressed_kt=uncompressed_kt,
+        missing_flags=missing_flags,
     )
-    return packed, "full", None
+    return result, status, None
 
 
 def _pack_target_files(
@@ -894,6 +976,7 @@ def _pack_target_files(
             repomix_args,
             repo_root,
             stdin_files,
+            ignore_pattern=ignore_pattern,
             do_compress=do_compress,
         )
     return _pack_builtin_fallback(

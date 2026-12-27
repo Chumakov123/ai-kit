@@ -6,13 +6,15 @@ from ai_kit.core.signatures import (
     extract_kotlin_signatures,
     extract_python_signatures,
     extract_signatures,
+    format_python_skeleton,
+    resolve_python_symbol_range,
 )
 
 
 def test_extract_signatures_dispatch(tmp_path: Path) -> None:
     py_file = tmp_path / "sample.py"
     py_file.write_text("def greet(name: str) -> str:\n    return name\n", encoding="utf-8")
-    assert extract_signatures(py_file) == "def greet(name: str) -> str: ..."
+    assert extract_signatures(py_file) == "def greet(name: str) -> str: ...  # [L1-L2]"
 
     kt_file = tmp_path / "Sample.KT"
     kt_file.write_text("class Sample {\n    fun run() {\n    }\n}\n", encoding="utf-8")
@@ -33,9 +35,16 @@ def test_extract_signatures_dispatch(tmp_path: Path) -> None:
 
 def test_extract_python_signatures_full_grammar(tmp_path: Path) -> None:
     src = """
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
 API_VERSION: int = 1
 _HIDDEN: str = "secret"
+DECLARED_ONLY: str
 plain_var = 42
+__all__ = ["Box", "complex_fn"]
 
 def _private() -> None:
     pass
@@ -60,7 +69,14 @@ def kwonly_no_vararg(a, *, b: int = 2, **kw):
 class Box(BaseBox):
     x: int
     y: str = "ok"
+    _internal: bool = False
     self_ignore = 1
+
+    class Inner:
+        z: int = 0
+
+        def _inner_priv(self) -> None:
+            pass
 
     def __init__(self, x: int) -> None:
         self.x = x
@@ -80,32 +96,83 @@ class Empty:
     py_file = tmp_path / "mod.py"
     py_file.write_text(src, encoding="utf-8")
 
-    result = extract_python_signatures(py_file)
+    result = extract_python_signatures(py_file, max_lines=None)
     assert result.splitlines() == [
+        "from __future__ import annotations",
+        "import os",
+        "from pathlib import Path",
         "API_VERSION: int = ...",
+        "_HIDDEN: str = ...",
+        "DECLARED_ONLY: str",
+        "plain_var = ...",
+        "__all__ = ...",
+        "def _private() -> None: ...  # [L12-L13]",
         "@dec",
         (
             "async def complex_fn(pos: int, pos_def: str = 'a', /, reg: float = 1.0, "
             "*args: str, kw_req: bool, kw_opt: int | None = None, "
-            "**kwargs: object) -> list[str]: ..."
+            "**kwargs: object) -> list[str]: ...  # [L15-L26]"
         ),
-        "def kwonly_no_vararg(a, *, b: int = 2, **kw): ...",
+        "def kwonly_no_vararg(a, *, b: int = 2, **kw): ...  # [L28-L29]",
         "@dataclass",
-        "class Box(BaseBox):",
+        "class Box(BaseBox):  # [L31-L54]",
         "    x: int",
         "    y: str = 'ok'",
-        "    def __init__(self, x: int) -> None: ...",
-        "    def __call__(self) -> int: ...",
-        "    async def fetch(self) -> str: ...",
-        "class Empty:",
+        "    _internal: bool = False",
+        "    class Inner:  # [L38-L42]",
+        "        z: int = 0",
+        "        def _inner_priv(self) -> None: ...  # [L41-L42]",
+        "    def __init__(self, x: int) -> None: ...  # [L44-L45]",
+        "    def __call__(self) -> int: ...  # [L47-L48]",
+        "    def _helper(self) -> None: ...  # [L50-L51]",
+        "    async def fetch(self) -> str: ...  # [L53-L54]",
+        "class Empty:  # [L56-L57]",
         "    ...",
+    ]
+    assert "⋮----" not in result
+    assert "return []" not in result
+
+
+def test_format_python_skeleton_crlf_empty_and_unlimited() -> None:
+    assert format_python_skeleton("") == ""
+    assert format_python_skeleton("   \r\n\r") == ""
+    assert format_python_skeleton("# only comment\n") == ""
+
+    crlf_src = "@deco\r\ndef ping() -> int:\r\n    return 1\r"
+    out = format_python_skeleton(crlf_src)
+    assert "\r" not in out
+    assert out == "@deco\ndef ping() -> int: ...  # [L1-L3]"
+
+    many_src = "\n".join(f"def f{i}() -> None:\n    pass" for i in range(60))
+    unlimited = format_python_skeleton(many_src, max_lines=None).splitlines()
+    assert len(unlimited) == 60
+    assert "# ... [truncated]" not in unlimited
+
+    exact = format_python_skeleton(
+        "def f0() -> None:\n    pass\ndef f1() -> None:\n    pass\n",
+        max_lines=2,
+    ).splitlines()
+    assert exact == [
+        "def f0() -> None: ...  # [L1-L2]",
+        "def f1() -> None: ...  # [L3-L4]",
     ]
 
 
 def test_extract_python_signatures_syntax_error_and_truncation(tmp_path: Path) -> None:
     bad_file = tmp_path / "bad.py"
     bad_file.write_text("def broken(:\nline2\nline3\n", encoding="utf-8")
-    assert extract_python_signatures(bad_file, max_lines=2) == "def broken(:\nline2"
+    assert (
+        extract_python_signatures(bad_file, max_lines=2)
+        == "def broken(:\nline2\n# ... [truncated]"
+    )
+    assert extract_python_signatures(bad_file, max_lines=None) == "def broken(:\nline2\nline3"
+    assert extract_python_signatures(bad_file, max_lines=0) == ""
+
+    null_src = "def ok():\n    return 1\x00\n"
+    assert format_python_skeleton(null_src, max_lines=1) == "def ok():\n# ... [truncated]"
+    assert format_python_skeleton(null_src, max_lines=None) == "def ok():\n    return 1\x00"
+    span, err = resolve_python_symbol_range(null_src, "ok")
+    assert span is None and err is not None and ("SyntaxError" in err or "ValueError" in err)
 
     many_file = tmp_path / "many.py"
     many_file.write_text(
@@ -114,10 +181,10 @@ def test_extract_python_signatures_syntax_error_and_truncation(tmp_path: Path) -
     )
     out = extract_python_signatures(many_file, max_lines=3).splitlines()
     assert out == [
-        "def f0() -> None: ...",
-        "def f1() -> None: ...",
-        "def f2() -> None: ...",
-        "# ... [сигнатуры обрезаны]",
+        "def f0() -> None: ...  # [L1-L2]",
+        "def f1() -> None: ...  # [L3-L4]",
+        "def f2() -> None: ...  # [L5-L6]",
+        "# ... [truncated]",
     ]
 
 
@@ -213,7 +280,7 @@ def test_extract_signatures_invalid_utf8_crlf_and_oserror(tmp_path: Path) -> Non
     py_file.write_bytes(b"def ok(x: str = '\xff') -> None:\r\n    pass\r")
     py_out = extract_python_signatures(py_file)
     assert "\r" not in py_out
-    assert py_out == "def ok(x: str = '\ufffd') -> None: ..."
+    assert py_out == "def ok(x: str = '\ufffd') -> None: ...  # [L1-L2]"
 
     comments_only = tmp_path / "Comments.kt"
     comments_only.write_text("/* only comment */\n// line comment\n", encoding="utf-8")

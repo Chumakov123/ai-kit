@@ -20,14 +20,19 @@ from ai_kit.core.git_repo import norm_sha8, safe_resolve_repo_path
 from ai_kit.core.packer import pack_files_markdown
 from ai_kit.core.request import (
     EOF_MARKER,
+    GLOB_COLLAPSE_THRESHOLD,
     MAX_GREP_LINE_LEN,
+    MAX_GREP_PER_FILE,
     MAX_READ_CHARS,
     RequestOp,
     _build_grep_context_lines,
     _clip_first_block_to_budget,
+    _count_file_lines,
+    _exec_grep,
     execute_request_text,
     parse_request_ops,
 )
+from ai_kit.core.signatures import resolve_python_symbol_range
 
 
 def _init_git_repo(tmp_path: Path) -> Path:
@@ -284,7 +289,8 @@ def test_execute_request_char_limit_out_of_range_grep_and_allow_secrets(
     assert rc == 0
     assert "READ: long_lines.py:" in resp
     assert "line 99 out of range, file has 2 lines" in resp
-    assert "untracked.py:1:" in resp
+    assert "untracked.py (1 matches)" in resp
+    assert "1: unique_untracked_marker = 42" in resp
     assert "Rejected: unsafe path." in resp
 
     monkeypatch.setattr("ai_kit.core.secrets.shutil.which", lambda _name: None)
@@ -334,20 +340,22 @@ def test_execute_request_grep_context_and_window_merge(tmp_path: Path, monkeypat
     monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
     rc, resp = execute_request_text("<<<<<<< REQUEST\nGREP: target_sym\n>>>>>>> END\n", repo)
     assert rc == 0
-    assert "(3 matches, context ±6)" in resp
-    assert "merged.py-1-line_1 = 1" in resp
-    assert "merged.py:3:target_sym = 3" in resp
-    assert "merged.py-4-line_4 = 4" in resp
-    assert "merged.py-5-line_5 = 5" in resp
-    assert "merged.py:6:target_sym = 6" in resp
-    assert "merged.py-12-line_12 = 12" in resp
-    assert "merged.py-13-" not in resp
-    assert "merged.py-15-" not in resp
-    assert "\n--\nmerged.py-16-line_16 = 16" in resp
-    assert "merged.py:22:target_sym = 22" in resp
-    assert "merged.py-25-line_25 = 25" in resp
-    assert resp.count("merged.py-4-line_4 = 4") == 1
-    ctx_long_line = next(ln for ln in resp.splitlines() if ln.startswith("merged.py-2-"))
+    assert "(3 matches, context ±2)" in resp
+    assert "merged.py (3 matches)" in resp
+    assert "1- line_1 = 1" in resp
+    assert "3: target_sym = 3" in resp
+    assert "4- line_4 = 4" in resp
+    assert "5- line_5 = 5" in resp
+    assert "6: target_sym = 6" in resp
+    assert "8- line_8 = 8" in resp
+    assert "9- " not in resp
+    assert "19- " not in resp
+    assert "\n--\n20- line_20 = 20" in resp
+    assert "22: target_sym = 22" in resp
+    assert "24- line_24 = 24" in resp
+    assert "25- " not in resp
+    assert resp.count("4- line_4 = 4") == 1
+    ctx_long_line = next(ln for ln in resp.splitlines() if ln.startswith("2- "))
     assert len(ctx_long_line) <= MAX_GREP_LINE_LEN
     assert ctx_long_line.endswith("...")
 
@@ -375,12 +383,16 @@ def test_execute_request_grep_no_context_when_many_matches_or_files(
     rc, resp = execute_request_text(req, repo)
     assert rc == 0
     assert "context ±" not in resp
-    assert "(22 matches)" in resp
+    assert "(22 matches in 1 files, summary)" in resp
+    assert "many.py (22 matches)" in resp
     assert "before_0" not in resp
     assert "after_0" not in resp
-    assert "(11 matches)" in resp
+    assert "Narrow scope: `GREP: hit_many | path/to/dir`." in resp
+    assert "(11 matches in 11 files, summary)" in resp
+    assert "f0.py (1 matches)" in resp
     assert "ctx_a" not in resp
     assert "ctx_b" not in resp
+    assert "Narrow scope: `GREP: hit_files | path/to/dir`." in resp
 
 
 def test_execute_request_grep_context_filters_ignore_secrets_and_symlinks(
@@ -408,9 +420,10 @@ def test_execute_request_grep_context_filters_ignore_secrets_and_symlinks(
 
     rc_allowed, resp_allowed = execute_request_text(req, repo, allow_secrets=True)
     assert rc_allowed == 0
-    assert "(1 matches, context ±6)" in resp_allowed
-    assert "app.py:3:needle_token = 42" in resp_allowed
-    assert "app.py-2-SECRET_NEAR" in resp_allowed
+    assert "(1 matches, context ±2)" in resp_allowed
+    assert "app.py (1 matches)" in resp_allowed
+    assert "3: needle_token = 42" in resp_allowed
+    assert "2- SECRET_NEAR" in resp_allowed
     assert ".env" not in resp_allowed
     assert "hidden" not in resp_allowed
 
@@ -456,23 +469,23 @@ def test_parse_request_ops_edge_cases() -> None:
     errors = [op.error for op in bad_ops]
     assert len(bad_ops) == 11
     assert all(op.kind == "ERROR" for op in bad_ops[:9])
-    assert "пустой путь для READ" in errors[0]
-    assert "пустой путь в диапазоне" in errors[1]
-    assert "некорректный диапазон строк '0-5'" in errors[2]
-    assert "пустой путь в ':5'" in errors[3]
-    assert "некорректный номер строки '0'" in errors[4]
-    assert "пустой путь для SIG" in errors[5]
-    assert "пустая маска для GLOB" in errors[6]
-    assert "пустой шаблон для GREP" in errors[7]
-    assert "незакрытый блок REQUEST перед новым маркером" in errors[8]
+    assert "empty path for READ" in errors[0]
+    assert "empty path in range" in errors[1]
+    assert "invalid line range '0-5'" in errors[2]
+    assert "empty path in ':5'" in errors[3]
+    assert "invalid line number '0'" in errors[4]
+    assert "empty path for SIG" in errors[5]
+    assert "empty pattern for GLOB" in errors[6]
+    assert "empty pattern for GREP" in errors[7]
+    assert "unclosed REQUEST block before new marker" in errors[8]
     assert bad_ops[9].kind == "READ" and bad_ops[9].arg == "a.py"
     assert bad_ops[10].kind == "ERROR"
-    assert "незакрытый блок REQUEST перед новым маркером" in errors[10]
+    assert "unclosed REQUEST block before new marker" in errors[10]
 
     unclosed_ops = parse_request_ops("<<<<<<< REQUEST\nREAD: b.py\n")
     assert unclosed_ops[0].kind == "READ" and unclosed_ops[0].arg == "b.py"
     assert unclosed_ops[1].kind == "ERROR"
-    assert "нет >>>>>>> END" in unclosed_ops[1].error
+    assert "missing >>>>>>> END" in unclosed_ops[1].error
 
 
 def test_parse_request_ops_sha_tags_and_empty_blocks() -> None:
@@ -533,8 +546,8 @@ def test_parse_request_ops_sha_tags_and_empty_blocks() -> None:
     assert len(bad_sha) == 10
     assert all(op.kind == "ERROR" for op in bad_sha)
     assert all("invalid sha tag" in op.error for op in bad_sha[:8])
-    assert "пустой путь для READ" in bad_sha[8].error
-    assert "пустой путь для SIG" in bad_sha[9].error
+    assert "empty path for READ" in bad_sha[8].error
+    assert "empty path for SIG" in bad_sha[9].error
 
     empty_ops = parse_request_ops(
         textwrap.dedent("""\
@@ -566,7 +579,7 @@ def test_parse_request_ops_sha_tags_and_empty_blocks() -> None:
     unclosed_empty = parse_request_ops("<<<<<<< REQUEST\n# only comment\n")
     assert len(unclosed_empty) == 1
     assert unclosed_empty[0].kind == "ERROR"
-    assert "нет >>>>>>> END" in unclosed_empty[0].error
+    assert "missing >>>>>>> END" in unclosed_empty[0].error
 
 
 def test_exec_read_sig_and_glob_edge_cases(
@@ -616,12 +629,15 @@ def test_exec_read_sig_and_glob_edge_cases(
     assert "Rejected: unsafe path or symlink outside repository." in resp
     assert "Rejected: file excluded by security/ignore policy." in resp
     assert "AST signatures are not supported" in resp
-    assert "## GLOB: ." in resp and "src/notes.txt" in resp
+    assert "## GLOB: ." in resp and "src/notes.txt (1 lines)" in resp
+    assert "empty.txt (0 lines)" in resp
+    assert "big_plain.txt (310 lines)" in resp
     assert "## GLOB: ./src/*.txt" in resp
     assert "## GLOB: src (1 found)" in resp
     assert "## GLOB: ../escape/*\nRejected: path outside repository." in resp
     assert "## GLOB: nonexistent/*.py\nNo matches found." in resp
-    assert "Showing 60 of 65." in resp
+    assert "many/ (65 files)" in resp
+    assert "Collapsed 1 directory (65 files). Narrow: `GLOB: many/**`." in resp
 
     monkeypatch.setattr("ai_kit.core.request.git_ls_files", lambda *_a, **_kw: [])
     rc_walk, resp_walk = execute_request_text(
@@ -630,8 +646,9 @@ def test_exec_read_sig_and_glob_edge_cases(
         max_tokens=30000,
     )
     assert rc_walk == 0
-    assert "big_plain.txt" in resp_walk
-    assert "Showing 60 of 70." in resp_walk
+    assert "big_plain.txt (310 lines)" in resp_walk
+    assert "many/ (65 files)" in resp_walk
+    assert "Collapsed 1 directory (65 files). Narrow: `GLOB: many/**`." in resp_walk
 
 
 def test_exec_grep_edge_cases_and_context_fallbacks(
@@ -675,12 +692,13 @@ def test_exec_grep_edge_cases_and_context_fallbacks(
     """)
     rc, resp = execute_request_text(req, repo, max_tokens=40000)
     assert rc == 0
-    assert "## GREP: sym_dot | . (1 matches, context ±6)" in resp
+    assert "## GREP: sym_dot | . (1 matches, context ±2)" in resp
     assert "## GREP: sym_dot | ../outside\nRejected: path outside repository." in resp
     assert "## GREP: sym_dot | :top\nRejected: path outside repository." in resp
-    assert "## GREP: [unclosed\nInvalid pattern:" in resp
-    assert "Showing 40 of 45 matches." in resp
-    assert "..." in resp
+    assert "## GREP: [unclosed (literal fallback)\nNo matches found." in resp
+    assert "(45 matches in 1 files, summary)" in resp
+    assert "src/bulk.py (45 matches)" in resp
+    assert "Narrow scope: `GREP: bulk_sym_ | path/to/dir`." in resp
 
     if has_symlink:
         rc_sym, resp_sym = execute_request_text(
@@ -698,6 +716,8 @@ def test_exec_grep_edge_cases_and_context_fallbacks(
     assert rc_tight == 0
     assert "(15 matches)" in resp_tight
     assert "context ±" not in resp_tight
+    assert "src/tight.py (15 matches)" in resp_tight
+    assert "... (+7 more matches in src/tight.py)" in resp_tight
 
     # Test _build_grep_context_lines defensive fallbacks directly
     (repo / "src" / "bin.dat").write_bytes(b"sym\x00binary\n")
@@ -944,7 +964,7 @@ def test_execute_request_text_prompt_empty_error_and_multiop_truncation(
         max_tokens=90,
     )
     assert rc_multi == 0
-    assert "## ERROR\nнеизвестная директива: UNKNOWN: bad" in resp_multi
+    assert "## ERROR\nunknown directive: UNKNOWN: bad" in resp_multi
     assert "Оставшиеся запросы (начиная с `READ: b.txt`)" in resp_multi
     assert "### Manifest [TRUNCATED]" in resp_multi
     assert "- `OMITTED (budget)` — `READ: b.txt`" in resp_multi
@@ -1175,3 +1195,467 @@ def test_exec_read_sig_file_not_found_suggestions_and_ignore_filter(
         assert "File not found. Did you mean:" in sym_sec
         assert "src/sub_link/config.py" not in sym_sec
         assert sym_sec.count("\n- `") == 3
+
+
+def test_parse_read_symbolic_and_windows_drive_paths() -> None:
+    sha8 = "0123abcd"
+    ops = parse_request_ops(
+        textwrap.dedent(f"""\
+        <<<<<<< REQUEST
+        READ: src/mod.py::greet
+        READ: src/mod.py::Outer.Inner.run [sha:{sha8.upper()}]
+        READ: `src/mod.py::Box.fetch` [sha:{sha8}]
+        READ: C:\\repo\\src\\mod.py::func
+        READ: C:\\repo\\src\\mod.py
+        READ: ::missing_path
+        READ: src/mod.py::
+        READ: src/mod.py:: [sha:{sha8}]
+        READ: src/mod.py::A::B
+        >>>>>>> END
+        """)
+    )
+    assert len(ops) == 9
+    assert (ops[0].kind, ops[0].arg, ops[0].symbol, ops[0].expected_sha) == (
+        "READ",
+        "src/mod.py",
+        "greet",
+        "",
+    )
+    assert ops[0].describe() == "READ: src/mod.py::greet"
+    assert (ops[1].arg, ops[1].symbol, ops[1].expected_sha) == (
+        "src/mod.py",
+        "Outer.Inner.run",
+        sha8,
+    )
+    assert ops[1].describe() == f"READ: src/mod.py::Outer.Inner.run [sha:{sha8}]"
+    assert (ops[2].arg, ops[2].symbol, ops[2].expected_sha) == ("src/mod.py", "Box.fetch", sha8)
+    assert (ops[3].kind, ops[3].arg, ops[3].symbol) == ("READ", "C:\\repo\\src\\mod.py", "func")
+    assert (ops[4].kind, ops[4].arg, ops[4].symbol) == ("READ", "C:\\repo\\src\\mod.py", "")
+    assert [op.kind for op in ops[5:]] == ["ERROR", "ERROR", "ERROR", "ERROR"]
+    assert "empty path for READ" in ops[5].error
+    assert "empty symbol for READ" in ops[6].error
+    assert "empty symbol for READ" in ops[7].error
+    assert "invalid symbol" in ops[8].error
+
+
+def test_resolve_python_symbol_range_full_coverage() -> None:
+    src = textwrap.dedent("""\
+    API_VERSION: int = 1
+    plain_a = plain_b = (
+        1,
+        2,
+    )
+    x, y = 10, 20
+
+    @dec1
+    @dec2
+    async def fetch_data(url: str) -> str:
+        return url
+
+    @dataclass
+    class Outer:
+        @property
+        def label(self) -> str:
+            return "outer"
+
+        class Inner:
+            count: int = 0
+
+            def run(self) -> None:
+                pass
+
+    def dup_fn() -> int:
+        return 1
+
+    def dup_fn() -> int:
+        return 2
+
+    class DupCls:
+        def go(self) -> None:
+            pass
+
+    class DupCls:
+        def go(self) -> None:
+            pass
+    """)
+    assert resolve_python_symbol_range(src, "API_VERSION") == ((1, 1), None)
+    assert resolve_python_symbol_range(src, "plain_a") == ((2, 5), None)
+    assert resolve_python_symbol_range(src, "plain_b") == ((2, 5), None)
+    assert resolve_python_symbol_range(src, "x") == ((6, 6), None)
+    assert resolve_python_symbol_range(src, "y") == ((6, 6), None)
+    assert resolve_python_symbol_range(src, "fetch_data") == ((8, 11), None)
+    assert resolve_python_symbol_range(src.replace("\n", "\r\n"), "fetch_data") == ((8, 11), None)
+    assert resolve_python_symbol_range(src, "Outer") == ((13, 23), None)
+    assert resolve_python_symbol_range(src, "Outer.label") == ((15, 17), None)
+    assert resolve_python_symbol_range(src, "Outer.Inner") == ((19, 23), None)
+    assert resolve_python_symbol_range(src, "Outer.Inner.count") == ((20, 20), None)
+    assert resolve_python_symbol_range(src, "Outer.Inner.run") == ((22, 23), None)
+
+    span, err = resolve_python_symbol_range(src, "fetc_data")
+    assert span is None and err is not None
+    assert "not found" in err and "fetch_data" in err
+
+    span, err = resolve_python_symbol_range(src, "Outer.Inner.ru")
+    assert span is None and err is not None
+    assert "Outer.Inner.run" in err
+
+    span, err = resolve_python_symbol_range(src, "zzz_unknown_symbol")
+    assert span is None and err == "Symbol 'zzz_unknown_symbol' not found."
+
+    span, err = resolve_python_symbol_range(src, "fetch_data.sub")
+    assert span is None and err is not None
+    assert "is not a class" in err
+
+    span, err = resolve_python_symbol_range(src, "dup_fn")
+    assert span is None and err is not None
+    assert "Ambiguous symbol 'dup_fn'" in err and "L25-L26" in err and "L28-L29" in err
+
+    span, err = resolve_python_symbol_range(src, "DupCls.go")
+    assert span is None and err is not None
+    assert "Ambiguous symbol 'DupCls'" in err and "L31-L33" in err and "L35-L37" in err
+
+    span, err = resolve_python_symbol_range("def broken(:\n", "broken")
+    assert span is None and err is not None
+    assert "SyntaxError" in err
+
+    assert resolve_python_symbol_range(src, "")[0] is None
+    assert resolve_python_symbol_range(src, "Outer.")[0] is None
+    assert resolve_python_symbol_range(src, ".Outer")[0] is None
+    assert resolve_python_symbol_range(src, "Outer..Inner")[0] is None
+
+
+def test_exec_read_symbolic_end_to_end_and_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    repo = _init_git_repo(repo_dir)
+    (repo / "src").mkdir()
+    mod_src = textwrap.dedent("""\
+    CONST_VAL: int = 7
+
+    @dec
+    def greet(name: str) -> str:
+        return f"hi {name}"
+
+    class Service:
+        @staticmethod
+        def build(x: int) -> int:
+            return x + 1
+
+        class Nested:
+            def run(self) -> str:
+                return "ok"
+
+    def dup() -> None:
+        pass
+
+    def dup() -> None:
+        pass
+    """)
+    (repo / "src" / "mod.py").write_text(mod_src, encoding="utf-8")
+    (repo / "src" / "bad.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+    (repo / "src" / "notes.txt").write_text("plain text\n", encoding="utf-8")
+    _commit_all(repo)
+
+    outside = tmp_path / "outside.py"
+    outside.write_text("def ext() -> int:\n    return 1\n", encoding="utf-8")
+    link = repo / "src" / "link.py"
+    has_symlink = True
+    try:
+        link.symlink_to(outside)
+    except OSError:
+        has_symlink = False
+
+    mod_sha = norm_sha8(mod_src)
+    notes_sha = norm_sha8("plain text\n")
+
+    monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
+    req_lines = [
+        "<<<<<<< REQUEST",
+        "READ: src/mod.py::greet",
+        "READ: src/mod.py::Service.build",
+        "READ: src/mod.py::Service.Nested.run",
+        f"READ: src/mod.py::Service.build [sha:{mod_sha}]",
+        f"READ: src/notes.txt::anything [sha:{notes_sha}]",
+        "READ: src/mod.py::gree",
+        "READ: src/mod.py::dup",
+        "READ: src/notes.txt::anything",
+        "READ: src/bad.py::broken",
+        "READ: ../outside.py::ext",
+        "READ: C:\\repo\\src\\mod.py::greet",
+    ]
+    if has_symlink:
+        req_lines.append("READ: src/link.py::ext")
+    req_lines.append(">>>>>>> END")
+
+    rc, resp = execute_request_text("\n".join(req_lines) + "\n", repo, max_tokens=20000)
+    assert rc == 0
+
+    sections = resp.split("## ")
+    greet_sec = next(s for s in sections if "(lines 3-5 of 20)" in s)
+    assert "3| @dec" in greet_sec
+    assert "4| def greet(name: str) -> str:" in greet_sec
+    assert "5|     return f\"hi {name}\"" in greet_sec
+
+    build_sec = next(s for s in sections if "(lines 8-10 of 20)" in s)
+    assert "8|     @staticmethod" in build_sec
+    assert "9|     def build(x: int) -> int:" in build_sec
+    assert "10|         return x + 1" in build_sec
+
+    nested_sec = next(s for s in sections if "(lines 13-14 of 20)" in s)
+    assert "13|         def run(self) -> str:" in nested_sec
+    assert "14|             return \"ok\"" in nested_sec
+
+    assert f"## File: src/mod.py — UNCHANGED [sha:{mod_sha}]" in resp
+    assert f"## File: src/notes.txt — UNCHANGED [sha:{notes_sha}]" in resp
+
+    miss_sec = next(s for s in sections if s.startswith("READ: src/mod.py::gree\n"))
+    assert "Symbol 'gree' not found. Did you mean: greet?" in miss_sec
+
+    dup_sec = next(s for s in sections if s.startswith("READ: src/mod.py::dup\n"))
+    assert "Ambiguous symbol 'dup': multiple definitions at lines L16-L17, L19-L20." in dup_sec
+
+    non_py_sec = next(s for s in sections if s.startswith("READ: src/notes.txt::anything\n"))
+    assert "Symbolic READ is only supported for Python (.py) files." in non_py_sec
+
+    syntax_sec = next(s for s in sections if s.startswith("READ: src/bad.py::broken\n"))
+    assert "SyntaxError while parsing Python source" in syntax_sec
+
+    out_sec = next(s for s in sections if s.startswith("READ: ../outside.py\n"))
+    assert "Rejected: unsafe path or symlink outside repository." in out_sec
+
+    win_sec = next(s for s in sections if s.startswith("READ: C:\\repo\\src\\mod.py\n"))
+    assert "Rejected: unsafe path or symlink outside repository." in win_sec
+
+    if has_symlink:
+        sym_sec = next(s for s in sections if s.startswith("READ: src/link.py\n"))
+        assert "Rejected: unsafe path or symlink outside repository." in sym_sec
+
+
+def test_exec_grep_per_file_cap_summary_top30_and_literal_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_git_repo(tmp_path)
+    (repo / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+
+    # 12 spaced matches in one file -> capped at MAX_GREP_PER_FILE (8) in grouped ±2 view
+    capped_lines: list[str] = []
+    for i in range(12):
+        capped_lines.extend([f"pad_{i}a = 0", f"per_file_hit({i})", f"pad_{i}b = 0", "", ""])
+    (repo / "capped.py").write_text("\n".join(capped_lines) + "\n", encoding="utf-8")
+
+    # Literal regex-breaking pattern present in source
+    (repo / "lit.py").write_text("before = 1\nexpr = 'a[b'\nafter = 2\n", encoding="utf-8")
+
+    # 35 files -> top-30 summary sorted by count desc
+    (repo / "many").mkdir()
+    for i in range(35):
+        hits = 3 if i == 34 else (2 if i == 0 else 1)
+        body = "\n".join(f"sum_tok = {k}" for k in range(hits)) + "\n"
+        (repo / "many" / f"m_{i:02d}.py").write_text(body, encoding="utf-8")
+    _commit_all(repo)
+
+    monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
+    req = textwrap.dedent("""\
+    <<<<<<< REQUEST
+    GREP: per_file_hit
+    GREP: a[b
+    GREP: sum_tok
+    >>>>>>> END
+    """)
+    rc, resp = execute_request_text(req, repo, max_tokens=20000)
+    assert rc == 0
+    assert MAX_GREP_PER_FILE == 8
+    assert "(12 matches, context ±2)" in resp
+    assert "capped.py (12 matches)" in resp
+    assert "per_file_hit(7)" in resp
+    assert "per_file_hit(8)" not in resp
+    assert "... (+4 more matches in capped.py)" in resp
+    assert "TRUNCATED" in resp
+
+    assert "## GREP: a[b (literal fallback) (1 matches, context ±2)" in resp
+    assert "lit.py (1 matches)" in resp
+    assert "2: expr = 'a[b'" in resp
+
+    assert "(38 matches in 35 files, summary)" in resp
+    sum_sec = next(s for s in resp.split("## ") if s.startswith("GREP: sum_tok"))
+    sum_lines = [ln for ln in sum_sec.splitlines() if ln.startswith("many/m_")]
+    assert len(sum_lines) == 30
+    assert sum_lines[0] == "many/m_34.py (3 matches)"
+    assert sum_lines[1] == "many/m_00.py (2 matches)"
+    assert "... (+5 more files)" in sum_sec
+    assert "Narrow scope: `GREP: sum_tok | path/to/dir`." in sum_sec
+
+    # Empty pattern error
+    empty_res = _exec_grep(repo, RequestOp("GREP", ""), "")
+    assert empty_res.status == "ERROR"
+    assert "Empty pattern." in empty_res.text
+
+    # Timeout and persistent invalid pattern (exit 2 on both -E and -F)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd, 10)),
+    )
+    timeout_res = _exec_grep(repo, RequestOp("GREP", "sum_tok"), "")
+    assert timeout_res.status == "ERROR"
+    assert "timed out" in timeout_res.text
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd, returncode=2, stdout="", stderr="bad regex"
+        ),
+    )
+    bad_res = _exec_grep(repo, RequestOp("GREP", "a[b"), "")
+    assert bad_res.status == "ERROR"
+    assert "(literal fallback)" in bad_res.text
+    assert "Invalid pattern: bad regex" in bad_res.text
+
+
+def test_exec_glob_line_counts_binary_unreadable_and_collapse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_git_repo(tmp_path)
+    (repo / "empty.txt").write_bytes(b"")
+    (repo / "crlf.py").write_bytes(b"a = 1\r\nb = 2\r\n")
+    (repo / "cr.txt").write_bytes(b"x\ry\rz")
+    (repo / "bad_utf8.txt").write_bytes(b"ok\xffline\n")
+    (repo / "blob.bin").write_bytes(b"\x89PNG\r\n\x00\x01")
+    (repo / "unreadable.txt").write_text("hidden\n", encoding="utf-8")
+
+    # Directory right at threshold (15 files -> stays expanded)
+    at_limit = repo / "at_limit"
+    at_limit.mkdir()
+    for i in range(GLOB_COLLAPSE_THRESHOLD):
+        (at_limit / f"f_{i:02d}.py").write_text("x = 1\n", encoding="utf-8")
+
+    # Directory above threshold (16 files -> collapses)
+    over_limit = repo / "over_limit"
+    over_limit.mkdir()
+    for i in range(GLOB_COLLAPSE_THRESHOLD + 1):
+        (over_limit / f"f_{i:02d}.py").write_text("x = 1\n", encoding="utf-8")
+
+    # 7 directories x 10 files = 70 hits (> MAX_GLOB_RESULTS, each dir <= threshold)
+    for d in range(7):
+        sub = repo / f"grp_{d}"
+        sub.mkdir()
+        for i in range(10):
+            (sub / f"m_{i}.py").write_text("v = 1\n", encoding="utf-8")
+
+    # 65 single-file directories (> MAX_GLOB_RESULTS, collapsing saves 0 lines)
+    for i in range(65):
+        sub = repo / "singles" / f"d_{i:02d}"
+        sub.mkdir(parents=True)
+        (sub / "only.py").write_text("v = 1\n", encoding="utf-8")
+    _commit_all(repo)
+
+    orig_open = Path.open
+
+    def _flaky_open(self: Path, *args: object, **kwargs: object) -> object:
+        if self.name == "unreadable.txt":
+            raise OSError("permission denied")
+        return orig_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "open", _flaky_open)
+    monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
+
+    assert _count_file_lines(repo / "empty.txt") == "(0 lines)"
+    assert _count_file_lines(repo / "crlf.py") == "(2 lines)"
+    assert _count_file_lines(repo / "cr.txt") == "(3 lines)"
+    assert _count_file_lines(repo / "bad_utf8.txt") == "(1 lines)"
+    assert _count_file_lines(repo / "blob.bin") == "(binary)"
+    assert _count_file_lines(repo / "unreadable.txt") == "(unreadable)"
+
+    req = textwrap.dedent("""\
+    <<<<<<< REQUEST
+    GLOB: *.txt
+    GLOB: *.py
+    GLOB: blob.bin
+    GLOB: at_limit/*.py
+    GLOB: over_limit/*.py
+    GLOB: grp_*/*.py
+    GLOB: singles/*/*.py
+    >>>>>>> END
+    """)
+    rc, resp = execute_request_text(req, repo, max_tokens=40000)
+    assert rc == 0
+    assert "empty.txt (0 lines)" in resp
+    assert "cr.txt (3 lines)" in resp
+    assert "bad_utf8.txt (1 lines)" in resp
+    assert "unreadable.txt (unreadable)" in resp
+    assert "crlf.py (2 lines)" in resp
+    assert "blob.bin (binary)" in resp
+
+    sections = resp.split("## ")
+    at_limit_sec = next(s for s in sections if s.startswith("GLOB: at_limit/*.py"))
+    over_limit_sec = next(s for s in sections if s.startswith("GLOB: over_limit/*.py"))
+    grp_sec = next(s for s in sections if s.startswith("GLOB: grp_*/*.py"))
+    singles_sec = next(s for s in sections if s.startswith("GLOB: singles/*/*.py"))
+
+    assert "at_limit/f_00.py (1 lines)" in at_limit_sec
+    assert "at_limit/ (15 files)" not in at_limit_sec
+    assert "over_limit/ (16 files)" in over_limit_sec
+    assert "Collapsed 1 directory (16 files). Narrow: `GLOB: over_limit/**`." in over_limit_sec
+
+    assert "grp_0/ (10 files)" in grp_sec
+    assert "grp_1/ (10 files)" in grp_sec
+    assert "grp_2/m_0.py (1 lines)" in grp_sec
+    assert (
+        "Collapsed 2 directories (20 files). Narrow: `GLOB: grp_0/**`, `GLOB: grp_1/**`."
+        in grp_sec
+    )
+
+    assert "singles/d_00/only.py (1 lines)" in singles_sec
+    assert "singles/d_59/only.py (1 lines)" in singles_sec
+    assert "singles/d_60/only.py" not in singles_sec
+    assert "Showing 60 of 65. Narrow the pattern: `GLOB: subdir/pattern`." in singles_sec
+    assert "### Manifest [TRUNCATED]" in resp
+
+
+def test_exec_glob_root_collapse_hint_chunk_crlf_and_read_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_git_repo(tmp_path)
+    for i in range(GLOB_COLLAPSE_THRESHOLD + 1):
+        (repo / f"root_{i:02d}.py").write_text("x = 1\n", encoding="utf-8")
+    for i in range(65):
+        sub = repo / "cap" / f"d_{i:02d}"
+        sub.mkdir(parents=True)
+        (sub / "only.py").write_text("v = 1\n", encoding="utf-8")
+    split_crlf = repo / "split_crlf.txt"
+    split_crlf.write_bytes(b"a\r\nb\r\r\nc\r")
+    _commit_all(repo)
+
+    monkeypatch.setattr("ai_kit.core.request._LINE_COUNT_CHUNK_SIZE", 1)
+    assert _count_file_lines(split_crlf) == "(4 lines)"
+
+    monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
+    rc_root, resp_root = execute_request_text(
+        "<<<<<<< REQUEST\nGLOB: root_*.py\n>>>>>>> END\n",
+        repo,
+        max_tokens=20000,
+    )
+    assert rc_root == 0
+    assert "./ (16 files)" in resp_root
+    assert "Narrow: `GLOB: *.ext`." in resp_root
+    assert "GLOB: ./**" not in resp_root
+
+    counted: list[str] = []
+    orig_count = _count_file_lines
+
+    def _spy_count(target: Path) -> str:
+        counted.append(target.name)
+        return orig_count(target)
+
+    monkeypatch.setattr("ai_kit.core.request._count_file_lines", _spy_count)
+    rc_cap, resp_cap = execute_request_text(
+        "<<<<<<< REQUEST\nGLOB: cap/*/*.py\n>>>>>>> END\n",
+        repo,
+        max_tokens=20000,
+    )
+    assert rc_cap == 0
+    assert len(counted) == 60
+    assert "Showing 60 of 65." in resp_cap

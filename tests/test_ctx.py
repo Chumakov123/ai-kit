@@ -651,7 +651,7 @@ def test_ctx_kotlin_repomix_fallback_stderr_and_statuses(
     assert "fun run(): Int" in cap.out
     assert "return 7" not in cap.out
 
-    # 2. Mixed .kt + .py with uncompressed .kt -> partial + no SHA
+    # 2. Mixed .kt + .py -> both compressed (stdlib Kotlin + AST Python), no SHA
     next_res = {
         "stdout": (
             f"# Files\n## File: Service.kt\n```kotlin\n{kt_src}```\n"
@@ -662,10 +662,12 @@ def test_ctx_kotlin_repomix_fallback_stderr_and_statuses(
     assert main(["--stdout", "code", "--compress", "Service.kt", "util.py"]) == 0
     cap = capsys.readouterr()
     assert "partial tree-sitter warning" in cap.err
-    assert "code | partial" in summaries[-1]
+    assert "code | compress" in summaries[-1]
     assert "### Контрольные SHA" not in cap.out
+    assert "AST-скелет Python" in cap.out
     assert "return 7" not in cap.out
-    assert "return 1" in cap.out
+    assert "def util():" in cap.out
+    assert "return 1" not in cap.out
 
     # 3. All .kt already compressed -> compress, no fallback warning, no stderr dump, no SHA
     next_res = {
@@ -736,6 +738,59 @@ def test_ctx_kotlin_repomix_fallback_stderr_and_statuses(
     assert "   1: class Service {" in cap.out
     assert "return 7" in cap.out
 
+    # 8. Mixed .py + .md -> AST-compressed .py without ⋮---- marker, partial status, no SHA
+    readme = tmp_path / "README.md"
+    readme.write_text("# Docs\n", encoding="utf-8")
+    next_res = {
+        "stdout": (
+            "# Files\n## File: util.py\n```python\ndef util():\n⋮----\n```\n"
+            "## File: README.md\n```markdown\n# Docs\n```\n"
+        ),
+        "stderr": "",
+    }
+    assert main(["--stdout", "code", "--compress", "util.py", "README.md"]) == 0
+    cap = capsys.readouterr()
+    assert "code | partial" in summaries[-1]
+    assert "### Контрольные SHA" not in cap.out
+    assert "AST-скелет Python" in cap.out
+    assert "⋮----" not in cap.out
+    assert "def util():" in cap.out
+    assert "return 1" not in cap.out
+    assert "# Docs" in cap.out
+
+    # 9. --compress --line-numbers still AST-compresses .py (and partial when paired with full .kt)
+    next_res = {
+        "stdout": "# Files\n## File: util.py\n```python\n   1: def util():\n   2:     return 1\n```\n",
+        "stderr": "",
+    }
+    assert main(["--stdout", "code", "--compress", "--line-numbers", "util.py"]) == 0
+    cap = capsys.readouterr()
+    assert "code | compress" in summaries[-1]
+    assert "### Контрольные SHA" not in cap.out
+    assert "AST-скелет Python" in cap.out
+    assert "⋮----" not in cap.out
+    assert "def util():" in cap.out
+    assert "return 1" not in cap.out
+
+    next_res = {
+        "stdout": (
+            f"# Files\n## File: Service.kt\n```kotlin\n{numbered_kt}\n```\n"
+            "## File: util.py\n```python\n   1: def util():\n   2:     return 1\n```\n"
+        ),
+        "stderr": "line-numbers kt stderr",
+    }
+    assert main(["--stdout", "code", "--compress", "--line-numbers", "Service.kt", "util.py"]) == 0
+    cap = capsys.readouterr()
+    assert "--line-numbers" in cap.err
+    assert "line-numbers kt stderr" in cap.err
+    assert "code | partial" in summaries[-1]
+    assert "### Контрольные SHA" not in cap.out
+    assert "AST-скелет Python" in cap.out
+    assert "⋮----" not in cap.out
+    assert "return 7" in cap.out
+    assert "def util():" in cap.out
+    assert "return 1" not in cap.out
+
 
 def test_ctx_kotlin_without_repomix_statuses_and_sha(
     tmp_path: Path,
@@ -788,22 +843,42 @@ def test_ctx_kotlin_without_repomix_statuses_and_sha(
     assert "fun start(): Unit" in cap.out
     assert "println(1)" not in cap.out
 
-    # .kt + .py with --compress -> partial, no SHA
+    # .kt + .py with --compress -> both compressed, no SHA
     assert main(["--stdout", "code", "--compress", "App.kt", "helper.py"]) == 0
+    cap = capsys.readouterr()
+    assert "code | compress" in summaries[-1]
+    assert "AST-скелет .py + stdlib-сжатие .kt/.kts" in cap.err
+    assert "### Контрольные SHA" not in cap.out
+    assert "AST-скелет Python" in cap.out
+    assert "println(1)" not in cap.out
+    assert "def helper():" in cap.out
+    assert "return 2" not in cap.out
+
+    # .py only with --compress -> AST-compressed, no SHA, legend without ⋮----
+    assert main(["--stdout", "code", "--compress", "helper.py"]) == 0
+    cap = capsys.readouterr()
+    assert "code | compress" in summaries[-1]
+    assert "AST-скелет .py" in cap.err
+    assert "### Контрольные SHA" not in cap.out
+    assert "> Код сжат" in cap.out
+    assert "AST-скелет Python" in cap.out
+    assert "⋮----" not in cap.out
+    assert "def helper():" in cap.out
+    assert "return 2" not in cap.out
+
+    # .py + .md with --compress -> partial, no SHA
+    notes = tmp_path / "NOTES.md"
+    notes.write_text("# Notes\n", encoding="utf-8")
+    assert main(["--stdout", "code", "--compress", "helper.py", "NOTES.md"]) == 0
     cap = capsys.readouterr()
     assert "code | partial" in summaries[-1]
     assert "частичное сжатие" in cap.err
     assert "### Контрольные SHA" not in cap.out
-    assert "println(1)" not in cap.out
-    assert "return 2" in cap.out
-
-    # .py only with --compress -> full, SHA included
-    assert main(["--stdout", "code", "--compress", "helper.py"]) == 0
-    cap = capsys.readouterr()
-    assert "code | full" in summaries[-1]
-    assert "без --compress/--diff/--logs" in cap.err
-    assert "### Контрольные SHA" in cap.out
-    assert "return 2" in cap.out
+    assert "AST-скелет Python" in cap.out
+    assert "⋮----" not in cap.out
+    assert "def helper():" in cap.out
+    assert "return 2" not in cap.out
+    assert "# Notes" in cap.out
 
     # .kt with --compress --line-numbers -> skip stdlib compression, full, SHA included
     assert main(["--stdout", "code", "--compress", "--line-numbers", "App.kt"]) == 0
@@ -813,3 +888,13 @@ def test_ctx_kotlin_without_repomix_statuses_and_sha(
     assert "### Контрольные SHA" in cap.out
     assert "   1: class App {" in cap.out
     assert "println(1)" in cap.out
+
+    # .py with --compress --line-numbers -> still AST-compressed, no SHA
+    assert main(["--stdout", "code", "--compress", "--line-numbers", "helper.py"]) == 0
+    cap = capsys.readouterr()
+    assert "code | compress" in summaries[-1]
+    assert "### Контрольные SHA" not in cap.out
+    assert "AST-скелет Python" in cap.out
+    assert "⋮----" not in cap.out
+    assert "def helper():" in cap.out
+    assert "return 2" not in cap.out
