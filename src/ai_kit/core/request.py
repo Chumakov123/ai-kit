@@ -44,21 +44,25 @@ SHA_HEX_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")
 
 MAX_READ_CHARS = 18000
 MAX_AUTO_SIG_LINES = 40
-MAX_SIG_LINES = 60
+MAX_SIG_LINES = 120
 SINGLE_LINE_BEFORE = 15
 SINGLE_LINE_AFTER = 25
+READ_EOF_EXTEND_LINES = 25
 MAX_GLOB_RESULTS = 60
 GLOB_COLLAPSE_THRESHOLD = 15
 MAX_PATH_SUGGESTIONS = 3
 MAX_GREP_RESULTS = 40
 MAX_GREP_PER_FILE = 8
+TESTS_MAX_GREP_PER_FILE = 20
 MAX_GREP_SUMMARY_FILES = 30
 MAX_GREP_LINE_LEN = 200
 GREP_CONTEXT_MAX_MATCHES = 15
+TESTS_GREP_CONTEXT_MAX_MATCHES = 35
 GREP_CONTEXT_MAX_FILES = 10
 GREP_CONTEXT_RADIUS = 2
 GREP_CONTEXT_RADII = (2,)
 GREP_CONTEXT_MAX_LINES = 140
+TESTS_GREP_CONTEXT_MAX_LINES = 200
 GREP_CONTEXT_MAX_CHARS = 9000
 MIN_GREP_CONTEXT_CHARS = 600
 MIN_GREP_CONTEXT_LINES = 20
@@ -607,6 +611,7 @@ def _format_read_range(
     end_line: int,
     meta_tags: tuple[str, ...] = (),
     max_chars: int = MAX_READ_CHARS,
+    allow_eof_extend: bool = True,
 ) -> tuple[str, str]:
     total = len(lines)
     meta = _meta_tags_suffix(meta_tags)
@@ -617,14 +622,28 @@ def _format_read_range(
         )
         return msg, "ERROR"
     req_end = min(end_line, total)
-    numbered, end, line_clipped = _slice_numbered_lines(
-        lines, start_line, req_end, max_chars=max_chars
+    extended_from: int | None = None
+    if allow_eof_extend and 0 < total - req_end <= READ_EOF_EXTEND_LINES:
+        ext_numbered, ext_end, ext_line_clipped = _slice_numbered_lines(
+            lines, start_line, total, max_chars=max_chars
+        )
+        if not ext_line_clipped and ext_end == total:
+            numbered, end, line_clipped = ext_numbered, ext_end, False
+            extended_from = req_end
+    if extended_from is None:
+        numbered, end, line_clipped = _slice_numbered_lines(
+            lines, start_line, req_end, max_chars=max_chars
+        )
+    ext_note = (
+        f", auto-extended to EOF from line {extended_from}"
+        if extended_from is not None
+        else ""
     )
     truncated = line_clipped or end < req_end
     trunc_flag = " [TRUNCATED]" if truncated else ""
     header = (
         f"## File: {rel} [sha:{sha8}] "
-        f"(lines {start_line}-{end} of {total}{meta}){trunc_flag}"
+        f"(lines {start_line}-{end} of {total}{meta}{ext_note}){trunc_flag}"
     )
     parts = [f"{header}\n{_code_fence(numbered, lang)}"]
     if end < req_end:
@@ -692,6 +711,7 @@ def _format_read_body(
             end_line=op.end_line,
             meta_tags=loaded.meta_tags,
             max_chars=max_chars,
+            allow_eof_extend=not bool(op.symbol),
         )
         return _OpResult(text, status)
 
@@ -854,11 +874,25 @@ def _exec_sig(
         )
     lang = _lang_for_path(target)
     meta_paren = f" ({', '.join(loaded.meta_tags)})" if loaded.meta_tags else ""
+    sig_lines = sig.splitlines()
+    truncated = bool(sig_lines) and sig_lines[-1].strip() == "# ... [truncated]"
+    if truncated:
+        header = f"## SIG: {rel} [sha:{loaded.sha8}]{meta_paren} [TRUNCATED]"
+        footer = (
+            f"> [TRUNCATED] Signatures limited to {MAX_SIG_LINES} lines. "
+            f"Use `READ: {rel}:start-end` for missing definitions."
+        )
+        status = "TRUNCATED"
+        detail = "truncated"
+    else:
+        header = f"## SIG: {rel} [sha:{loaded.sha8}]{meta_paren}"
+        footer = f"> For full implementation: `READ: {rel}`"
+        status = "OK"
+        detail = ""
     return _OpResult(
-        f"## SIG: {rel} [sha:{loaded.sha8}]{meta_paren}\n"
-        f"{_code_fence(sig, lang)}\n"
-        f"> For full implementation: `READ: {rel}`",
-        "OK",
+        f"{header}\n{_code_fence(sig, lang)}\n{footer}",
+        status,
+        detail,
         cache_key=cache_key,
     )
 
@@ -1261,9 +1295,13 @@ def _build_grep_context_lines(
         match_count += file_count
 
     if quota.omitted > 0:
-        out_lines.append(f"... (+{quota.omitted} import lines hidden)")
+        out_lines.append(f"... (+{_plural(quota.omitted, 'import line')} hidden)")
 
     return out_lines, used_context, match_count
+
+
+def _is_tests_scope(scope_arg: str | None) -> bool:
+    return scope_arg is not None and (scope_arg == "tests" or scope_arg.startswith("tests/"))
 
 
 def _resolve_grep_scope(repo_root: Path, raw_scope: str) -> tuple[str | None, str | None]:
@@ -1444,7 +1482,11 @@ def _scan_grep_output(
     return scan
 
 
-def _calc_grep_context_limits(token_budget: int | None) -> tuple[int, int]:
+def _calc_grep_context_limits(
+    token_budget: int | None,
+    *,
+    max_lines_limit: int = GREP_CONTEXT_MAX_LINES,
+) -> tuple[int, int]:
     max_chars = GREP_CONTEXT_MAX_CHARS
     if token_budget is not None:
         max_chars = min(
@@ -1452,7 +1494,7 @@ def _calc_grep_context_limits(token_budget: int | None) -> tuple[int, int]:
             max(MIN_GREP_CONTEXT_CHARS, token_budget * CHARS_PER_TOKEN_ESTIMATE),
         )
     max_lines = min(
-        GREP_CONTEXT_MAX_LINES,
+        max_lines_limit,
         max(MIN_GREP_CONTEXT_LINES, max_chars // GREP_AVG_LINE_CHARS),
     )
     return max_chars, max_lines
@@ -1478,15 +1520,22 @@ def _try_format_grep_context(
     scan: _GrepScanResult,
     ignore_pattern: str,
     token_budget: int | None,
+    *,
+    max_per_file: int = MAX_GREP_PER_FILE,
+    context_max_matches: int = GREP_CONTEXT_MAX_MATCHES,
+    context_max_lines: int = GREP_CONTEXT_MAX_LINES,
 ) -> _OpResult | None:
     if not (
-        1 <= scan.non_import_matches <= GREP_CONTEXT_MAX_MATCHES
+        1 <= scan.non_import_matches <= context_max_matches
         and 1 <= len(scan.non_import_files) <= GREP_CONTEXT_MAX_FILES
         and scan.parsed_matches == len(scan.filtered)
     ):
         return None
 
-    max_chars, max_lines = _calc_grep_context_limits(token_budget)
+    max_chars, max_lines = _calc_grep_context_limits(
+        token_budget,
+        max_lines_limit=context_max_lines,
+    )
     for cand_radius in GREP_CONTEXT_RADII:
         ctx_lines, used_ctx, match_count = _build_grep_context_lines(
             repo_root,
@@ -1496,7 +1545,7 @@ def _try_format_grep_context(
             radius=cand_radius,
             import_lines_by_file=scan.import_lines_by_file,
             max_import_only_lines=MAX_GREP_IMPORT_LINES,
-            max_per_file=MAX_GREP_PER_FILE,
+            max_per_file=max_per_file,
         )
         if not ctx_lines:
             return _OpResult(f"## GREP: {label}\nNo matches found.", "OK")
@@ -1543,6 +1592,8 @@ def _format_grouped_grep_matches(
     label: str,
     pattern: str,
     scan: _GrepScanResult,
+    *,
+    max_per_file: int = MAX_GREP_PER_FILE,
 ) -> _OpResult:
     out_lines: list[str] = []
     shown_matches = 0
@@ -1552,7 +1603,7 @@ def _format_grouped_grep_matches(
             truncated = True
             break
         remaining = MAX_GREP_RESULTS - shown_matches
-        file_limit = min(MAX_GREP_PER_FILE, remaining)
+        file_limit = min(max_per_file, remaining)
         file_entries: list[str] = []
         for raw_line in raw_lines[:file_limit]:
             parts = raw_line.split(":", 2)
@@ -1585,11 +1636,15 @@ def _format_grep_fallback(
     header_label: str,
     pattern: str,
     scan: _GrepScanResult,
+    *,
+    max_per_file: int = MAX_GREP_PER_FILE,
 ) -> _OpResult:
     if scan.parsed_matches == len(scan.filtered):
         if len(scan.filtered) > MAX_GREP_RESULTS:
             return _format_grep_summary(header_label, pattern, scan)
-        return _format_grouped_grep_matches(header_label, pattern, scan)
+        return _format_grouped_grep_matches(
+            header_label, pattern, scan, max_per_file=max_per_file
+        )
 
     shown = scan.filtered[:MAX_GREP_RESULTS]
     truncated = len(scan.filtered) > MAX_GREP_RESULTS
@@ -1630,14 +1685,28 @@ def _exec_grep(
     if not scan.filtered:
         return _OpResult(f"## GREP: {header_label}\nNo matches found.", "OK")
 
+    in_tests = _is_tests_scope(scope_arg)
+    max_per_file = TESTS_MAX_GREP_PER_FILE if in_tests else MAX_GREP_PER_FILE
+    context_max_matches = (
+        TESTS_GREP_CONTEXT_MAX_MATCHES if in_tests else GREP_CONTEXT_MAX_MATCHES
+    )
+    context_max_lines = TESTS_GREP_CONTEXT_MAX_LINES if in_tests else GREP_CONTEXT_MAX_LINES
+
     if allow_context:
         ctx_result = _try_format_grep_context(
-            repo_root, header_label, scan, ignore_pattern, token_budget
+            repo_root,
+            header_label,
+            scan,
+            ignore_pattern,
+            token_budget,
+            max_per_file=max_per_file,
+            context_max_matches=context_max_matches,
+            context_max_lines=context_max_lines,
         )
         if ctx_result is not None:
             return ctx_result
 
-    return _format_grep_fallback(header_label, op.arg, scan)
+    return _format_grep_fallback(header_label, op.arg, scan, max_per_file=max_per_file)
 
 
 def _build_python_test_cmd(

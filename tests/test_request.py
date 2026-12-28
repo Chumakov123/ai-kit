@@ -11,7 +11,9 @@ from ai_kit.commands.ctx import _strip_repomix_preamble, builtin_prompt
 from ai_kit.core.android import is_ignored_repo_path, match_repo_glob
 from ai_kit.core.contracts import (
     PROMPT_OUTPUT_MARKER,
+    REQUEST_END_MARKER,
     REQUEST_RESPONSE_MARKER,
+    REQUEST_START_MARKER,
     is_outgoing_prompt,
     is_patch_payload,
     is_request_payload,
@@ -21,14 +23,22 @@ from ai_kit.core.packer import pack_files_markdown
 from ai_kit.core.request import (
     EOF_MARKER,
     GLOB_COLLAPSE_THRESHOLD,
+    MAX_AUTO_SIG_LINES,
     MAX_GREP_LINE_LEN,
     MAX_GREP_PER_FILE,
     MAX_READ_CHARS,
+    MAX_SIG_LINES,
+    READ_EOF_EXTEND_LINES,
+    TESTS_GREP_CONTEXT_MAX_LINES,
+    TESTS_GREP_CONTEXT_MAX_MATCHES,
+    TESTS_MAX_GREP_PER_FILE,
     RequestOp,
     _build_grep_context_lines,
     _clip_first_block_to_budget,
     _count_file_lines,
     _exec_grep,
+    _format_read_range,
+    _is_tests_scope,
     execute_request_text,
     parse_request_ops,
 )
@@ -1702,7 +1712,10 @@ def test_exec_unchanged_batch_selectors_and_dedup(
     assert rc_dist == 0
     assert "UNCHANGED" not in resp_dist
     assert f"## File: src/mod.py [sha:{sha8}] (5 lines)" in resp_dist
-    assert f"## File: src/mod.py [sha:{sha8}] (lines 1-2 of 5)" in resp_dist
+    assert (
+        f"## File: src/mod.py [sha:{sha8}] "
+        "(lines 1-5 of 5, auto-extended to EOF from line 2)" in resp_dist
+    )
     assert f"## File: src/mod.py [sha:{sha8}] (lines 4-5 of 5)" in resp_dist
     assert f"## SIG: src/mod.py [sha:{sha8}]" in resp_dist
 
@@ -1832,3 +1845,330 @@ def test_exec_grep_thresholds_15_16_40_41_and_pluralization(
 
     assert "GREP: omit1_hit (9 matches, context ±2)" in sec_omit
     assert "... (+1 more match in omit1.py)" in sec_omit
+
+
+def test_exec_sig_truncated_and_literal_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_git_repo(tmp_path)
+    (repo / "big_sig.py").write_text(
+        "\n".join(f"def fn_{i}() -> int:\n    return {i}" for i in range(130)) + "\n",
+        encoding="utf-8",
+    )
+    (repo / "mid_sig.py").write_text(
+        "\n".join(f"def fn_{i}() -> int:\n    return {i}" for i in range(70)) + "\n",
+        encoding="utf-8",
+    )
+    (repo / "plain.txt").write_text("just plain text\n", encoding="utf-8")
+    (repo / "marker_mid.py").write_text("def a() -> int:\n    return 1\n", encoding="utf-8")
+    _commit_all(repo)
+
+    assert MAX_SIG_LINES == 120
+    assert MAX_AUTO_SIG_LINES == 40
+    monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
+
+    rc_trunc, resp_trunc = execute_request_text(
+        textwrap.dedent("""\
+        <<<<<<< REQUEST
+        SIG: big_sig.py
+        SIG: big_sig.py
+        >>>>>>> END
+        """),
+        repo,
+        max_tokens=20000,
+    )
+    assert rc_trunc == 0
+    big_sha = norm_sha8((repo / "big_sig.py").read_text(encoding="utf-8"))
+    assert f"## SIG: big_sig.py [sha:{big_sha}] [TRUNCATED]" in resp_trunc
+    assert f"limited to {MAX_SIG_LINES} lines" in resp_trunc
+    assert "READ: big_sig.py:start-end" in resp_trunc
+    assert "### Manifest [TRUNCATED]" in resp_trunc
+    assert "- `TRUNCATED (truncated)` — `SIG: big_sig.py`" in resp_trunc
+    assert f"## SIG: big_sig.py — UNCHANGED [sha:{big_sha}]" in resp_trunc
+
+    rc_ok, resp_ok = execute_request_text(
+        textwrap.dedent("""\
+        <<<<<<< REQUEST
+        SIG: mid_sig.py
+        SIG: plain.txt
+        >>>>>>> END
+        """),
+        repo,
+        max_tokens=20000,
+    )
+    assert rc_ok == 0
+    mid_sha = norm_sha8((repo / "mid_sig.py").read_text(encoding="utf-8"))
+    assert f"## SIG: mid_sig.py [sha:{mid_sha}]\n" in resp_ok
+    assert "[TRUNCATED]" not in resp_ok
+    assert "> For full implementation: `READ: mid_sig.py`" in resp_ok
+    assert "### Manifest [COMPLETE]" in resp_ok
+    assert "- `OK` — `SIG: mid_sig.py`" in resp_ok
+    assert "- `OK` — `SIG: plain.txt`" in resp_ok
+
+    monkeypatch.setattr(
+        "ai_kit.core.request.extract_signatures",
+        lambda _path, max_lines=None: (
+            "def first() -> int: ...\n# ... [truncated]\ndef last() -> int: ..."
+        ),
+    )
+    rc_mid, resp_mid = execute_request_text(
+        "<<<<<<< REQUEST\nSIG: marker_mid.py\n>>>>>>> END\n",
+        repo,
+        max_tokens=20000,
+    )
+    assert rc_mid == 0
+    assert "[TRUNCATED]" not in resp_mid
+    assert "### Manifest [COMPLETE]" in resp_mid
+    assert "- `OK` — `SIG: marker_mid.py`" in resp_mid
+
+
+def test_exec_read_eof_auto_extend_and_budget_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert READ_EOF_EXTEND_LINES == 25
+
+    lines_35 = [f"v_{i} = {i}" for i in range(1, 36)]
+    ext_1, st_1 = _format_read_range(
+        "a.py", "0123abcd", lines_35, "python", start_line=1, end_line=34
+    )
+    assert st_1 == "OK"
+    assert "(lines 1-35 of 35, auto-extended to EOF from line 34)" in ext_1
+
+    ext_25, st_25 = _format_read_range(
+        "a.py", "0123abcd", lines_35, "python", start_line=1, end_line=10
+    )
+    assert st_25 == "OK"
+    assert "(lines 1-35 of 35, auto-extended to EOF from line 10)" in ext_25
+
+    no_ext_eof, st_eof = _format_read_range(
+        "a.py", "0123abcd", lines_35, "python", start_line=1, end_line=35
+    )
+    assert st_eof == "OK"
+    assert "(lines 1-35 of 35)" in no_ext_eof
+    assert "auto-extended" not in no_ext_eof
+
+    no_ext_flag, st_flag = _format_read_range(
+        "a.py",
+        "0123abcd",
+        lines_35,
+        "python",
+        start_line=1,
+        end_line=10,
+        allow_eof_extend=False,
+    )
+    assert st_flag == "OK"
+    assert "(lines 1-10 of 35)" in no_ext_flag
+    assert "auto-extended" not in no_ext_flag
+
+    lines_36 = [*lines_35, "v_36 = 36"]
+    no_ext_26, st_26 = _format_read_range(
+        "a.py", "0123abcd", lines_36, "python", start_line=1, end_line=10
+    )
+    assert st_26 == "OK"
+    assert "(lines 1-10 of 36)" in no_ext_26
+    assert "auto-extended" not in no_ext_26
+
+    heavy_lines = [f"b_{i} = {i}" for i in range(1, 11)] + [
+        f"tail_{i} = '{'x' * 80}'" for i in range(11, 26)
+    ]
+    tight_txt, st_tight = _format_read_range(
+        "budget.py",
+        "0123abcd",
+        heavy_lines,
+        "python",
+        start_line=1,
+        end_line=10,
+        max_chars=300,
+    )
+    assert st_tight == "OK"
+    assert "(lines 1-10 of 25)" in tight_txt
+    assert "auto-extended" not in tight_txt
+    assert "[TRUNCATED]" not in tight_txt
+
+    repo = _init_git_repo(tmp_path)
+    (repo / "ext.py").write_text("\n".join(lines_35) + "\n", encoding="utf-8")
+    (repo / "over.py").write_text("\n".join(lines_36) + "\n", encoding="utf-8")
+    (repo / "single.py").write_text(
+        "\n".join(f"s_{i} = {i}" for i in range(1, 51)) + "\n", encoding="utf-8"
+    )
+    (repo / "budget.py").write_text("\n".join(heavy_lines) + "\n", encoding="utf-8")
+    sym_tail = "\n".join(f"y_{i} = {i}" for i in range(18))
+    sym_src = f"def head_fn() -> int:\n    return 1\n{sym_tail}\n"
+    (repo / "sym.py").write_text(sym_src, encoding="utf-8")
+    _commit_all(repo)
+
+    monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
+    req = textwrap.dedent("""\
+    <<<<<<< REQUEST
+    READ: ext.py:1-10
+    READ: over.py:1-10
+    READ: single.py:10
+    READ: sym.py::head_fn
+    >>>>>>> END
+    """)
+    rc, resp = execute_request_text(req, repo, max_tokens=20000)
+    assert rc == 0
+    assert "(lines 1-35 of 35, auto-extended to EOF from line 10)" in resp
+    assert "(lines 1-10 of 36)" in resp
+    assert "(lines 1-50 of 50, auto-extended to EOF from line 35)" in resp
+    assert "(lines 1-2 of 20)" in resp
+    assert "### Manifest [COMPLETE]" in resp
+
+    rc_budget, resp_budget = execute_request_text(
+        "<<<<<<< REQUEST\nREAD: budget.py:1-10\n>>>>>>> END\n",
+        repo,
+        max_tokens=300,
+    )
+    assert rc_budget == 0
+    assert "(lines 1-10 of 25)" in resp_budget
+    assert "auto-extended" not in resp_budget
+    assert "[TRUNCATED]" not in resp_budget
+    assert "### Manifest [COMPLETE]" in resp_budget
+    assert "- `OK` — `READ: budget.py:1-10`" in resp_budget
+
+
+def test_exec_grep_grammar_and_tests_scope_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert TESTS_MAX_GREP_PER_FILE == 20
+    assert TESTS_GREP_CONTEXT_MAX_MATCHES == 35
+    assert TESTS_GREP_CONTEXT_MAX_LINES == 200
+    assert _is_tests_scope("tests")
+    assert _is_tests_scope("tests/sub")
+    assert _is_tests_scope("tests/test_a.py")
+    assert not _is_tests_scope("tests_extra")
+    assert not _is_tests_scope("src/tests")
+    assert not _is_tests_scope("src")
+    assert not _is_tests_scope("")
+    assert not _is_tests_scope(None)
+
+    repo = _init_git_repo(tmp_path)
+    (repo / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    (repo / "tests_extra").mkdir()
+
+    (repo / "src" / "imp.py").write_text(
+        "import unique_imp_only_tok\nimport other_a\nimport other_b\n",
+        encoding="utf-8",
+    )
+
+    single_lines: list[str] = []
+    for i in range(20):
+        single_lines.append(f"single_hit_{i} = {i}")
+        single_lines.append("")
+    single_body = "\n".join(single_lines) + "\n"
+    (repo / "tests" / "test_single.py").write_text(single_body, encoding="utf-8")
+    (repo / "src" / "single.py").write_text(single_body, encoding="utf-8")
+    (repo / "tests_extra" / "single.py").write_text(single_body, encoding="utf-8")
+
+    def _spaced_body(prefix: str, count: int) -> str:
+        out: list[str] = []
+        for i in range(count):
+            out.extend([f"p_{i}_0 = 0", f"p_{i}_1 = 1", f"{prefix}({i})", f"p_{i}_2 = 2", ""])
+            out.append(f"sep_{i} = {i}")
+        return "\n".join(out) + "\n"
+
+    (repo / "tests" / "test_ctx_a.py").write_text(_spaced_body("ctx24_hit", 12), encoding="utf-8")
+    (repo / "tests" / "test_ctx_b.py").write_text(_spaced_body("ctx24_hit", 12), encoding="utf-8")
+    (repo / "src" / "ctx_a.py").write_text(_spaced_body("ctx24_hit", 12), encoding="utf-8")
+    (repo / "src" / "ctx_b.py").write_text(_spaced_body("ctx24_hit", 12), encoding="utf-8")
+
+    (repo / "tests" / "test_35_a.py").write_text(
+        "\n".join(f"hit35_tok({i})" for i in range(18)) + "\n", encoding="utf-8"
+    )
+    (repo / "tests" / "test_35_b.py").write_text(
+        "\n".join(f"hit35_tok({i})" for i in range(17)) + "\n", encoding="utf-8"
+    )
+
+    (repo / "tests" / "test_41.py").write_text(
+        "\n".join(f"hit41_tok({i})" for i in range(41)) + "\n", encoding="utf-8"
+    )
+    _commit_all(repo)
+
+    ctx_one, used_one, count_one = _build_grep_context_lines(
+        repo,
+        {"src/imp.py": [1, 2]},
+        {
+            "src/imp.py": [
+                "src/imp.py:1:import unique_imp_only_tok",
+                "src/imp.py:2:import other_a",
+            ]
+        },
+        "",
+        import_lines_by_file={"src/imp.py": {1, 2}},
+        max_import_only_lines=1,
+    )
+    assert not used_one
+    assert count_one == 2
+    assert "... (+1 import line hidden)" in ctx_one
+    assert "import lines hidden" not in "\n".join(ctx_one)
+
+    ctx_two, _used_two, count_two = _build_grep_context_lines(
+        repo,
+        {"src/imp.py": [1, 2, 3]},
+        {
+            "src/imp.py": [
+                "src/imp.py:1:import unique_imp_only_tok",
+                "src/imp.py:2:import other_a",
+                "src/imp.py:3:import other_b",
+            ]
+        },
+        "",
+        import_lines_by_file={"src/imp.py": {1, 2, 3}},
+        max_import_only_lines=1,
+    )
+    assert count_two == 3
+    assert "... (+2 import lines hidden)" in ctx_two
+
+    monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
+    req_lines = [
+        REQUEST_START_MARKER,
+        "GREP: unique_imp_only_tok",
+        "GREP: single_hit_ | tests",
+        "GREP: single_hit_ | src",
+        "GREP: single_hit_ | tests_extra",
+        "GREP: ctx24_hit | tests",
+        "GREP: ctx24_hit | src",
+        "GREP: hit35_tok | tests",
+        "GREP: hit41_tok | tests",
+        REQUEST_END_MARKER,
+    ]
+    rc, resp = execute_request_text("\n".join(req_lines) + "\n", repo, max_tokens=60000)
+    assert rc == 0
+
+    sections = resp.split("## ")
+    sec_imp = next(s for s in sections if s.startswith("GREP: unique_imp_only_tok"))
+    sec_t_single = next(s for s in sections if s.startswith("GREP: single_hit_ | tests "))
+    sec_s_single = next(s for s in sections if s.startswith("GREP: single_hit_ | src "))
+    sec_te_single = next(s for s in sections if s.startswith("GREP: single_hit_ | tests_extra "))
+    sec_t_24 = next(s for s in sections if s.startswith("GREP: ctx24_hit | tests "))
+    sec_s_24 = next(s for s in sections if s.startswith("GREP: ctx24_hit | src "))
+    sec_t_35 = next(s for s in sections if s.startswith("GREP: hit35_tok | tests "))
+    sec_t_41 = next(s for s in sections if s.startswith("GREP: hit41_tok | tests "))
+
+    assert sec_imp.startswith("GREP: unique_imp_only_tok (1 match)\n")
+
+    assert "GREP: single_hit_ | tests (20 matches, context ±2)" in sec_t_single
+    assert "single_hit_19 = 19" in sec_t_single
+    assert "... (+" not in sec_t_single
+
+    assert "GREP: single_hit_ | src (20 matches)\n" in sec_s_single
+    assert "... (+12 more matches in src/single.py)" in sec_s_single
+
+    assert "GREP: single_hit_ | tests_extra (20 matches)\n" in sec_te_single
+    assert "... (+12 more matches in tests_extra/single.py)" in sec_te_single
+
+    assert "GREP: ctx24_hit | tests (24 matches, context ±2)" in sec_t_24
+    assert "ctx24_hit(11)" in sec_t_24
+    assert "... (+" not in sec_t_24
+
+    assert "GREP: ctx24_hit | src (24 matches)\n" in sec_s_24
+    assert "... (+4 more matches in src/ctx_a.py)" in sec_s_24
+    assert "... (+4 more matches in src/ctx_b.py)" in sec_s_24
+
+    assert "GREP: hit35_tok | tests (35 matches, context ±2)" in sec_t_35
+    assert "hit35_tok(17)" in sec_t_35
+    assert "... (+" not in sec_t_35
+
+    assert "GREP: hit41_tok | tests (41 matches in 1 file, summary)" in sec_t_41

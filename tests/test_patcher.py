@@ -15,6 +15,7 @@ from ai_kit.core.contracts import (
 from ai_kit.core.git_repo import norm_sha8
 from ai_kit.core.patcher import (
     PatchFailure,
+    PatchOp,
     _format_link,
     _load_target,
     _print_diff_summary,
@@ -633,3 +634,182 @@ def test_apply_patch_text_marks_security_errors_without_hint_or_sha(
         assert errors[0].is_security is True
         assert errors[0].hint == ""
         assert errors[0].actual_sha is None
+
+
+# ---------------------------------------------------------------------------
+# Parse diagnostics in PatchFailure
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_rel", "expected_reason_part", "expected_hint_line"),
+    [
+        (
+            f"FILE: src/a.py\n{SEARCH_START_MARKER}\nold\n{CONTENT_END_MARKER}\n",
+            "src/a.py",
+            f"FILE: src/a.py (line 4): неожиданный маркер '{CONTENT_END_MARKER}' внутри SEARCH",
+            f"> 4 | {CONTENT_END_MARKER}",
+        ),
+        (
+            (
+                f"FILE: src/b.py\n{SEARCH_START_MARKER}\nold\n"
+                f"{BLOCK_SEP_MARKER}\nnew\n{CONTENT_END_MARKER}\n"
+            ),
+            "src/b.py",
+            f"ожидался '{SEARCH_END_MARKER}'",
+            f"> 6 | {CONTENT_END_MARKER}",
+        ),
+        (
+            f"WRITE: docs/note.md\n{CONTENT_START_MARKER}\nbody\n{SEARCH_END_MARKER}\n",
+            "docs/note.md",
+            f"ожидался '{CONTENT_END_MARKER}'",
+            f"> 4 | {SEARCH_END_MARKER}",
+        ),
+    ],
+)
+def test_parse_error_unexpected_marker_inside_blocks(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    payload: str,
+    expected_rel: str,
+    expected_reason_part: str,
+    expected_hint_line: str,
+):
+    errors: list[PatchFailure] = []
+    assert apply_patch_text(payload, tmp_path, out_errors=errors) == 1
+    assert len(errors) == 1
+    err = errors[0]
+    assert err.is_security is False
+    assert err.rel_path == expected_rel
+    assert "\n" not in err.reason
+    assert expected_reason_part in err.reason
+    assert expected_hint_line in err.hint
+
+    stderr = capsys.readouterr().err
+    assert f"❌ [1] {err.reason}" in stderr
+    assert err.hint in stderr
+    assert err.reason.count(expected_rel) == 1
+
+
+def test_indented_markers_inside_blocks_are_treated_as_data():
+    raw = (
+        "FILE: outer.py\n"
+        f"{SEARCH_START_MARKER}\n"
+        f"  {CONTENT_END_MARKER}\n"
+        f"    {BLOCK_SEP_MARKER}\n"
+        f"{BLOCK_SEP_MARKER}\n"
+        f"  {SEARCH_END_MARKER}\n"
+        f"{SEARCH_END_MARKER}\n"
+        "WRITE: doc.md\n"
+        f"{CONTENT_START_MARKER}\n"
+        f"  {SEARCH_END_MARKER}\n"
+        f"\t{BLOCK_SEP_MARKER}\n"
+        f"{CONTENT_END_MARKER}\n"
+    )
+    ops = parse_patch_ops(raw)
+    assert len(ops) == 2
+    assert all(op.op_type != "ERROR" for op in ops)
+    assert ops[0].search_block == f"  {CONTENT_END_MARKER}\n    {BLOCK_SEP_MARKER}"
+    assert ops[0].replace_block == f"  {SEARCH_END_MARKER}"
+    assert ops[1].replace_block == f"  {SEARCH_END_MARKER}\n\t{BLOCK_SEP_MARKER}"
+
+
+def test_parse_error_stray_marker_before_first_directive(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    payload = f"{BLOCK_SEP_MARKER}\nFILE: a.py\n"
+    errors: list[PatchFailure] = []
+    assert apply_patch_text(payload, tmp_path, out_errors=errors) == 1
+    assert len(errors) == 2
+
+    stray = errors[0]
+    assert stray.rel_path == ""
+    assert stray.reason == (
+        f"без активного FILE:/WRITE: (line 1): лишний маркер '{BLOCK_SEP_MARKER}' вне блока"
+    )
+    assert f"> 1 | {BLOCK_SEP_MARKER}" in stray.hint
+    assert "  2 | FILE: a.py" in stray.hint
+
+    stderr = capsys.readouterr().err
+    assert f"❌ [1] {stray.reason}" in stderr
+    assert stray.hint in stderr
+
+
+def test_parse_error_unclosed_block_at_eof_shows_last_non_empty_lines(tmp_path: Path):
+    (tmp_path / "ok.py").write_text("a\n", encoding="utf-8")
+    payload = (
+        _patch_block("ok.py", "a", "b")
+        + "FILE: broken.py\n"
+        + f"{SEARCH_START_MARKER}\n"
+        + "line1\n"
+        + "line2\n"
+        + "line3\n"
+        + "\n\n"
+    )
+    errors: list[PatchFailure] = []
+    assert apply_patch_text(payload, tmp_path, out_errors=errors) == 1
+    assert len(errors) == 1
+    err = errors[0]
+    assert err.rel_path == "broken.py"
+    assert err.reason == "FILE: broken.py (line 11): незакрытый SEARCH-блок"
+    assert "ok.py" not in err.hint
+    assert "line1" in err.hint
+    assert "line2" in err.hint
+    assert "> 11 | line3" in err.hint
+
+
+def test_parse_error_consecutive_directives_no_prefix_duplication(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    (tmp_path / "real.py").write_text("old\n", encoding="utf-8")
+    payload = (
+        "FILE: orphan.py\n"
+        "FILE: real.py\n"
+        f"{SEARCH_START_MARKER}\n"
+        "old\n"
+        f"{BLOCK_SEP_MARKER}\n"
+        "new\n"
+        f"{SEARCH_END_MARKER}\n"
+    )
+    errors: list[PatchFailure] = []
+    assert apply_patch_text(payload, tmp_path, out_errors=errors) == 1
+    assert len(errors) == 1
+    err = errors[0]
+    assert err.rel_path == "orphan.py"
+    assert err.reason == "FILE: orphan.py (line 2): не найден блок SEARCH/REPLACE или CONTENT"
+    assert "  1 | FILE: orphan.py" in err.hint
+    assert "> 2 | FILE: real.py" in err.hint
+    stderr = capsys.readouterr().err
+    assert f"❌ [1] {err.reason}" in stderr
+    assert err.reason.count("FILE: orphan.py") == 1
+
+
+def test_parse_error_crlf_and_long_line_truncation(tmp_path: Path):
+    long_line = "x" * 160
+    payload = (
+        "FILE: crlf.py\r\n"
+        f"{SEARCH_START_MARKER}\r\n"
+        f"{long_line}\r\n"
+        f"{CONTENT_END_MARKER}\r\n"
+    )
+    errors: list[PatchFailure] = []
+    assert apply_patch_text(payload, tmp_path, out_errors=errors) == 1
+    assert len(errors) == 1
+    err = errors[0]
+    assert err.rel_path == "crlf.py"
+    assert "(line 4)" in err.reason
+    assert "\r" not in err.hint
+    hint_lines = err.hint.splitlines()
+    assert len(hint_lines) == 2
+    assert hint_lines[0].endswith("...")
+    # Prefix "  3 | " is 6 chars; truncated line itself is 120 chars.
+    assert len(hint_lines[0].split(" | ", 1)[1]) == 120
+    assert hint_lines[1] == f"> 4 | {CONTENT_END_MARKER}"
+
+
+def test_parse_op_backward_compat_and_empty_input():
+    op = PatchOp("ERROR", "FILE", "x.py", None, "", "", error="custom error")
+    assert op.line_no == 0
+    assert op.hint == ""
+    assert parse_patch_ops("") == []
+    assert parse_patch_ops("   \r\n\t ") == []

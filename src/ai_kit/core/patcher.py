@@ -33,6 +33,8 @@ DIRECTIVE_LINE_RE = re.compile(r"^(FILE|WRITE|NEW_FILE):\s*(.+?)[ \t]*$")
 HEADING_FILE_RE = re.compile(r"^#{1,4}\s*`?([^\s`]+\.[a-zA-Z0-9]+)`?[ \t]*$")
 SHA_SUFFIX_RE = re.compile(r"\s+\[sha:([0-9a-fA-F]{7,64})\]\s*$")
 MAX_PATCH_FILE_BYTES = 10 * 1024 * 1024
+_MAX_PARSE_SNIPPET_LINE_LEN = 120
+_EOF_SNIPPET_NON_EMPTY_LINES = 3
 
 
 @dataclass(slots=True)
@@ -44,6 +46,8 @@ class PatchOp:
     search_block: str
     replace_block: str
     error: str = ""
+    line_no: int = 0
+    hint: str = ""
 
 
 @dataclass(slots=True)
@@ -79,6 +83,69 @@ class PatchFailure:
 SnapshotWriter = Callable[[Path, list[tuple[Path, Path, FileState, bytes]]], Path]
 
 
+def _truncate_snippet_line(line: str, max_len: int = _MAX_PARSE_SNIPPET_LINE_LEN) -> str:
+    if len(line) <= max_len:
+        return line
+    return line[: max_len - 3] + "..."
+
+
+def _last_non_empty_line_no(source_lines: list[str], start_line: int = 1) -> int:
+    start_idx = max(0, start_line - 1)
+    for idx in range(len(source_lines) - 1, start_idx - 1, -1):
+        if source_lines[idx].strip():
+            return idx + 1
+    for idx in range(len(source_lines) - 1, -1, -1):
+        if source_lines[idx].strip():
+            return idx + 1
+    return 0
+
+
+def _format_parse_snippet(
+    source_lines: list[str],
+    line_no: int,
+    *,
+    eof: bool = False,
+    block_start_line: int = 1,
+) -> str:
+    if not source_lines:
+        return ""
+    if eof:
+        start_idx = max(0, block_start_line - 1)
+        non_empty = [
+            idx + 1
+            for idx in range(start_idx, len(source_lines))
+            if source_lines[idx].strip()
+        ]
+        if not non_empty:
+            non_empty = [
+                idx + 1 for idx, line in enumerate(source_lines) if line.strip()
+            ]
+        if not non_empty:
+            return ""
+        selected = non_empty[-_EOF_SNIPPET_NON_EMPTY_LINES:]
+        width = len(str(selected[-1]))
+        marker_line = selected[-1]
+        return "\n".join(
+            f"{'>' if n == marker_line else ' '} {n:>{width}} | "
+            f"{_truncate_snippet_line(source_lines[n - 1])}"
+            for n in selected
+        )
+
+    total = len(source_lines)
+    if line_no < 1 or line_no > total:
+        return ""
+    if total > 1 and source_lines[-1] == "" and line_no < total:
+        total -= 1
+    start = max(1, line_no - 1)
+    end = min(total, line_no + 1)
+    width = len(str(end))
+    return "\n".join(
+        f"{'>' if n == line_no else ' '} {n:>{width}} | "
+        f"{_truncate_snippet_line(source_lines[n - 1])}"
+        for n in range(start, end + 1)
+    )
+
+
 @dataclass(slots=True)
 class _ParseCtx:
     ops: list[PatchOp]
@@ -90,6 +157,9 @@ class _ParseCtx:
     search_lines: list[str] | None = None
     replace_lines: list[str] | None = None
     content_lines: list[str] | None = None
+    source_lines: list[str] | None = None
+    cur_line_no: int = 0
+    block_start_line: int = 0
 
     def __post_init__(self) -> None:
         if self.search_lines is None:
@@ -98,8 +168,23 @@ class _ParseCtx:
             self.replace_lines = []
         if self.content_lines is None:
             self.content_lines = []
+        if self.source_lines is None:
+            self.source_lines = []
 
-    def emit_error(self, reason: str = "") -> None:
+    def emit_error(self, reason: str = "", *, eof: bool = False) -> None:
+        assert self.source_lines is not None
+        if eof:
+            line_no = _last_non_empty_line_no(self.source_lines, self.block_start_line)
+            if line_no == 0:
+                line_no = self.cur_line_no or len(self.source_lines)
+        else:
+            line_no = self.cur_line_no
+        hint = _format_parse_snippet(
+            self.source_lines,
+            line_no,
+            eof=eof,
+            block_start_line=self.block_start_line,
+        )
         self.ops.append(
             PatchOp(
                 "ERROR",
@@ -109,6 +194,8 @@ class _ParseCtx:
                 "",
                 "",
                 error=reason,
+                line_no=line_no,
+                hint=hint,
             )
         )
 
@@ -183,11 +270,13 @@ def _handle_idle_line(ctx: _ParseCtx, line: str, stripped: str) -> None:
     if stripped == SEARCH_START_MARKER:
         ctx.pending_directive = False
         ctx.search_lines = []
+        ctx.block_start_line = ctx.cur_line_no
         ctx.state = "IN_SEARCH"
         return
     if stripped == CONTENT_START_MARKER:
         ctx.pending_directive = False
         ctx.content_lines = []
+        ctx.block_start_line = ctx.cur_line_no
         ctx.state = "IN_CONTENT"
         return
     if stripped in (BLOCK_SEP_MARKER, SEARCH_END_MARKER, CONTENT_END_MARKER):
@@ -202,6 +291,7 @@ def _handle_idle_line(ctx: _ParseCtx, line: str, stripped: str) -> None:
         ctx.cur_kind = dm.group(1)
         ctx.cur_file, ctx.cur_sha = _parse_directive_target(dm.group(2))
         ctx.pending_directive = True
+        ctx.block_start_line = ctx.cur_line_no
         return
 
     hm = HEADING_FILE_RE.match(line)
@@ -212,6 +302,7 @@ def _handle_idle_line(ctx: _ParseCtx, line: str, stripped: str) -> None:
         ctx.cur_file = hm.group(1).strip("`").strip()
         ctx.cur_sha = None
         ctx.pending_directive = False
+        ctx.block_start_line = ctx.cur_line_no
 
 
 def _handle_search_line(ctx: _ParseCtx, line: str, stripped: str) -> None:
@@ -222,9 +313,11 @@ def _handle_search_line(ctx: _ParseCtx, line: str, stripped: str) -> None:
     elif stripped == SEARCH_START_MARKER:
         ctx.emit_error("незакрытый SEARCH-блок перед новым SEARCH")
         ctx.search_lines = []
+        ctx.block_start_line = ctx.cur_line_no
     elif stripped == CONTENT_START_MARKER:
         ctx.emit_error("незакрытый SEARCH-блок перед CONTENT")
         ctx.content_lines = []
+        ctx.block_start_line = ctx.cur_line_no
         ctx.state = "IN_CONTENT"
     elif stripped == SEARCH_END_MARKER:
         ctx.emit_error(
@@ -255,23 +348,35 @@ def _handle_replace_line(ctx: _ParseCtx, line: str, stripped: str) -> None:
         ctx.replace_lines = []
         ctx.state = "IDLE"
     elif stripped == BLOCK_SEP_MARKER:
-        ctx.emit_error(f"лишний разделитель '{BLOCK_SEP_MARKER}' внутри REPLACE-блока")
+        ctx.emit_error(
+            f"лишний разделитель '{BLOCK_SEP_MARKER}' внутри REPLACE-блока "
+            f"(ожидался '{SEARCH_END_MARKER}')"
+        )
         ctx.search_lines = []
         ctx.replace_lines = []
         ctx.state = "IDLE"
     elif stripped == SEARCH_START_MARKER:
-        ctx.emit_error("незакрытый REPLACE-блок перед новым SEARCH")
+        ctx.emit_error(
+            f"незакрытый REPLACE-блок перед новым SEARCH (ожидался '{SEARCH_END_MARKER}')"
+        )
         ctx.search_lines = []
         ctx.replace_lines = []
+        ctx.block_start_line = ctx.cur_line_no
         ctx.state = "IN_SEARCH"
     elif stripped == CONTENT_START_MARKER:
-        ctx.emit_error("незакрытый REPLACE-блок перед CONTENT")
+        ctx.emit_error(
+            f"незакрытый REPLACE-блок перед CONTENT (ожидался '{SEARCH_END_MARKER}')"
+        )
         ctx.search_lines = []
         ctx.replace_lines = []
         ctx.content_lines = []
+        ctx.block_start_line = ctx.cur_line_no
         ctx.state = "IN_CONTENT"
     elif stripped == CONTENT_END_MARKER:
-        ctx.emit_error(f"неожиданный маркер '{CONTENT_END_MARKER}' внутри REPLACE-блока")
+        ctx.emit_error(
+            f"неожиданный маркер '{CONTENT_END_MARKER}' внутри REPLACE-блока "
+            f"(ожидался '{SEARCH_END_MARKER}')"
+        )
         ctx.search_lines = []
         ctx.replace_lines = []
         ctx.state = "IDLE"
@@ -295,19 +400,31 @@ def _handle_content_line(ctx: _ParseCtx, line: str, stripped: str) -> None:
         ctx.content_lines = []
         ctx.state = "IDLE"
     elif stripped == CONTENT_START_MARKER:
-        ctx.emit_error("незакрытый CONTENT-блок перед новым CONTENT")
+        ctx.emit_error(
+            f"незакрытый CONTENT-блок перед новым CONTENT (ожидался '{CONTENT_END_MARKER}')"
+        )
         ctx.content_lines = []
+        ctx.block_start_line = ctx.cur_line_no
     elif stripped == SEARCH_START_MARKER:
-        ctx.emit_error("незакрытый CONTENT-блок перед SEARCH")
+        ctx.emit_error(
+            f"незакрытый CONTENT-блок перед SEARCH (ожидался '{CONTENT_END_MARKER}')"
+        )
         ctx.content_lines = []
         ctx.search_lines = []
+        ctx.block_start_line = ctx.cur_line_no
         ctx.state = "IN_SEARCH"
     elif stripped == BLOCK_SEP_MARKER:
-        ctx.emit_error(f"лишний разделитель '{BLOCK_SEP_MARKER}' внутри CONTENT-блока")
+        ctx.emit_error(
+            f"лишний разделитель '{BLOCK_SEP_MARKER}' внутри CONTENT-блока "
+            f"(ожидался '{CONTENT_END_MARKER}')"
+        )
         ctx.content_lines = []
         ctx.state = "IDLE"
     elif stripped == SEARCH_END_MARKER:
-        ctx.emit_error(f"неожиданный маркер '{SEARCH_END_MARKER}' внутри CONTENT-блока")
+        ctx.emit_error(
+            f"неожиданный маркер '{SEARCH_END_MARKER}' внутри CONTENT-блока "
+            f"(ожидался '{CONTENT_END_MARKER}')"
+        )
         ctx.content_lines = []
         ctx.state = "IDLE"
     else:
@@ -324,13 +441,13 @@ _STATE_HANDLERS: dict[str, Callable[[_ParseCtx, str, str], None]] = {
 
 def _finalize_parse_state(ctx: _ParseCtx) -> None:
     if ctx.state == "IN_SEARCH":
-        ctx.emit_error("незакрытый SEARCH-блок")
+        ctx.emit_error("незакрытый SEARCH-блок", eof=True)
     elif ctx.state == "IN_REPLACE":
-        ctx.emit_error("незакрытый REPLACE-блок")
+        ctx.emit_error("незакрытый REPLACE-блок", eof=True)
     elif ctx.state == "IN_CONTENT":
-        ctx.emit_error("незакрытый CONTENT-блок")
+        ctx.emit_error("незакрытый CONTENT-блок", eof=True)
     elif ctx.pending_directive:
-        ctx.emit_error()
+        ctx.emit_error(eof=True)
 
 
 def parse_patch_ops(text: str) -> list[PatchOp]:
@@ -338,8 +455,10 @@ def parse_patch_ops(text: str) -> list[PatchOp]:
     if not normalized.strip():
         return []
 
-    ctx = _ParseCtx(ops=[])
-    for line in normalized.split("\n"):
+    source_lines = normalized.split("\n")
+    ctx = _ParseCtx(ops=[], source_lines=source_lines)
+    for line_no, line in enumerate(source_lines, 1):
+        ctx.cur_line_no = line_no
         _STATE_HANDLERS[ctx.state](ctx, line, line.rstrip(" \t"))
     _finalize_parse_state(ctx)
     return ctx.ops
@@ -514,13 +633,14 @@ def _record_early_error(
 
 
 def _print_op_parse_error(idx: int, op: PatchOp) -> str:
-    if op.error:
-        target_label = f"{op.directive}: {op.rel_path}" if op.rel_path else op.directive
-        print(f"❌ [{idx}] {target_label}: {op.error}", file=sys.stderr)
-        return op.error
-    msg = f"После {op.directive}: {op.rel_path or ''} не найден блок SEARCH/REPLACE или CONTENT"
-    print(f"❌ [{idx}] {msg}", file=sys.stderr)
-    return msg
+    detail = op.error or "не найден блок SEARCH/REPLACE или CONTENT"
+    prefix = f"{op.directive}: {op.rel_path}" if op.rel_path else "без активного FILE:/WRITE:"
+    location = f" (line {op.line_no})" if op.line_no > 0 else ""
+    reason = f"{prefix}{location}: {detail}"
+    print(f"❌ [{idx}] {reason}", file=sys.stderr)
+    if op.hint:
+        print(op.hint, file=sys.stderr)
+    return reason
 
 
 def _resolve_op_target(ctx: _ApplyCtx, idx: int, op: PatchOp) -> tuple[Path, Path] | None:
@@ -840,7 +960,7 @@ def _apply_patch_op(
 def _process_op(ctx: _ApplyCtx, idx: int, op: PatchOp) -> None:
     if op.op_type == "ERROR":
         reason = _print_op_parse_error(idx, op)
-        _record_error(ctx, idx, op.rel_path, reason, is_security=False)
+        _record_error(ctx, idx, op.rel_path, reason, is_security=False, hint=op.hint)
         ctx.failed += 1
         return
 

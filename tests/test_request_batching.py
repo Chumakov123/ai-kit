@@ -268,7 +268,10 @@ def test_batched_request_combines_all_ops_in_single_round(
     assert "## GLOB: src/**/*.py" in resp
     assert "## SIG: src/lib.py" in resp
     assert "## GREP: def calc | src/" in resp
-    assert f"## File: src/lib.py [sha:{norm_sha8(lib_text)}] (lines 1-2 of 5)" in resp
+    assert (
+        f"## File: src/lib.py [sha:{norm_sha8(lib_text)}] "
+        "(lines 1-5 of 5, auto-extended to EOF from line 2)" in resp
+    )
     assert "## TEST: tests/test_lib.py — OK" in resp
     assert "Продолжение:" not in resp
     assert "### Manifest [COMPLETE]" in resp
