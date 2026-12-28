@@ -151,7 +151,7 @@ def test_parse_patch_ops_directives_inside_blocks_are_data():
         ),
         (
             f"FILE: a.py\n{SEARCH_START_MARKER}\nold\n"
-            f"{BLOCK_SEP_MARKER}\nnew\n{CONTENT_END_MARKER}\n"
+            f"{BLOCK_SEP_MARKER}\nnew\n{CONTENT_END_MARKER}\ntrailing text\n"
         ),
         (
             f"WRITE: a.py\n{CONTENT_START_MARKER}\nbody\n"
@@ -653,7 +653,7 @@ def test_apply_patch_text_marks_security_errors_without_hint_or_sha(
         (
             (
                 f"FILE: src/b.py\n{SEARCH_START_MARKER}\nold\n"
-                f"{BLOCK_SEP_MARKER}\nnew\n{CONTENT_END_MARKER}\n"
+                f"{BLOCK_SEP_MARKER}\nnew\n{CONTENT_END_MARKER}\nextra prose\n"
             ),
             "src/b.py",
             f"ожидался '{SEARCH_END_MARKER}'",
@@ -813,3 +813,163 @@ def test_parse_op_backward_compat_and_empty_input():
     assert op.hint == ""
     assert parse_patch_ops("") == []
     assert parse_patch_ops("   \r\n\t ") == []
+
+
+# ---------------------------------------------------------------------------
+# Soft fallback for unindented CONTENT_END_MARKER inside IN_REPLACE
+# ---------------------------------------------------------------------------
+
+
+def test_replace_content_end_fallback_before_eof_and_applies(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    target = tmp_path / "src" / "app.py"
+    target.parent.mkdir(parents=True)
+    target.write_text("value = 1\n", encoding="utf-8")
+
+    payload = (
+        "FILE: src/app.py\n"
+        f"{SEARCH_START_MARKER}\n"
+        "value = 1\n"
+        f"{BLOCK_SEP_MARKER}\n"
+        "value = 2\n"
+        f"{CONTENT_END_MARKER}\n\n"
+    )
+    assert apply_patch_text(payload, tmp_path) == 0
+    assert target.read_text(encoding="utf-8") == "value = 2\n"
+
+    stderr = capsys.readouterr().err
+    assert "src/app.py" in stderr
+    assert "line 6" in stderr
+    assert CONTENT_END_MARKER in stderr
+    assert SEARCH_END_MARKER in stderr
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        "FILE: b.py",
+        "WRITE: b.py",
+        "NEW_FILE: b.py",
+        "## `src/b.py`",
+    ],
+)
+def test_replace_content_end_fallback_before_next_directive_or_heading(
+    capsys: pytest.CaptureFixture[str], boundary: str
+):
+    next_block = (
+        f"{CONTENT_START_MARKER}\nbody\n{CONTENT_END_MARKER}\n"
+        if boundary.startswith(("WRITE:", "NEW_FILE:"))
+        else f"{SEARCH_START_MARKER}\nx\n{BLOCK_SEP_MARKER}\ny\n{SEARCH_END_MARKER}\n"
+    )
+    payload = (
+        "FILE: a.py\n"
+        f"{SEARCH_START_MARKER}\n"
+        "old\n"
+        f"{BLOCK_SEP_MARKER}\n"
+        "new\n"
+        f"{CONTENT_END_MARKER}\n"
+        "\n"
+        f"{boundary}\n"
+        f"{next_block}"
+    )
+    ops = parse_patch_ops(payload)
+    assert len(ops) == 2
+    assert ops[0].op_type == "PATCH"
+    assert ops[0].rel_path == "a.py"
+    assert ops[0].search_block == "old"
+    assert ops[0].replace_block == "new"
+    assert ops[1].op_type in ("PATCH", "WRITE")
+
+    stderr = capsys.readouterr().err
+    assert "a.py" in stderr
+    assert "line 6" in stderr
+
+
+@pytest.mark.parametrize("fence", ["```", "````  ", "~~~", "~~~~\t"])
+def test_replace_content_end_fallback_before_closing_fence(
+    capsys: pytest.CaptureFixture[str], fence: str
+):
+    payload = (
+        "FILE: a.py\n"
+        f"{SEARCH_START_MARKER}\n"
+        "old\n"
+        f"{BLOCK_SEP_MARKER}\n"
+        "new\n"
+        f"{CONTENT_END_MARKER}\n"
+        "\n"
+        f"{fence}\n"
+    )
+    ops = parse_patch_ops(payload)
+    assert len(ops) == 1
+    assert ops[0].op_type == "PATCH"
+    assert ops[0].replace_block == "new"
+
+    stderr = capsys.readouterr().err
+    assert "a.py" in stderr
+    assert "line 6" in stderr
+
+
+def test_replace_content_end_fallback_crlf_and_trailing_ws(
+    capsys: pytest.CaptureFixture[str],
+):
+    payload = (
+        "FILE: crlf.py\r\n"
+        f"{SEARCH_START_MARKER}\r\n"
+        "old\r\n"
+        f"{BLOCK_SEP_MARKER}\r\n"
+        "new\r\n"
+        f"{CONTENT_END_MARKER}  \t\r\n"
+    )
+    ops = parse_patch_ops(payload)
+    assert len(ops) == 1
+    assert ops[0].op_type == "PATCH"
+    assert ops[0].rel_path == "crlf.py"
+    assert ops[0].replace_block == "new"
+
+    stderr = capsys.readouterr().err
+    assert "crlf.py" in stderr
+    assert "line 6" in stderr
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        "arbitrary trailing text\n",
+        "```python\n",
+        f"{SEARCH_START_MARKER}\nx\n{BLOCK_SEP_MARKER}\ny\n{SEARCH_END_MARKER}\n",
+    ],
+)
+def test_replace_content_end_non_boundary_emits_error(after: str):
+    payload = (
+        "FILE: a.py\n"
+        f"{SEARCH_START_MARKER}\n"
+        "old\n"
+        f"{BLOCK_SEP_MARKER}\n"
+        "new\n"
+        f"{CONTENT_END_MARKER}\n"
+        f"{after}"
+    )
+    ops = parse_patch_ops(payload)
+    assert ops[0].op_type == "ERROR"
+    assert ops[0].rel_path == "a.py"
+    assert all(op.op_type != "PATCH" or op.search_block != "old" for op in ops)
+
+
+def test_indented_content_end_inside_replace_is_literal(
+    capsys: pytest.CaptureFixture[str],
+):
+    payload = (
+        "FILE: doc.md\n"
+        f"{SEARCH_START_MARKER}\n"
+        "placeholder\n"
+        f"{BLOCK_SEP_MARKER}\n"
+        f"  {CONTENT_END_MARKER}\n"
+        f"\t{CONTENT_END_MARKER}\n"
+        f"{SEARCH_END_MARKER}\n"
+    )
+    ops = parse_patch_ops(payload)
+    assert len(ops) == 1
+    assert ops[0].op_type == "PATCH"
+    assert ops[0].replace_block == f"  {CONTENT_END_MARKER}\n\t{CONTENT_END_MARKER}"
+    assert capsys.readouterr().err == ""

@@ -1248,3 +1248,205 @@ def test_handle_watch_verify_step_done_runs_next_step_ctx_or_full_gate_auto_diff
     assert ctx_calls == [tmp_path]
     assert ctx_done.last_hash == watcher_mod._hash_text("next-ctx-1")
     assert notes[-1] == ("ai-apply ⚠️", "Шаг выполнен, но ai-ctx code завершился (2)")
+
+
+def test_two_tier_verify_includes_completed_step_tests_and_skips_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    outside = tmp_path / "outside.py"
+    outside.write_text("x = 1\n", encoding="utf-8")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    pytest_bin, ruff_bin = _make_py_project(repo)
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    for name in ("prev_mod", "curr_mod", "future_mod", "old_orphan"):
+        (repo / "src" / f"{name}.py").write_text("x = 1\n", encoding="utf-8")
+    for name in ("prev_mod", "curr_mod", "future_mod", "direct"):
+        (repo / "tests" / f"test_{name}.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+    (repo / "README.md").write_text("# Doc\n", encoding="utf-8")
+
+    _write_plan(
+        repo,
+        "# Task\n"
+        "- [x] Шаг 1 (`src/prev_mod.py`, `src/old_orphan.py`, `README.md`)\n"
+        "  - Дополнительно: `tests/test_direct.py`, `src/deleted.py`, `../outside.py`\n"
+        "- [x] Шаг 2 (`src/prev_mod.py`, `src/curr_mod.py`, `tests/test_curr_mod.py`)\n"
+        "- [ ] Шаг 3 (`src/curr_mod.py`)\n"
+        "- [ ] Шаг 4 (`src/future_mod.py`)\n",
+    )
+
+    snap_curr = _write_snapshot_manifest(repo, "snap_curr", ["src/curr_mod.py"])
+    ran: list[list[str]] = []
+    testmon_enabled = {"on": False}
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        ran.append(cmd)
+        if cmd == [str(pytest_bin), "--help"]:
+            out = "  --testmon" if testmon_enabled["on"] else "usage: pytest [-q]"
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout=out)
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    assert watcher_mod.run_verify(repo, None, undo_snapshot=snap_curr) == 0
+    assert ran == [
+        [str(pytest_bin), "--help"],
+        [str(ruff_bin), "check", "--fix", "src/curr_mod.py"],
+        [
+            str(pytest_bin),
+            "-q",
+            "--tb=short",
+            "tests/test_curr_mod.py",
+            "tests/test_direct.py",
+            "tests/test_prev_mod.py",
+        ],
+        [str(ruff_bin), "check", "src/curr_mod.py"],
+    ]
+
+    ran.clear()
+    testmon_enabled["on"] = True
+    assert watcher_mod.run_verify(repo, None, undo_snapshot=snap_curr) == 0
+    assert ran == [
+        [str(pytest_bin), "--help"],
+        [str(ruff_bin), "check", "--fix", "src/curr_mod.py"],
+        [str(pytest_bin), "-q", "--tb=short", "--testmon"],
+        [str(ruff_bin), "check", "src/curr_mod.py"],
+    ]
+
+
+def test_watch_verify_failure_counter_stop_signal_and_resets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pytest_bin, _ruff_bin = _make_py_project(tmp_path)
+    (tmp_path / "src").mkdir()
+    mod_file = tmp_path / "src" / "mod.py"
+    mod_file.write_text("x = 1\n", encoding="utf-8")
+    snap = _write_snapshot_manifest(tmp_path, "snap_fail", ["src/mod.py"])
+
+    pytest_rc = {"code": 1}
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if cmd == [str(pytest_bin), "--help"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="-q")
+        if cmd[:3] == [str(pytest_bin), "-q", "--tb=short"]:
+            out = "FAILED tests/test_mod.py::test_x" if pytest_rc["code"] else "1 passed"
+            return subprocess.CompletedProcess(cmd, returncode=pytest_rc["code"], stdout=out)
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="")
+
+    clip_state = {"text": "init"}
+    notes: list[tuple[str, str]] = []
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(watcher_mod, "read_clipboard", lambda: clip_state["text"])
+    monkeypatch.setattr(
+        watcher_mod, "write_clipboard", lambda t: clip_state.__setitem__("text", t) or True
+    )
+    monkeypatch.setattr(watcher_mod, "notify_user", lambda t, m: notes.append((t, m)))
+
+    _write_plan(tmp_path, "# Task\n- [ ] Шаг 1\n- [ ] Шаг 2\n")
+    args = apply_mod.build_parser().parse_args(["--watch", "--verify", "--no-done"])
+    ctx = watcher_mod._WatchCtx(
+        repo_root=tmp_path,
+        args=args,
+        verify_cmd=None,
+        max_req_tokens=16000,
+        auto_diff_mode="",
+        auto_diff_runner=None,
+        last_hash="init",
+    )
+
+    # 1st failure: no stop signal yet
+    watcher_mod._handle_watch_verify(ctx, _write_block("src/mod.py", "x = 2"), snap)
+    assert ctx.verify_fail_step_key == "1:Шаг 1"
+    assert ctx.verify_fail_count == 1
+    assert "СТОП-СИГНАЛ" not in clip_state["text"]
+    assert notes[-1] == ("ai-apply ⚠️", "Патч применён, но проверка упала — лог в буфере")
+
+    # Patch reject before --verify must not increment failure counter
+    bad_patch = (
+        f"FILE: src/mod.py\n{SEARCH_START_MARKER}\nmissing\n"
+        f"{BLOCK_SEP_MARKER}\nnew\n{SEARCH_END_MARKER}\n"
+    )
+    watcher_mod._handle_watch_patch(ctx, bad_patch)
+    assert ctx.verify_fail_count == 1
+
+    # 2nd failure (SyntaxError): increments counter and adds stop signal
+    mod_file.write_text("def broken(:\n", encoding="utf-8")
+    watcher_mod._handle_watch_verify(ctx, _write_block("src/mod.py", "def broken(:"), snap)
+    assert ctx.verify_fail_count == 2
+    assert "СТОП-СИГНАЛ" in clip_state["text"]
+    assert "попытка 2" in clip_state["text"]
+    assert "REQUEST" in clip_state["text"]
+    assert "попытка 2" in notes[-1][1]
+    assert not is_patch_payload(clip_state["text"])
+    assert not is_request_payload(clip_state["text"])
+
+    # 3rd failure: stop signal remains with incremented attempt number
+    mod_file.write_text("x = 3\n", encoding="utf-8")
+    watcher_mod._handle_watch_verify(ctx, _write_block("src/mod.py", "x = 3"), snap)
+    assert ctx.verify_fail_count == 3
+    assert "СТОП-СИГНАЛ" in clip_state["text"]
+    assert "попытка 3" in clip_state["text"]
+    assert "попытка 3" in notes[-1][1]
+
+    # Switching active step resets failure counter
+    _write_plan(tmp_path, "# Task\n- [x] Шаг 1\n- [ ] Шаг 2\n")
+    watcher_mod._handle_watch_verify(ctx, _write_block("src/mod.py", "x = 4"), snap)
+    assert ctx.verify_fail_step_key == "2:Шаг 2"
+    assert ctx.verify_fail_count == 1
+    assert "СТОП-СИГНАЛ" not in clip_state["text"]
+    assert notes[-1] == ("ai-apply ⚠️", "Патч применён, но проверка упала — лог в буфере")
+
+    # Passing verify resets counter back to 0
+    pytest_rc["code"] = 0
+    watcher_mod._handle_watch_verify(ctx, _write_block("src/mod.py", "x = 5"), snap)
+    assert ctx.verify_fail_count == 0
+
+    # Failure after pass starts at attempt 1 again
+    pytest_rc["code"] = 1
+    watcher_mod._handle_watch_verify(ctx, _write_block("src/mod.py", "x = 6"), snap)
+    assert ctx.verify_fail_count == 1
+    assert "СТОП-СИГНАЛ" not in clip_state["text"]
+
+    # Without plan uses "<no-plan>" key and still triggers stop signal on 2nd failure
+    (tmp_path / ".ai" / "current-task.md").unlink()
+    watcher_mod._handle_watch_verify(ctx, _write_block("src/mod.py", "x = 7"), snap)
+    assert ctx.verify_fail_step_key == "<no-plan>"
+    assert ctx.verify_fail_count == 1
+    assert "СТОП-СИГНАЛ" not in clip_state["text"]
+
+    watcher_mod._handle_watch_verify(ctx, _write_block("src/mod.py", "x = 8"), snap)
+    assert ctx.verify_fail_count == 2
+    assert "СТОП-СИГНАЛ" in clip_state["text"]
+    assert "попытка 2" in clip_state["text"]
+
+
+def test_verify_attempt_backward_compatibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    captured: list[str] = []
+    monkeypatch.setattr(watcher_mod, "write_clipboard", lambda t: captured.append(t) or True)
+
+    watcher_mod._send_verify_feedback("pytest", 1, "boom", tmp_path, None)
+    assert "СТОП-СИГНАЛ" not in captured[-1]
+
+    watcher_mod._send_verify_feedback("pytest", 1, "boom", tmp_path, None, verify_attempt=2)
+    assert "СТОП-СИГНАЛ" in captured[-1]
+    assert "попытка 2" in captured[-1]
+
+    def legacy_invoker(
+        repo_root: Path,
+        verify_cmd: str | None,
+        *,
+        allow_autofix: bool = True,
+        undo_snapshot: Path | None = None,
+        full_verify: bool = False,
+    ) -> int:
+        return 0
+
+    assert watcher_mod._invoke_verify_with_gate(
+        tmp_path,
+        None,
+        verify_attempt=2,
+        invoker=legacy_invoker,
+    ) == (0, True)

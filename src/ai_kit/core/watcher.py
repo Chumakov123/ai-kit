@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import os
 import re
 import shutil
@@ -34,6 +35,7 @@ from ai_kit.core.request import execute_request_text
 from ai_kit.core.task_plan import (
     MAP_FILE_REL,
     TASK_FILE_REL,
+    extract_step_paths,
     load_task_plan,
     mark_plan_step_done,
 )
@@ -51,6 +53,7 @@ from ai_kit.core.verify_output import (
 _MAX_VERIFY_ERROR_LINES = 75
 _MAX_REJECT_ERROR_LINES = 60
 _MAX_FAST_VERIFY_FILES = 3
+_MAX_VERIFY_FAILURES_STOP = 2
 _PYTEST_EXIT_NO_TESTS = 5
 _WATCH_CONFIRM_TIMEOUT_SEC = 10
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -113,6 +116,8 @@ class _WatchCtx:
     last_hash: str
     full_verify: bool = False
     next_step_ctx_runner: NextStepCtxRunner | None = None
+    verify_fail_step_key: str = ""
+    verify_fail_count: int = 0
 
 
 def _hash_text(s: str) -> str:
@@ -174,13 +179,31 @@ def _send_patch_reject_feedback(errors: list[PatchFailure]) -> bool:
 
 
 def _send_verify_feedback(
-    cmd_label: str, returncode: int, short_err: str, repo_root: Path, undo_snapshot: Path | None
+    cmd_label: str,
+    returncode: int,
+    short_err: str,
+    repo_root: Path,
+    undo_snapshot: Path | None,
+    *,
+    verify_attempt: int = 0,
 ) -> None:
     fence = fence_for_text(short_err)
     sha_lines = _snapshot_sha_lines(repo_root, undo_snapshot)
-    sha_section = "Актуальные [sha:] затронутых файлов:\n" + "\n".join(sha_lines) + "\n" if sha_lines else ""
+    sha_section = (
+        "Актуальные [sha:] затронутых файлов:\n" + "\n".join(sha_lines) + "\n"
+        if sha_lines
+        else ""
+    )
+    stop_section = (
+        f"🛑 СТОП-СИГНАЛ (попытка {verify_attempt} подряд без успеха): "
+        "не делай слепые правки — перепроверь корневую причину ошибки "
+        "и при нехватке контекста запроси нужные файлы через REQUEST.\n"
+        if verify_attempt >= _MAX_VERIFY_FAILURES_STOP
+        else ""
+    )
     feedback = (
         f"После применения патча проверка `{cmd_label}` упала (exit {returncode}).\n"
+        f"{stop_section}"
         f"{sha_section}"
         "Исправь причину и верни ТОЛЬКО блоки FILE/SEARCH/REPLACE (или WRITE) "
         "внутри блока ```text (или ````text, если внутри есть ```):\n"
@@ -230,6 +253,35 @@ def _collect_fast_test_targets(repo_root: Path, changed_py: list[str]) -> tuple[
         paired_all.extend(paired_for_file)
     targets = list(dict.fromkeys([*changed_tests, *paired_all]))
     return targets, bool(targets)
+
+
+def _collect_completed_step_test_targets(repo_root: Path) -> list[str]:
+    plan = load_task_plan(repo_root)
+    if plan is None or not plan.has_checklist:
+        return []
+    test_files: list[str] = []
+    module_files: list[str] = []
+    for step in plan.steps:
+        if not step.checked:
+            continue
+        for rel in extract_step_paths(f"{step.title}\n{step.body}", repo_root).existing:
+            if PurePosixPath(rel.replace("\\", "/")).suffix.casefold() != ".py":
+                continue
+            if _is_python_test_path(rel):
+                test_files.append(rel)
+            else:
+                module_files.append(rel)
+    unique_modules = list(dict.fromkeys(module_files))
+    paired = (
+        [
+            cand
+            for cand in collect_paired_tests(repo_root, unique_modules)
+            if PurePosixPath(cand.replace("\\", "/")).suffix.casefold() == ".py"
+        ]
+        if unique_modules
+        else []
+    )
+    return list(dict.fromkeys([*test_files, *paired]))
 
 
 def _has_pytest_testmon(repo_root: Path, pytest_exe: str | None) -> bool:
@@ -434,6 +486,8 @@ def _select_verify_commands(
         if not has_targets:
             print("🔎 Режим verify: full (нет парных тестов).")
             return full_commands, will_run_pytest, ruff_exe, False
+        completed_targets = _collect_completed_step_test_targets(repo_root)
+        test_targets = list(dict.fromkeys([*test_targets, *completed_targets]))
     mode_detail = "pytest --testmon" if use_testmon else f"tests: {' '.join(test_targets)}"
     print(f"⚡ Режим verify: fast (промежуточный шаг, {mode_detail}).")
     fast_commands, fast_pytest, fast_ruff = _build_fast_verify_commands(
@@ -467,7 +521,11 @@ def _clean_verify_output(text: str) -> str:
 
 
 def _check_syntax_before_pytest(
-    repo_root: Path, changed_py: list[str], undo_snapshot: Path | None
+    repo_root: Path,
+    changed_py: list[str],
+    undo_snapshot: Path | None,
+    *,
+    verify_attempt: int = 0,
 ) -> bool:
     syntax_errors = check_python_syntax(repo_root, changed_py)
     if not syntax_errors:
@@ -476,7 +534,14 @@ def _check_syntax_before_pytest(
     print("❌ SyntaxError перед запуском pytest:", file=sys.stderr)
     print(short_err, file=sys.stderr)
     write_last_test_log(repo_root, f"=== ast.parse (exit 1) ===\n{short_err}")
-    _send_verify_feedback("ast.parse", 1, short_err, repo_root, undo_snapshot)
+    _send_verify_feedback(
+        "ast.parse",
+        1,
+        short_err,
+        repo_root,
+        undo_snapshot,
+        verify_attempt=verify_attempt,
+    )
     return False
 
 
@@ -664,6 +729,7 @@ def _run_verify_detail(
     allow_autofix: bool = True,
     undo_snapshot: Path | None = None,
     full_verify: bool = False,
+    verify_attempt: int = 0,
 ) -> tuple[int, bool]:
     if (
         undo_snapshot is not None
@@ -683,7 +749,10 @@ def _run_verify_detail(
         changed_py=changed_py,
     )
     if (will_run_pytest or is_fast) and changed_py and not _check_syntax_before_pytest(
-        repo_root, changed_py, undo_snapshot
+        repo_root,
+        changed_py,
+        undo_snapshot,
+        verify_attempt=verify_attempt,
     ):
         return 1, False
     _maybe_run_ruff_autofix(
@@ -720,7 +789,14 @@ def _run_verify_detail(
     print(f"❌ Verify упал (exit {first_rc}):", file=sys.stderr)
     if short_err:
         print(short_err, file=sys.stderr)
-    _send_verify_feedback(failed_label, first_rc, short_err, repo_root, undo_snapshot)
+    _send_verify_feedback(
+        failed_label,
+        first_rc,
+        short_err,
+        repo_root,
+        undo_snapshot,
+        verify_attempt=verify_attempt,
+    )
     return first_rc, False
 
 
@@ -731,6 +807,7 @@ def run_verify(
     allow_autofix: bool = True,
     undo_snapshot: Path | None = None,
     full_verify: bool = False,
+    verify_attempt: int = 0,
 ) -> int:
     global _LAST_VERIFY_FULL_GATE
     rc, is_full_gate = _run_verify_detail(
@@ -739,6 +816,7 @@ def run_verify(
         allow_autofix=allow_autofix,
         undo_snapshot=undo_snapshot,
         full_verify=full_verify,
+        verify_attempt=verify_attempt,
     )
     _LAST_VERIFY_FULL_GATE = is_full_gate
     return rc
@@ -754,6 +832,7 @@ def _invoke_verify(
     allow_autofix: bool = True,
     undo_snapshot: Path | None = None,
     full_verify: bool = False,
+    verify_attempt: int = 0,
 ) -> int:
     if run_verify is _REAL_RUN_VERIFY:
         return run_verify(
@@ -762,6 +841,7 @@ def _invoke_verify(
             allow_autofix=allow_autofix,
             undo_snapshot=undo_snapshot,
             full_verify=full_verify,
+            verify_attempt=verify_attempt,
         )
     return run_verify(repo_root, verify_cmd)
 
@@ -791,6 +871,23 @@ def _infer_full_verify_gate(
     return escalate
 
 
+def _accepts_kwarg(fn: Callable[..., object], name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+
+
+def _current_verify_step_key(repo_root: Path) -> str:
+    plan = load_task_plan(repo_root)
+    if plan is not None and plan.has_checklist and plan.active_step is not None:
+        return f"{plan.active_step.index}:{plan.active_step.title}"
+    return "<no-plan>"
+
+
 def _invoke_verify_with_gate(
     repo_root: Path,
     verify_cmd: str | None,
@@ -798,19 +895,30 @@ def _invoke_verify_with_gate(
     allow_autofix: bool = True,
     undo_snapshot: Path | None = None,
     full_verify: bool = False,
+    verify_attempt: int = 0,
     invoker: Callable[..., int] | None = None,
 ) -> tuple[int, bool]:
     global _LAST_VERIFY_FULL_GATE
     _LAST_VERIFY_FULL_GATE = None
     verify_fn = _invoke_verify if invoker is None else invoker
     try:
-        rc = verify_fn(
-            repo_root,
-            verify_cmd,
-            allow_autofix=allow_autofix,
-            undo_snapshot=undo_snapshot,
-            full_verify=full_verify,
-        )
+        if _accepts_kwarg(verify_fn, "verify_attempt"):
+            rc = verify_fn(
+                repo_root,
+                verify_cmd,
+                allow_autofix=allow_autofix,
+                undo_snapshot=undo_snapshot,
+                full_verify=full_verify,
+                verify_attempt=verify_attempt,
+            )
+        else:
+            rc = verify_fn(
+                repo_root,
+                verify_cmd,
+                allow_autofix=allow_autofix,
+                undo_snapshot=undo_snapshot,
+                full_verify=full_verify,
+            )
         gate = _LAST_VERIFY_FULL_GATE
     finally:
         _LAST_VERIFY_FULL_GATE = None
@@ -1045,6 +1153,11 @@ def _handle_watch_verify(
     *,
     full_verify: bool | None = None,
 ) -> None:
+    step_key = _current_verify_step_key(ctx.repo_root)
+    if step_key != ctx.verify_fail_step_key:
+        ctx.verify_fail_step_key = step_key
+        ctx.verify_fail_count = 0
+    next_attempt = ctx.verify_fail_count + 1
     effective_full = (
         ctx.full_verify or bool(getattr(ctx.args, "full_verify", False))
         if full_verify is None
@@ -1055,11 +1168,19 @@ def _handle_watch_verify(
         ctx.verify_cmd,
         undo_snapshot=undo_snapshot,
         full_verify=effective_full,
+        verify_attempt=next_attempt,
     )
     if verify_rc != 0:
+        ctx.verify_fail_count = next_attempt
         ctx.last_hash = _hash_text(read_clipboard())
-        notify_user("ai-apply ⚠️", "Патч применён, но проверка упала — лог в буфере")
+        notify_msg = (
+            f"Проверка упала (попытка {next_attempt} подряд) — стоп-сигнал и лог в буфере"
+            if next_attempt >= _MAX_VERIFY_FAILURES_STOP
+            else "Патч применён, но проверка упала — лог в буфере"
+        )
+        notify_user("ai-apply ⚠️", notify_msg)
         return
+    ctx.verify_fail_count = 0
     has_next_step = bool(
         _maybe_handle_step_done(
             ctx.repo_root,

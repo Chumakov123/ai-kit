@@ -11,7 +11,12 @@ from pathlib import Path
 from typing import Literal
 
 from ai_kit.core.android import get_repomix_ignores, is_ignored_repo_path
-from ai_kit.core.cli_io import emit_output, estimate_tokens, pick_with_fzf
+from ai_kit.core.cli_io import (
+    emit_output,
+    estimate_tokens,
+    pick_with_fzf,
+    should_use_stdout,
+)
 from ai_kit.core.clipboard import write_clipboard
 from ai_kit.core.config import load_config, read_current_task
 from ai_kit.core.contracts import (
@@ -34,7 +39,12 @@ from ai_kit.core.git_repo import (
     run_git,
     walk_repo_files,
 )
-from ai_kit.core.kotlin_compress import compress_kotlin_markdown_sections
+from ai_kit.core.kotlin_compress import (
+    _FILE_HEADER_RE,
+    _OPEN_FENCE_RE,
+    _is_closing_fence,
+    compress_kotlin_markdown_sections,
+)
 from ai_kit.core.packer import pack_files_markdown
 from ai_kit.core.py_compress import compress_python_markdown_sections
 from ai_kit.core.secrets import check_secrets
@@ -1477,6 +1487,82 @@ def _assemble_output(
     return "\n\n".join(s for s in raw_sections if s)
 
 
+@dataclass(slots=True)
+class _SectionScanState:
+    sections: list[tuple[str, int]] = field(default_factory=list)
+    current_path: str | None = None
+    current_chars: int = 0
+    fence_char: str = ""
+    fence_len: int = 0
+
+    def flush(self) -> None:
+        if self.current_path is not None:
+            self.sections.append((self.current_path, self.current_chars))
+            self.current_path = None
+            self.current_chars = 0
+
+    def add_chars(self, count: int) -> None:
+        if self.current_path is not None:
+            self.current_chars += count
+
+    def step(self, raw_line: str) -> None:
+        line = raw_line.rstrip("\r\n")
+        if self.fence_char:
+            self.add_chars(len(raw_line))
+            if _is_closing_fence(line, self.fence_char, self.fence_len):
+                self.fence_char = ""
+                self.fence_len = 0
+            return
+        header_m = _FILE_HEADER_RE.match(line)
+        if header_m is not None:
+            self.flush()
+            self.current_path = header_m.group(1)
+            self.current_chars = len(raw_line)
+            return
+        if line.startswith("# "):
+            self.flush()
+            return
+        self.add_chars(len(raw_line))
+        fence_m = _OPEN_FENCE_RE.match(line)
+        if fence_m is not None:
+            fence = fence_m.group(1)
+            self.fence_char = fence[0]
+            self.fence_len = len(fence)
+
+
+def _extract_packed_file_sections(packed: str) -> list[tuple[str, int]]:
+    """Extract (path, char_count) pairs for `## File:` sections outside code fences."""
+    if not packed:
+        return []
+    state = _SectionScanState()
+    for raw_line in packed.splitlines(keepends=True):
+        state.step(raw_line)
+    state.flush()
+    return state.sections
+
+
+def _format_top_files_stderr(packed: str, total_chars: int, limit: int = 3) -> str:
+    """Format top packed files by token estimate and share of total output chars."""
+    if not packed or total_chars <= 0 or limit <= 0:
+        return ""
+    sections = _extract_packed_file_sections(packed)
+    if not sections:
+        return ""
+
+    totals: dict[str, int] = {}
+    for path, chars in sections:
+        totals[path] = totals.get(path, 0) + chars
+
+    top = sorted(totals.items(), key=lambda item: item[1], reverse=True)[:limit]
+    parts: list[str] = []
+    for path, chars in top:
+        tokens = estimate_tokens("x" * chars)
+        tok_str = f"~{tokens / 1000:.1f}k tok" if tokens >= 1000 else f"~{tokens} tok"
+        pct = round(chars * 100 / total_chars)
+        parts.append(f"{path} {tok_str} ({pct}%)")
+    return f"ℹ️  Крупнейшие файлы: {', '.join(parts)}"
+
+
 def _format_summary_line(
     mode: str,
     *,
@@ -1577,6 +1663,10 @@ def _emit_packed_context(
         output_len=len(output),
     )
     large_hint = f"Совет: 'ai-ctx {req.mode} --compress' или 'ai-ctx --tree <путь>'."
+    if (args.clipboard and not args.stdout) or not should_use_stdout(args.stdout):
+        top_files_line = _format_top_files_stderr(packed, len(output))
+        if top_files_line:
+            print(top_files_line, file=sys.stderr)
     if args.clipboard and not args.stdout:
         return _emit_to_clipboard(
             output,

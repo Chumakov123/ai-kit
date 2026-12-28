@@ -9,6 +9,8 @@ import pytest
 from ai_kit.commands.ctx import (
     MAP_WRITE_EXAMPLE,
     _extract_logs_count,
+    _extract_packed_file_sections,
+    _format_top_files_stderr,
     build_parser,
     builtin_prompt,
     main,
@@ -1030,3 +1032,140 @@ def test_ctx_clipboard_flag_forces_clipboard_and_falls_back_to_stdout(
     cap_stdout = capsys.readouterr()
     assert copied == []
     assert "## File: app.py" in cap_stdout.out
+
+
+def test_extract_packed_file_sections_and_format_top_files_stderr() -> None:
+    assert _extract_packed_file_sections("") == []
+    assert _format_top_files_stderr("", 500) == ""
+    assert _format_top_files_stderr("# Files\njust text\n", 500) == ""
+    assert _format_top_files_stderr("## File: a.py\npass\n", 0) == ""
+
+    packed = (
+        "# Directory Structure\n"
+        "```\n"
+        "a.py\n"
+        "```\n"
+        "# Files\n"
+        "## File: small.py\n"
+        "```python\n"
+        "x = 1\n"
+        "```\n"
+        "## File: medium.py\n"
+        "~~~markdown\n"
+        "## File: fake_inside_tilde.py\n"
+        "# Fake top heading\n"
+        f"{'m' * 600}\n"
+        "~~~\n"
+        "## File: huge.py\n"
+        "````kotlin\n"
+        "```kotlin\n"
+        "## File: fake_inside_backticks.py\n"
+        "```\n"
+        f"{'h' * 12600}\n"
+        "````\n"
+        "# Git Diff\n"
+        "diff --git a/small.py b/small.py\n"
+        + "d" * 5000
+        + "\n"
+        "## File: tiny.py\n"
+        "```python\n"
+        "z = 0\n"
+        "```\n"
+    ).replace("\n", "\r\n")
+
+    sections = _extract_packed_file_sections(packed)
+    assert [name for name, _ in sections] == ["small.py", "medium.py", "huge.py", "tiny.py"]
+    chars_by_name = dict(sections)
+    assert chars_by_name["huge.py"] < 13000
+    assert "fake_inside_tilde.py" not in chars_by_name
+    assert "fake_inside_backticks.py" not in chars_by_name
+
+    # Total output includes extra prompt/metadata so percentages sum to < 100%.
+    total_output_chars = len(packed) + 10000
+    line = _format_top_files_stderr(packed, total_output_chars)
+    assert line.startswith("ℹ️  Крупнейшие файлы: ")
+    entries = line.removeprefix("ℹ️  Крупнейшие файлы: ").split(", ")
+    assert len(entries) == 3
+    assert entries[0].startswith("huge.py ~4.2k tok (")
+    assert entries[1].startswith("medium.py ~")
+    assert entries[2].startswith("small.py ~")
+    assert "tiny.py" not in line
+
+    # Case with 1-2 files works without padding to 3.
+    two_files = "## File: one.py\n```python\n" + ("a" * 300) + "\n```\n## File: two.py\npass\n"
+    line_two = _format_top_files_stderr(two_files, len(two_files) * 2)
+    assert line_two.count("tok") == 2
+    assert line_two.index("one.py") < line_two.index("two.py")
+
+
+def test_ctx_top_files_stderr_on_clipboard_tty_and_silent_on_stdout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _init_git(tmp_path)
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nrequires-python=">=3.11"\n', encoding="utf-8"
+    )
+    (tmp_path / "small.py").write_text("S = 1\n", encoding="utf-8")
+    (tmp_path / "large.py").write_text("L = '" + ("x" * 3600) + "'\n", encoding="utf-8")
+    (tmp_path / "mid.py").write_text("M = '" + ("y" * 600) + "'\n", encoding="utf-8")
+    (tmp_path / "tiny.py").write_text("T = 0\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], check=True, cwd=tmp_path, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], check=True, cwd=tmp_path, capture_output=True)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("AI_AGENT", raising=False)
+    monkeypatch.setattr("ai_kit.commands.ctx.sys.stdin", io.StringIO(""))
+    monkeypatch.setattr("ai_kit.commands.ctx.sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("ai_kit.commands.ctx.sys.stdout.isatty", lambda: True)
+    monkeypatch.setattr("ai_kit.commands.ctx.write_clipboard", lambda _text: True)
+
+    # 1. Fallback packer + interactive TTY -> prints top-3 to stderr.
+    monkeypatch.setattr("ai_kit.commands.ctx.shutil.which", lambda _n: None)
+    assert main(["code", "small.py", "large.py", "mid.py", "tiny.py"]) == 0
+    cap_fb = capsys.readouterr()
+    assert "Крупнейшие файлы:" in cap_fb.err
+    assert "large.py ~1.2k tok (" in cap_fb.err
+    assert "mid.py ~" in cap_fb.err
+    assert "tiny.py" not in cap_fb.err
+    # Percentage is computed from len(output), which is strictly smaller than 100%.
+    assert "(100%)" not in cap_fb.err
+
+    # 2. --stdout -> silent about top files on stderr.
+    assert main(["--stdout", "code", "small.py", "large.py", "mid.py", "tiny.py"]) == 0
+    cap_stdout = capsys.readouterr()
+    assert "Крупнейшие файлы:" not in cap_stdout.err
+
+    # 3. Repomix + --clipboard (even when AI_AGENT=1) -> prints top-3 to stderr.
+    monkeypatch.setenv("AI_AGENT", "1")
+    monkeypatch.setattr(
+        "ai_kit.commands.ctx.shutil.which",
+        lambda n: "/usr/bin/repomix" if n == "repomix" else None,
+    )
+    real_run = subprocess.run
+    repomix_payload = [
+        "# Files\n"
+        "## File: large.py\n```python\n" + ("x" * 3600) + "\n```\n"
+        "## File: mid.py\n```python\n" + ("y" * 600) + "\n```\n"
+    ]
+
+    def fake_repomix(cmd, **kwargs):
+        if cmd and cmd[0] == "/usr/bin/repomix":
+            return subprocess.CompletedProcess(
+                args=cmd, returncode=0, stdout=repomix_payload[0], stderr=""
+            )
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr("ai_kit.commands.ctx.subprocess.run", fake_repomix)
+    assert main(["code", "--clipboard", "large.py", "mid.py"]) == 0
+    cap_rm = capsys.readouterr()
+    assert "Крупнейшие файлы:" in cap_rm.err
+    assert "large.py ~1.2k tok (" in cap_rm.err
+    assert "mid.py ~" in cap_rm.err
+
+    # 4. Empty / no `## File:` sections in repomix output -> silent on stderr.
+    repomix_payload[0] = "Summary without file sections\n"
+    assert main(["code", "--clipboard", "large.py"]) == 0
+    cap_empty = capsys.readouterr()
+    assert "Крупнейшие файлы:" not in cap_empty.err

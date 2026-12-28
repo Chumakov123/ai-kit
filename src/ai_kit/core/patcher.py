@@ -32,6 +32,7 @@ from ai_kit.core.verify_output import format_search_miss_hint
 DIRECTIVE_LINE_RE = re.compile(r"^(FILE|WRITE|NEW_FILE):\s*(.+?)[ \t]*$")
 HEADING_FILE_RE = re.compile(r"^#{1,4}\s*`?([^\s`]+\.[a-zA-Z0-9]+)`?[ \t]*$")
 SHA_SUFFIX_RE = re.compile(r"\s+\[sha:([0-9a-fA-F]{7,64})\]\s*$")
+_CLOSING_FENCE_RE = re.compile(r"^(?:`{3,}|~{3,})[ \t]*$")
 MAX_PATCH_FILE_BYTES = 10 * 1024 * 1024
 _MAX_PARSE_SNIPPET_LINE_LEN = 120
 _EOF_SNIPPET_NON_EMPTY_LINES = 3
@@ -331,22 +332,52 @@ def _handle_search_line(ctx: _ParseCtx, line: str, stripped: str) -> None:
         ctx.search_lines.append(line)
 
 
+def _is_replace_end_boundary(ctx: _ParseCtx) -> bool:
+    assert ctx.source_lines is not None
+    for next_line in ctx.source_lines[ctx.cur_line_no :]:
+        if not next_line.strip():
+            continue
+        return bool(
+            DIRECTIVE_LINE_RE.match(next_line)
+            or HEADING_FILE_RE.match(next_line)
+            or _CLOSING_FENCE_RE.match(next_line)
+        )
+    return True
+
+
+def _finalize_replace_op(ctx: _ParseCtx, *, fallback: bool = False) -> None:
+    assert ctx.search_lines is not None and ctx.replace_lines is not None
+    if fallback:
+        target_label = (
+            f"{ctx.cur_kind or 'FILE'}: {ctx.cur_file}"
+            if ctx.cur_file
+            else "без активного FILE:/WRITE:"
+        )
+        print(
+            f"⚠️  {target_label} (line {ctx.cur_line_no}): "
+            f"REPLACE-блок закрыт маркером '{CONTENT_END_MARKER}' "
+            f"вместо '{SEARCH_END_MARKER}' — применён мягкий фолбэк.",
+            file=sys.stderr,
+        )
+    ctx.ops.append(
+        PatchOp(
+            "PATCH",
+            ctx.cur_kind or "FILE",
+            ctx.cur_file,
+            ctx.cur_sha,
+            "\n".join(ctx.search_lines),
+            "\n".join(ctx.replace_lines),
+        )
+    )
+    ctx.search_lines = []
+    ctx.replace_lines = []
+    ctx.state = "IDLE"
+
+
 def _handle_replace_line(ctx: _ParseCtx, line: str, stripped: str) -> None:
     assert ctx.search_lines is not None and ctx.replace_lines is not None
     if stripped == SEARCH_END_MARKER:
-        ctx.ops.append(
-            PatchOp(
-                "PATCH",
-                ctx.cur_kind or "FILE",
-                ctx.cur_file,
-                ctx.cur_sha,
-                "\n".join(ctx.search_lines),
-                "\n".join(ctx.replace_lines),
-            )
-        )
-        ctx.search_lines = []
-        ctx.replace_lines = []
-        ctx.state = "IDLE"
+        _finalize_replace_op(ctx)
     elif stripped == BLOCK_SEP_MARKER:
         ctx.emit_error(
             f"лишний разделитель '{BLOCK_SEP_MARKER}' внутри REPLACE-блока "
@@ -373,6 +404,9 @@ def _handle_replace_line(ctx: _ParseCtx, line: str, stripped: str) -> None:
         ctx.block_start_line = ctx.cur_line_no
         ctx.state = "IN_CONTENT"
     elif stripped == CONTENT_END_MARKER:
+        if _is_replace_end_boundary(ctx):
+            _finalize_replace_op(ctx, fallback=True)
+            return
         ctx.emit_error(
             f"неожиданный маркер '{CONTENT_END_MARKER}' внутри REPLACE-блока "
             f"(ожидался '{SEARCH_END_MARKER}')"
