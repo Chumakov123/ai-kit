@@ -30,15 +30,14 @@ def _commit_all(repo: Path) -> None:
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
 
 
-def test_protocol_request_instructions_require_batching_sig_first_and_sha_skip() -> None:
+def test_protocol_request_instructions_require_batching_sig_first_and_unchanged_skip() -> None:
     lowered = PROTOCOL_REQUEST_INSTRUCTIONS.lower()
     assert "batch" in lowered
     assert "one `request` block" in lowered
     assert "`sig`" in lowered
     assert "`sig`/`grep` first" in lowered
-    assert "[sha:]" in lowered
-    assert "do not re-read files" in lowered
-    assert "newly written files" in lowered
+    assert "unchanged files" in lowered
+    assert "newly written files" not in lowered
 
     prompt = f"{PROMPT_OUTPUT_MARKER}\n\n{PROTOCOL_REQUEST_INSTRUCTIONS}\n"
     assert is_outgoing_prompt(prompt)

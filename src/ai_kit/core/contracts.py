@@ -20,7 +20,7 @@ WATCH_IGNORE_MARKERS = (
 PATCH_BLOCK_INSTRUCTIONS = """\
 FILE: path/from/repo/root [sha:xxxxxxxx]
 <<<<<<< SEARCH
-exact unique snippet of existing code
+exact unique snippet
 =======
 new code
 >>>>>>> REPLACE"""
@@ -34,28 +34,16 @@ full contents of the new file
 
 PROTOCOL_REQUEST_INSTRUCTIONS = """\
 If context is missing, do not guess:
-- Check for explicit scope contradictions first; clarify them with the user in Russian before
-  issuing `REQUEST`.
-- Batch independent `GLOB`/`GREP`/`SIG`/`READ`/`TEST` calls in one `REQUEST` block inside
-  ```text (or ````text if the block contains ```).
-- Inspect structure and symbols via `SIG`/`GREP` first, then fetch targeted `READ` ranges.
-- Do not re-read files with an unchanged `[sha:]` (including newly written files).
-
-Tool selection:
-| Tool | Purpose | Syntax |
-| --- | --- | --- |
-| `GLOB` | List paths and line counts | `GLOB: pattern_or_dir` |
-| `GREP` | Search regex/text, optional dir/file scope | `GREP: regex` (or scoped) |
-| `SIG` | Inspect AST signatures and `[sha:]` | `SIG: path` |
-| `READ` | Read file, range, `:line`, or `.py` `::Symbol` | `READ: path[:start-end]` |
-| `TEST` | Run tests or `ruff` (`--allow-test`) | `TEST: target` (`all`, `ruff`, path) |
+- Clarify explicit scope contradictions in Russian before issuing `REQUEST`.
+- Batch independent calls in one `REQUEST` block; inspect via `SIG`/`GREP` first, then
+  targeted `READ` ranges, and do not re-read unchanged files.
 
 <<<<<<< REQUEST
 GLOB: pattern_or_dir
 GREP: regex [| path]
 SIG: path/to/file
 READ: path/to/file[:start-end|:line|::Symbol]
-TEST: path_or_target
+TEST: all|ruff|path
 >>>>>>> END"""
 
 SEARCH_START_MARKER = "<<<<<<< SEARCH"

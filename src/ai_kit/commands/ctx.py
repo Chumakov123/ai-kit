@@ -23,7 +23,10 @@ from ai_kit.core.contracts import (
     PATCH_BLOCK_INSTRUCTIONS,
     PROMPT_OUTPUT_MARKER,
     PROTOCOL_REQUEST_INSTRUCTIONS,
+    REQUEST_END_MARKER,
+    REQUEST_START_MARKER,
     WRITE_BLOCK_INSTRUCTIONS,
+    normalize_newlines,
 )
 from ai_kit.core.ctx_builder import (
     build_project_meta,
@@ -110,8 +113,8 @@ PLAN_WRITE_EXAMPLE = "\n".join([
     "## Steps (vertical slices)",
     "- [ ] Шаг 1: <атомарное изменение, 1–3 файла суммарно, включая затрагиваемые тесты> (`путь/к/файлу`, `key_symbol`)",
     "  - Что изменить и как проверить (тест/критерий готовности).",
-    "- [ ] Шаг 2: <следующий срез, 1–3 файла суммарно, включая затрагиваемые тесты> (`путь/к/другому_файлу`, `other_symbol`)",
-    "  - Что изменить и как проверить.",
+    "- [ ] Шаг 2: <следующий срез> (`путь/к/другому_файлу`, `other_symbol`)",
+    "  - ...",
     ">>>>>>> " + "END",
 ])
 
@@ -170,15 +173,9 @@ def _render_map_prompt(architect: str, *, fast: bool) -> str:
             PROMPT_OUTPUT_MARKER,
             _REPLY_IN_RUSSIAN_RULE,
             "- Do not write code or patches.",
-            (
-                "- Cite exact file paths and class/function names. "
-                "Do not guess anything absent from context."
-            ),
+            "- Cite exact file paths and class/function names.",
             "- Do not ask questions.",
-            (
-                "- Immediately output only a concise factual map inside one ```text block "
-                "(or ````text if it contains ```) using this format:"
-            ),
+            "- Immediately output only a concise factual map in one ```text block:",
             MAP_WRITE_EXAMPLE,
             "",
             PROTOCOL_REQUEST_INSTRUCTIONS,
@@ -194,14 +191,8 @@ def _render_map_prompt(architect: str, *, fast: bool) -> str:
         "  2. Data flow and state management.",
         "  3. Key contracts, links, and dependencies.",
         "  4. Constraints, hidden risks, or non-obvious places (where to look to change X).",
-        (
-            "- Cite exact file paths and class/function names. "
-            "Do not guess anything absent from context."
-        ),
-        (
-            '- When the user replies with "save", output only a concise factual map '
-            "inside one ```text block (or ````text if it contains ```) using this format:"
-        ),
+        "- Cite exact file paths and class/function names.",
+        '- When the user replies with "save", output only a concise factual map in one ```text block:',
         MAP_WRITE_EXAMPLE,
         "",
         PROTOCOL_REQUEST_INSTRUCTIONS,
@@ -218,7 +209,7 @@ def _render_plan_prompt(architect: str, plan_edges: str, *, fast: bool) -> str:
             "- Do not write production code or patches in this step.",
             "- Do not read full files under `tests/` during planning; use `SIG` or `GREP` if test layout matters.",
             "- Do not ask questions; assume reasonable defaults for obvious details.",
-            "- Immediately output only a concise spec and atomic checklist steps (1–3 files per step total, including affected tests, explicit file paths, and key symbols in each step title/body) inside one ```text block (or ````text if it contains ```) using this format:",
+            "- Immediately output only a concise spec and atomic checklist steps (1–3 files per step total, including affected tests, explicit file paths, and key symbols) in one ```text block:",
             PLAN_WRITE_EXAMPLE,
             "",
             PROTOCOL_REQUEST_INSTRUCTIONS,
@@ -232,7 +223,7 @@ def _render_plan_prompt(architect: str, plan_edges: str, *, fast: bool) -> str:
         "- Do not read full files under `tests/` during planning; use `SIG` or `GREP` if test layout matters.",
         "- Briefly list key facts about the current code (only what is visible in context).",
         f"- Propose reasonable defaults (considering: {plan_edges}). Ask up to 3 questions only for genuine ambiguity; if everything is clear, write 'Если дефолты ок — ответь save'.",
-        '- When the user replies with "save", output only a concise spec and atomic checklist steps (1–3 files per step total, including affected tests, explicit file paths, and key symbols in each step title/body) inside one ```text block (or ````text if it contains ```) using this format:',
+        '- When the user replies with "save", output only a concise spec and atomic checklist steps (1–3 files per step total, including affected tests, explicit file paths, and key symbols) in one ```text block:',
         PLAN_WRITE_EXAMPLE,
         "",
         PROTOCOL_REQUEST_INSTRUCTIONS,
@@ -260,24 +251,20 @@ def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = Fals
             _REPLY_IN_RUSSIAN_RULE,
             "- Do not rewrite whole files unnecessarily; follow the repository's style and architecture.",
             f"- {code_checks}",
-            "- Output only edits (no long preamble) strictly inside one ```text markdown block (or ````text if the patch contains ```):",
+            "- Output only edits (no long preamble) in one ```text block:",
             "  - For editing existing files (copy [sha:...] only if shown in metadata):",
             PATCH_BLOCK_INSTRUCTIONS,
             "  - For creating new files:",
             WRITE_BLOCK_INSTRUCTIONS,
             "",
             PROTOCOL_REQUEST_INSTRUCTIONS,
-            "",
-            "Key constraints: one active step only, do not read or edit unrelated files, reuse existing helpers from context, reply with one edit block or one REQUEST block; respond to the user in Russian.",
         ])
 
     if mode == "test":
         write_test_ex = WRITE_BLOCK_INSTRUCTIONS.replace("path/from/repo/root", test_sample_path).replace(
             "full contents of the new file", "full contents of the test file"
         )
-        patch_test_ex = PATCH_BLOCK_INSTRUCTIONS.replace("path/from/repo/root", test_sample_path).replace(
-            "exact unique snippet of existing code", "exact unique snippet"
-        )
+        patch_test_ex = PATCH_BLOCK_INSTRUCTIONS.replace("path/from/repo/root", test_sample_path)
         return "\n".join([
             f"{developer} Write reliable unit tests for the target code, strictly matching the style, frameworks, and conventions of neighboring tests in context.",
             "",
@@ -285,7 +272,7 @@ def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = Fals
             _REPLY_IN_RUSSIAN_RULE,
             "- Verify real behavior: happy path, edge cases, errors, and state transitions. Do not write tautological tests just for coverage.",
             "- Do not modify production code unless explicitly asked.",
-            "- Output only test files inside one ```text markdown block (or ````text if the code contains ```):",
+            "- Output only test files in one ```text block:",
             "  - For a new test file:",
             write_test_ex,
             "  - For updating an existing test:",
@@ -305,7 +292,7 @@ def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = Fals
         "- Focus:",
         *audit_focus,
         "- Format: #N [CRITICAL|HIGH|MEDIUM] path:symbol + failure scenario and brief fix.",
-        '- Do not write patches until asked with "fix ..." (then output only FILE:/SEARCH/REPLACE inside one ```text block, or ````text if it contains ```).',
+        '- Do not write patches until asked with "fix ..." (then output only FILE:/SEARCH/REPLACE in one ```text block).',
         "",
         PROTOCOL_REQUEST_INSTRUCTIONS,
     ])
@@ -391,6 +378,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Force copying output to clipboard even when stdout is not a TTY",
     )
     p.add_argument("--max-tokens", type=int, default=None, help="Warn if output exceeds N estimated tokens")
+    p.add_argument(
+        "--overhead-report",
+        action="store_true",
+        help="Show prompt/protocol token overhead breakdown (standalone or with mode)",
+    )
     p.add_argument("targets", nargs="*", help="[map|plan|code|test|audit] [paths...]")
     return p
 
@@ -528,7 +520,7 @@ def _parse_run_request(argv: list[str] | None) -> _RunRequest | int:
         return _handle_init_prompts(stack)
 
     mode, paths = _extract_mode_and_paths(args.targets)
-    if not args.tree and not mode:
+    if not args.tree and not mode and not (args.overhead_report and not paths):
         print(
             "❌ Укажите режим: map | plan | code | test | audit (или --tree / --init-prompts).",
             file=sys.stderr,
@@ -1563,6 +1555,147 @@ def _format_top_files_stderr(packed: str, total_chars: int, limit: int = 3) -> s
     return f"ℹ️  Крупнейшие файлы: {', '.join(parts)}"
 
 
+@dataclass(frozen=True, slots=True)
+class _PromptOverhead:
+    intro: int
+    output_rules: int
+    patch_write: int
+    request_proto: int
+    total: int
+
+
+_PATCH_WRITE_BLOCK_RE = re.compile(
+    r"(?ms)(?:^FILE:[^\n]*\n.*?\n>>>>>>> REPLACE[ \t]*$|^WRITE:[^\n]*\n.*?\n>>>>>>> END[ \t]*$)"
+)
+_REQUEST_BLOCK_RE = re.compile(
+    rf"(?ms)^{re.escape(REQUEST_START_MARKER)}\n.*?\n{re.escape(REQUEST_END_MARKER)}[ \t]*$"
+)
+
+
+def _tokens(text: str) -> int:
+    return estimate_tokens(normalize_newlines(text)) if text else 0
+
+
+def _measure_prompt_overhead(prompt: str) -> _PromptOverhead:
+    norm = normalize_newlines(prompt)
+    if not norm.strip():
+        return _PromptOverhead(intro=0, output_rules=0, patch_write=0, request_proto=0, total=0)
+
+    total = estimate_tokens(norm)
+    proto_idx = norm.find(PROTOCOL_REQUEST_INSTRUCTIONS)
+    if proto_idx != -1:
+        head = norm[:proto_idx].rstrip("\n")
+        request_proto_text = norm[proto_idx:].strip("\n")
+    else:
+        req_m = _REQUEST_BLOCK_RE.search(norm)
+        if req_m is not None:
+            head = (norm[:req_m.start()] + norm[req_m.end():]).strip("\n")
+            request_proto_text = req_m.group(0).strip("\n")
+        else:
+            head = norm.strip("\n")
+            request_proto_text = ""
+
+    marker_m = re.search(rf"(?m)^{re.escape(PROMPT_OUTPUT_MARKER)}[ \t]*$", head)
+    if marker_m is not None:
+        intro_text = head[:marker_m.start()].strip("\n")
+        rules_and_patch = head[marker_m.start():].strip("\n")
+    else:
+        intro_text = head
+        rules_and_patch = ""
+
+    patch_blocks = _PATCH_WRITE_BLOCK_RE.findall(rules_and_patch)
+    patch_write_text = "\n\n".join(patch_blocks)
+    output_rules_text = re.sub(
+        r"\n{3,}",
+        "\n\n",
+        _PATCH_WRITE_BLOCK_RE.sub("", rules_and_patch),
+    ).strip("\n")
+
+    return _PromptOverhead(
+        intro=_tokens(intro_text),
+        output_rules=_tokens(output_rules_text),
+        patch_write=_tokens(patch_write_text),
+        request_proto=_tokens(request_proto_text),
+        total=total,
+    )
+
+
+def _format_overhead_table(stack: StackKind, *, fast: bool = False) -> str:
+    lines = [
+        f"Prompt overhead report (stack: {stack}):",
+        "mode   | total | intro | output_rules | patch_write | request_proto",
+        "-------+-------+-------+--------------+-------------+--------------",
+    ]
+    for mode in MODES:
+        oh = _measure_prompt_overhead(builtin_prompt(mode, stack, fast=fast))
+        lines.append(
+            f"{mode:<6} | {oh.total:>5} | {oh.intro:>5} | "
+            f"{oh.output_rules:>12} | {oh.patch_write:>11} | {oh.request_proto:>13}"
+        )
+    return "\n".join(lines)
+
+
+def _format_overhead_report(
+    *,
+    mode: str,
+    prompt: str,
+    packed: str,
+    extras_text: str = "",
+) -> str:
+    oh = _measure_prompt_overhead(prompt)
+    files_tok = _tokens(packed)
+    extras_tok = _tokens(extras_text)
+    total_tok = oh.total + files_tok + extras_tok
+    share = (oh.total * 100.0 / total_tok) if total_tok > 0 else 0.0
+    return (
+        f"ℹ️  Overhead ({mode}): "
+        f"prompt {oh.total} tok ({share:.1f}% "
+        f"[intro={oh.intro}, output_rules={oh.output_rules}, "
+        f"patch_write={oh.patch_write}, request_proto={oh.request_proto}]), "
+        f"files {files_tok} tok, extras {extras_tok} tok (total {total_tok} tok)"
+    )
+
+
+def _maybe_print_overhead_report(
+    *,
+    enabled: bool,
+    mode: str,
+    prompt: str,
+    packed: str,
+    extras: _ModeExtras,
+    docs_block: str,
+    map_file_block: str,
+    task_file_block: str,
+    task_query: str,
+) -> None:
+    if not enabled:
+        return
+    extras_text = "\n\n".join(
+        s
+        for s in (
+            extras.project_meta_block,
+            docs_block,
+            extras.deps_block,
+            extras.sha_block,
+            extras.new_files_block,
+            extras.available_tests_block,
+            map_file_block,
+            task_file_block,
+            f"### User request\n{task_query}" if task_query else "",
+        )
+        if s
+    )
+    print(
+        _format_overhead_report(
+            mode=mode,
+            prompt=prompt,
+            packed=packed,
+            extras_text=extras_text,
+        ),
+        file=sys.stderr,
+    )
+
+
 def _format_summary_line(
     mode: str,
     *,
@@ -1643,6 +1776,7 @@ def _emit_packed_context(
     task_file_block = _build_task_file_block(
         req.repo_root, req.mode, task_plan, no_task=args.no_task
     )
+    task_query = args.task.strip()
     output = _assemble_output(
         prompt=prompt,
         packed=packed,
@@ -1650,7 +1784,18 @@ def _emit_packed_context(
         docs_block=docs_block,
         map_file_block=map_file_block,
         task_file_block=task_file_block,
-        task_query=args.task.strip(),
+        task_query=task_query,
+    )
+    _maybe_print_overhead_report(
+        enabled=args.overhead_report,
+        mode=req.mode,
+        prompt=prompt,
+        packed=packed,
+        extras=extras,
+        docs_block=docs_block,
+        map_file_block=map_file_block,
+        task_file_block=task_file_block,
+        task_query=task_query,
     )
     summary = _format_summary_line(
         req.mode,
@@ -1662,7 +1807,26 @@ def _emit_packed_context(
         has_docs=bool(args.doc_libs),
         output_len=len(output),
     )
-    large_hint = f"Совет: 'ai-ctx {req.mode} --compress' или 'ai-ctx --tree <путь>'."
+    return _dispatch_context_output(
+        args,
+        mode=req.mode,
+        packed=packed,
+        output=output,
+        summary=summary,
+        max_tokens=max_tokens,
+    )
+
+
+def _dispatch_context_output(
+    args: argparse.Namespace,
+    *,
+    mode: str,
+    packed: str,
+    output: str,
+    summary: str,
+    max_tokens: int,
+) -> int:
+    large_hint = f"Совет: 'ai-ctx {mode} --compress' или 'ai-ctx --tree <путь>'."
     if (args.clipboard and not args.stdout) or not should_use_stdout(args.stdout):
         top_files_line = _format_top_files_stderr(packed, len(output))
         if top_files_line:
@@ -1712,6 +1876,10 @@ def main(argv: list[str] | None = None) -> int:
     req = _parse_run_request(argv)
     if isinstance(req, int):
         return req
+
+    if req.args.overhead_report and not req.mode and not req.args.tree:
+        print(_format_overhead_table(req.stack, fast=req.args.fast))
+        return 0
 
     repomix_bin = shutil.which("repomix")
     if req.args.tree:

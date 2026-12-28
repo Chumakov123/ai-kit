@@ -8,14 +8,28 @@ import pytest
 
 from ai_kit.commands.ctx import (
     MAP_WRITE_EXAMPLE,
+    MODES,
+    PLAN_WRITE_EXAMPLE,
     _extract_logs_count,
     _extract_packed_file_sections,
+    _format_overhead_report,
+    _format_overhead_table,
     _format_top_files_stderr,
+    _measure_prompt_overhead,
     build_parser,
     builtin_prompt,
     main,
 )
 from ai_kit.core.cli_io import emit_output as real_emit_output
+from ai_kit.core.contracts import (
+    PATCH_BLOCK_INSTRUCTIONS,
+    PROMPT_OUTPUT_MARKER,
+    PROTOCOL_REQUEST_INSTRUCTIONS,
+    WRITE_BLOCK_INSTRUCTIONS,
+    is_outgoing_prompt,
+    is_patch_payload,
+    is_request_payload,
+)
 from ai_kit.core.ctx_builder import infer_lazy_paths
 from ai_kit.core.git_repo import run_git
 from ai_kit.core.kotlin_compress import compress_kotlin_markdown_sections
@@ -44,6 +58,51 @@ def test_builtin_prompts_adapt_to_stack():
     and_prompt = builtin_prompt("code", "android")
     assert "Python" in py_prompt
     assert "Jetpack Compose" in and_prompt
+
+
+def test_builtin_prompts_dedup_markers_and_header_budget() -> None:
+    for example in (MAP_WRITE_EXAMPLE, PLAN_WRITE_EXAMPLE):
+        assert not is_outgoing_prompt(example)
+        assert is_patch_payload(example)
+        assert not is_request_payload(example)
+
+    for stack in ("python", "android", "generic"):
+        for mode in ("map", "plan", "code", "test", "audit"):
+            prompt = builtin_prompt(mode, stack)  # type: ignore[arg-type]
+            assert PROMPT_OUTPUT_MARKER in prompt
+            assert PROTOCOL_REQUEST_INSTRUCTIONS in prompt
+            assert "Respond to the user in Russian" in prompt
+            assert prompt.lower().count("do not guess") == 1
+            assert ("`" * 4) not in prompt
+            assert "if it contains" not in prompt
+            assert "if the patch contains" not in prompt
+            assert "if the code contains" not in prompt
+            assert prompt.endswith(PROTOCOL_REQUEST_INSTRUCTIONS)
+
+        assert '"save"' in builtin_prompt("map", stack)  # type: ignore[arg-type]
+        assert '"save"' in builtin_prompt("plan", stack)  # type: ignore[arg-type]
+
+        code_p = builtin_prompt("code", stack)  # type: ignore[arg-type]
+        assert PATCH_BLOCK_INSTRUCTIONS in code_p
+        assert WRITE_BLOCK_INSTRUCTIONS in code_p
+        assert "Key constraints:" not in code_p
+
+        test_p = builtin_prompt("test", stack)  # type: ignore[arg-type]
+        assert "unit tests" in test_p
+        assert "WRITE:" in test_p
+        assert "FILE:" in test_p
+
+        audit_p = builtin_prompt("audit", stack)  # type: ignore[arg-type]
+        assert "#N [CRITICAL|HIGH|MEDIUM]" in audit_p
+        assert '"fix ..."' in audit_p
+
+    assert len(builtin_prompt("map", "python", fast=False)) < 1310
+    assert len(builtin_prompt("map", "python", fast=True)) < 1060
+    assert len(builtin_prompt("plan", "python", fast=False)) < 1820
+    assert len(builtin_prompt("plan", "python", fast=True)) < 1550
+    assert len(builtin_prompt("code", "python")) < 1500
+    assert len(builtin_prompt("test", "python")) < 1300
+    assert len(builtin_prompt("audit", "python")) < 1400
 
 
 def test_init_prompts_does_not_overwrite_existing(tmp_path: Path, monkeypatch):
@@ -1169,3 +1228,143 @@ def test_ctx_top_files_stderr_on_clipboard_tty_and_silent_on_stdout(
     assert main(["code", "--clipboard", "large.py"]) == 0
     cap_empty = capsys.readouterr()
     assert "Крупнейшие файлы:" not in cap_empty.err
+
+
+def test_measure_prompt_overhead_and_format_report_edge_cases() -> None:
+    empty = _measure_prompt_overhead("")
+    assert (
+        empty.intro,
+        empty.output_rules,
+        empty.patch_write,
+        empty.request_proto,
+        empty.total,
+    ) == (0, 0, 0, 0, 0)
+    assert _measure_prompt_overhead("  \r\n\t ").total == 0
+
+    lf_prompt = builtin_prompt("code", "python")
+    crlf_prompt = lf_prompt.replace("\n", "\r\n")
+    cr_prompt = lf_prompt.replace("\n", "\r")
+    oh_lf = _measure_prompt_overhead(lf_prompt)
+    assert _measure_prompt_overhead(crlf_prompt) == oh_lf
+    assert _measure_prompt_overhead(cr_prompt) == oh_lf
+    assert oh_lf.intro > 0
+    assert oh_lf.output_rules > 0
+    assert oh_lf.patch_write > 0
+    assert oh_lf.request_proto > 0
+    assert oh_lf.total > 0
+
+    audit_oh = _measure_prompt_overhead(builtin_prompt("audit", "python"))
+    assert audit_oh.intro > 0
+    assert audit_oh.output_rules > 0
+    assert audit_oh.patch_write == 0
+    assert audit_oh.request_proto > 0
+
+    for mode in ("map", "plan", "test"):
+        oh = _measure_prompt_overhead(builtin_prompt(mode, "python"))
+        assert oh.intro > 0
+        assert oh.output_rules > 0
+        assert oh.patch_write > 0
+        assert oh.request_proto > 0
+
+    table = _format_overhead_table("python")
+    assert "stack: python" in table
+    for mode in MODES:
+        assert f"{mode:<6} |" in table
+
+    rep_no_prompt = _format_overhead_report(
+        mode="code",
+        prompt="",
+        packed="x" * 300,
+        extras_text="y" * 150,
+    )
+    assert "prompt 0 tok (0.0%" in rep_no_prompt
+    assert "files 100 tok, extras 50 tok (total 150 tok)" in rep_no_prompt
+
+    rep_empty_packed = _format_overhead_report(
+        mode="code",
+        prompt=lf_prompt,
+        packed="",
+        extras_text="",
+    )
+    assert "files 0 tok, extras 0 tok" in rep_empty_packed
+    assert "(100.0% " in rep_empty_packed
+
+    rep_all_empty = _format_overhead_report(mode="code", prompt="", packed="", extras_text="")
+    assert "prompt 0 tok (0.0%" in rep_all_empty
+    assert "files 0 tok, extras 0 tok (total 0 tok)" in rep_all_empty
+
+    rep_crlf = _format_overhead_report(
+        mode="code",
+        prompt=crlf_prompt,
+        packed="line1\r\nline2\r\n",
+        extras_text="meta1\r\nmeta2\r\n",
+    )
+    rep_lf = _format_overhead_report(
+        mode="code",
+        prompt=lf_prompt,
+        packed="line1\nline2\n",
+        extras_text="meta1\nmeta2\n",
+    )
+    assert rep_crlf == rep_lf
+
+
+def test_ctx_overhead_report_standalone_and_mode_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Standalone --overhead-report works without git, repomix, fzf, or repo files.
+    empty_dir = tmp_path / "empty_no_git"
+    empty_dir.mkdir()
+    monkeypatch.chdir(empty_dir)
+    monkeypatch.setattr("ai_kit.commands.ctx.shutil.which", lambda _n: None)
+
+    assert main(["--overhead-report"]) == 0
+    cap_standalone = capsys.readouterr()
+    assert cap_standalone.err == ""
+    assert "stack: generic" in cap_standalone.out
+    for mode in MODES:
+        assert mode in cap_standalone.out
+    for col in ("intro", "output_rules", "patch_write", "request_proto", "total"):
+        assert col in cap_standalone.out
+
+    # Mode + --overhead-report prints stderr breakdown and handles --no-prompt / empty packed.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git(repo)
+    (repo / "pyproject.toml").write_text(
+        '[project]\nrequires-python=">=3.11"\n', encoding="utf-8"
+    )
+    (repo / "app.py").write_text("def run() -> int:\n    return 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], check=True, cwd=repo, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], check=True, cwd=repo, capture_output=True)
+    monkeypatch.chdir(repo)
+
+    assert main(["--overhead-report", "--stdout", "code", "app.py"]) == 0
+    cap_code = capsys.readouterr()
+    assert "## File: app.py" in cap_code.out
+    assert "Overhead (code): prompt " in cap_code.err
+    assert "intro=" in cap_code.err
+    assert "output_rules=" in cap_code.err
+    assert "patch_write=" in cap_code.err
+    assert "request_proto=" in cap_code.err
+    assert "files " in cap_code.err
+    assert "extras " in cap_code.err
+
+    assert main(["--overhead-report", "--no-prompt", "--stdout", "code", "app.py"]) == 0
+    cap_no_prompt = capsys.readouterr()
+    assert "Output rules:" not in cap_no_prompt.out
+    assert "Overhead (code): prompt 0 tok (0.0%" in cap_no_prompt.err
+
+    # Active step with only a missing WRITE file produces empty packed without division by zero.
+    monkeypatch.setattr("ai_kit.commands.ctx.sys.stdin", io.StringIO(""))
+    monkeypatch.setattr("ai_kit.commands.ctx.sys.stdin.isatty", lambda: True)
+    (repo / ".ai").mkdir()
+    (repo / ".ai" / "current-task.md").write_text(
+        "# Plan\n- [ ] Шаг 1: Create `brand_new.py`\n",
+        encoding="utf-8",
+    )
+    assert main(["--overhead-report", "--stdout", "code"]) == 0
+    cap_empty_packed = capsys.readouterr()
+    assert "files 0 tok" in cap_empty_packed.err
+    assert "Overhead (code): prompt " in cap_empty_packed.err

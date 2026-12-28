@@ -14,6 +14,9 @@ from ai_kit.core.contracts import (
     PROMPT_OUTPUT_MARKER,
     PROTOCOL_REQUEST_INSTRUCTIONS,
     WRITE_BLOCK_INSTRUCTIONS,
+    is_outgoing_prompt,
+    is_patch_payload,
+    is_request_payload,
 )
 from ai_kit.core.ctx_builder import (
     build_project_meta,
@@ -34,10 +37,15 @@ def _extract_write_content(example: str) -> str:
 
 
 def test_plan_write_example_is_valid_checklist_for_task_plan() -> None:
+    assert not is_outgoing_prompt(PLAN_WRITE_EXAMPLE)
+    assert is_patch_payload(PLAN_WRITE_EXAMPLE)
+    assert not is_request_payload(PLAN_WRITE_EXAMPLE)
+    assert len(PLAN_WRITE_EXAMPLE) <= 430
+
     content = _extract_write_content(PLAN_WRITE_EXAMPLE)
     assert "- [ ] Шаг 1:" in content
     assert "- [ ] Шаг 2:" in content
-    assert content.count("1–3 файла суммарно, включая затрагиваемые тесты") == 2
+    assert content.count("1–3 файла суммарно, включая затрагиваемые тесты") == 1
     assert "`путь/к/файлу`" in content
     assert "`key_symbol`" in content
 
@@ -66,6 +74,13 @@ def test_plan_prompt_requires_atomic_checklist_steps(stack: str, fast: bool) -> 
     assert "Respond to the user in Russian" in prompt
     assert "tests/" in prompt
     assert f"{PLAN_WRITE_EXAMPLE}\n\n{PROTOCOL_REQUEST_INSTRUCTIONS}" in prompt
+    assert ("`" * 4) not in prompt
+    assert "if it contains" not in prompt
+    assert prompt.lower().count("do not guess") == 1
+    if fast:
+        assert "Do not ask questions" in prompt
+    else:
+        assert '"save"' in prompt
 
 
 @pytest.mark.parametrize(
@@ -88,14 +103,17 @@ def test_code_prompt_focuses_on_active_step_without_self_refine(
     assert PROTOCOL_REQUEST_INSTRUCTIONS in prompt
     assert "Respond to the user in Russian" in prompt
 
-    # Key constraints appear at both edges of the prompt.
+    # Key constraints appear in head without a trailing Key constraints duplicate.
     lines = [ln for ln in prompt.splitlines() if ln.strip()]
     head = "\n".join(lines[:4]).lower()
-    tail = lines[-1].lower()
-    for edge in (head, tail):
-        assert "one active step" in edge
-        assert "unrelated files" in edge
-        assert "reuse existing helpers" in edge
+    assert "one active step" in head
+    assert "unrelated files" in head
+    assert "reuse existing helpers" in head
+    assert "key constraints:" not in prompt.lower()
+    assert prompt.endswith(PROTOCOL_REQUEST_INSTRUCTIONS)
+    assert ("`" * 4) not in prompt
+    assert "if the patch contains" not in prompt
+    assert prompt.lower().count("do not guess") == 1
 
     # No Self-Refine instructions without running tests.
     lower = prompt.lower()
