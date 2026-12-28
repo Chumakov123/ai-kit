@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -10,10 +12,13 @@ from ai_kit.core.config import load_config
 from ai_kit.core.contracts import is_patch_payload, is_request_payload
 from ai_kit.core.git_repo import find_repo_root
 from ai_kit.core.patcher import apply_patch_text as _core_apply_patch_text
+from ai_kit.core.task_plan import TASK_FILE_REL, archive_plan
 from ai_kit.core.undo import create_undo_snapshot, undo_last_patch
 from ai_kit.core.watcher import (
+    NextStepCtxRunner,
     _handle_request,
     _invoke_verify,
+    _invoke_verify_with_gate,
     _maybe_handle_step_done,
     _watch_loop,
 )
@@ -64,6 +69,29 @@ def _run_auto_diff(repo_root: Path, mode: str) -> int:
     return rc
 
 
+def _run_next_step_ctx(repo_root: Path) -> int:
+    ai_ctx_bin = shutil.which("ai-ctx")
+    cmd = (
+        [ai_ctx_bin, "code", "--clipboard"]
+        if ai_ctx_bin
+        else [sys.executable, "-m", "ai_kit.commands.ctx", "code", "--clipboard"]
+    )
+    print("📋 Готовлю контекст следующего шага (ai-ctx code) -> буфер обмена...")
+    try:
+        res = subprocess.run(
+            cmd,
+            cwd=repo_root,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError as exc:
+        print(f"⚠️  Не удалось запустить ai-ctx code: {exc}", file=sys.stderr)
+        return 1
+    if res.returncode != 0:
+        print(f"⚠️  ai-ctx code завершился с кодом {res.returncode}.", file=sys.stderr)
+    return res.returncode
+
+
 def _positive_int(raw: str) -> int:
     try:
         value = int(raw)
@@ -93,6 +121,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--verify", action="store_true", help="Run verification after applying (ai-gradle / gradlew / pytest)")
     p.add_argument("--verify-cmd", default="", help="Custom shell command for --verify")
     p.add_argument(
+        "--full-verify",
+        action="store_true",
+        help="Always run full verification instead of fast two-tier verify",
+    )
+    p.add_argument(
         "--diff",
         nargs="?",
         const="review",
@@ -115,7 +148,35 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not mark or prompt to mark active checklist step as done",
     )
+    p.add_argument(
+        "--archive",
+        action="store_true",
+        help="Archive .ai/current-task.md to .ai/archive/ and clear .ai/current-map.md",
+    )
     return p
+
+
+def _run_archive_command(repo_root: Path, args: argparse.Namespace) -> int:
+    if args.watch or args.undo:
+        print("❌ Флаг --archive нельзя использовать вместе с --watch или --undo.", file=sys.stderr)
+        return 1
+    task_file = repo_root / TASK_FILE_REL
+    if not task_file.is_file():
+        print(f"ℹ️  Файл {TASK_FILE_REL} не найден — нечего архивировать.", file=sys.stderr)
+        return 1
+    if args.dry_run:
+        print(f"🔎 Dry-run: план {TASK_FILE_REL} будет архивирован в .ai/archive/.")
+        return 0
+    archived = archive_plan(repo_root)
+    if archived is None:
+        print(f"❌ Не удалось архивировать {TASK_FILE_REL}.", file=sys.stderr)
+        return 1
+    try:
+        archived_label = archived.resolve().relative_to(repo_root.resolve()).as_posix()
+    except ValueError:
+        archived_label = str(archived)
+    print(f"📦 План архивирован в {archived_label}.")
+    return 0
 
 
 def _run_undo_command(repo_root: Path, args: argparse.Namespace, verify_cmd: str | None) -> int:
@@ -129,7 +190,12 @@ def _run_undo_command(repo_root: Path, args: argparse.Namespace, verify_cmd: str
         force_write=args.force_write,
     )
     if rc == 0 and not args.dry_run and args.verify:
-        return _invoke_verify(repo_root, verify_cmd, allow_autofix=False)
+        return _invoke_verify(
+            repo_root,
+            verify_cmd,
+            allow_autofix=False,
+            full_verify=args.full_verify,
+        )
     return rc
 
 
@@ -139,6 +205,9 @@ def _run_once(
     verify_cmd: str | None,
     max_req_tokens: int,
     auto_diff_mode: str,
+    *,
+    next_step_ctx_runner: NextStepCtxRunner | None = None,
+    full_verify: bool = False,
 ) -> int:
     payload = sys.stdin.read() if not sys.stdin.isatty() else read_clipboard()
     has_patch = is_patch_payload(payload)
@@ -173,17 +242,28 @@ def _run_once(
     )
     if rc != 0 or args.dry_run or not args.verify:
         return rc
-    rc = _invoke_verify(repo_root, verify_cmd, undo_snapshot=snap_out[0] if snap_out else None)
+    rc, is_full_gate = _invoke_verify_with_gate(
+        repo_root,
+        verify_cmd,
+        undo_snapshot=snap_out[0] if snap_out else None,
+        full_verify=full_verify,
+        invoker=_invoke_verify,
+    )
     if rc == 0:
-        if auto_diff_mode:
+        has_next_step = bool(
+            _maybe_handle_step_done(repo_root, payload, done=args.done, no_done=args.no_done)
+        )
+        if has_next_step:
+            if next_step_ctx_runner is not None:
+                next_step_ctx_runner(repo_root)
+        elif is_full_gate and auto_diff_mode:
             _run_auto_diff(repo_root, auto_diff_mode)
-        _maybe_handle_step_done(repo_root, payload, done=args.done, no_done=args.no_done)
     return rc
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.verify_cmd:
+    if args.verify_cmd or args.full_verify:
         args.verify = True
     repo_root = find_repo_root(require_git=True)
     if repo_root is None:
@@ -194,13 +274,30 @@ def main(argv: list[str] | None = None) -> int:
     cfg_max_req = cfg.max_req_tokens if cfg.max_req_tokens is not None else cfg.max_tokens_ctx
     max_req_tokens = args.max_req_tokens if args.max_req_tokens is not None else cfg_max_req
     auto_diff_mode = _resolve_auto_diff_mode(args, cfg.auto_diff)
+    if args.archive:
+        return _run_archive_command(repo_root, args)
     if args.undo:
         return _run_undo_command(repo_root, args, verify_cmd)
     if args.watch:
         return _watch_loop(
-            repo_root, args, verify_cmd, max_req_tokens, auto_diff_mode, auto_diff_runner=_run_auto_diff
+            repo_root,
+            args,
+            verify_cmd,
+            max_req_tokens,
+            auto_diff_mode,
+            auto_diff_runner=_run_auto_diff,
+            next_step_ctx_runner=_run_next_step_ctx,
+            full_verify=args.full_verify,
         )
-    return _run_once(repo_root, args, verify_cmd, max_req_tokens, auto_diff_mode)
+    return _run_once(
+        repo_root,
+        args,
+        verify_cmd,
+        max_req_tokens,
+        auto_diff_mode,
+        next_step_ctx_runner=_run_next_step_ctx,
+        full_verify=args.full_verify,
+    )
 
 
 if __name__ == "__main__":

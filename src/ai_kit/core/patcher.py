@@ -26,6 +26,7 @@ from ai_kit.core.git_repo import (
     norm_sha8,
     safe_resolve_repo_path,
 )
+from ai_kit.core.task_plan import TASK_FILE_REL, archive_plan, load_task_plan
 from ai_kit.core.verify_output import format_search_miss_hint
 
 DIRECTIVE_LINE_RE = re.compile(r"^(FILE|WRITE|NEW_FILE):\s*(.+?)[ \t]*$")
@@ -63,6 +64,16 @@ class AppliedOp:
     rel: str
     line: int
     tier: str
+
+
+@dataclass(frozen=True, slots=True)
+class PatchFailure:
+    idx: int
+    rel_path: str
+    reason: str
+    is_security: bool = False
+    hint: str = ""
+    actual_sha: str | None = None
 
 
 SnapshotWriter = Callable[[Path, list[tuple[Path, Path, FileState, bytes]]], Path]
@@ -108,6 +119,7 @@ class _ApplyCtx:
     file_states: dict[Path, FileState]
     sha_checked: set[Path]
     applied_ops: list[AppliedOp]
+    errors: list[PatchFailure]
     force_write: bool
     ignore_sha: bool
     applied: int = 0
@@ -467,21 +479,55 @@ def _load_target(
     return file_states[target]
 
 
-def _print_op_parse_error(idx: int, op: PatchOp) -> None:
+def _record_error(
+    ctx: _ApplyCtx,
+    idx: int,
+    rel_path: str | None,
+    reason: str,
+    *,
+    is_security: bool = False,
+    hint: str = "",
+    actual_sha: str | None = None,
+) -> None:
+    ctx.errors.append(
+        PatchFailure(
+            idx=idx,
+            rel_path=rel_path or "",
+            reason=reason,
+            is_security=is_security,
+            hint="" if is_security else hint,
+            actual_sha=None if is_security else actual_sha,
+        )
+    )
+
+
+def _record_early_error(
+    msg: str,
+    out_errors: list[PatchFailure] | None,
+    *,
+    is_security: bool = False,
+) -> int:
+    print(f"❌ {msg}", file=sys.stderr)
+    if out_errors is not None:
+        out_errors.append(PatchFailure(idx=0, rel_path="", reason=msg, is_security=is_security))
+    return 1
+
+
+def _print_op_parse_error(idx: int, op: PatchOp) -> str:
     if op.error:
         target_label = f"{op.directive}: {op.rel_path}" if op.rel_path else op.directive
         print(f"❌ [{idx}] {target_label}: {op.error}", file=sys.stderr)
-        return
-    print(
-        f"❌ [{idx}] После {op.directive}: {op.rel_path or ''} "
-        "не найден блок SEARCH/REPLACE или CONTENT",
-        file=sys.stderr,
-    )
+        return op.error
+    msg = f"После {op.directive}: {op.rel_path or ''} не найден блок SEARCH/REPLACE или CONTENT"
+    print(f"❌ [{idx}] {msg}", file=sys.stderr)
+    return msg
 
 
 def _resolve_op_target(ctx: _ApplyCtx, idx: int, op: PatchOp) -> tuple[Path, Path] | None:
     if not op.rel_path:
-        print(f"❌ [{idx}] Не указан FILE: / WRITE: перед блоком", file=sys.stderr)
+        msg = "Не указан FILE: / WRITE: перед блоком"
+        print(f"❌ [{idx}] {msg}", file=sys.stderr)
+        _record_error(ctx, idx, "", msg, is_security=False)
         return None
 
     resolved_target = safe_resolve_repo_path(
@@ -490,16 +536,11 @@ def _resolve_op_target(ctx: _ApplyCtx, idx: int, op: PatchOp) -> tuple[Path, Pat
     if resolved_target is None:
         norm_check = PurePosixPath(op.rel_path.strip().replace("\\", "/"))
         if is_inside_undo_dir(norm_check):
-            print(
-                f"⚠️  [{idx}] Запись в защищённую директорию снапшотов .ai/undo/ "
-                f"запрещена: {op.rel_path}",
-                file=sys.stderr,
-            )
+            msg = f"Запись в защищённую директорию снапшотов .ai/undo/ запрещена: {op.rel_path}"
         else:
-            print(
-                f"⚠️  [{idx}] Небезопасный путь или путь вне репозитория: {op.rel_path}",
-                file=sys.stderr,
-            )
+            msg = f"Небезопасный путь или путь вне репозитория: {op.rel_path}"
+        print(f"⚠️  [{idx}] {msg}", file=sys.stderr)
+        _record_error(ctx, idx, op.rel_path, msg, is_security=True)
         return None
 
     target, posix_rel = resolved_target
@@ -522,10 +563,9 @@ def _init_write_state(
             orig_bytes = read_safe_repo_bytes(ctx.repo_root_resolved, target)
             raw_str = orig_bytes.decode("utf-8")
         except (OSError, UnicodeDecodeError) as exc:
-            print(
-                f"❌ [{idx}] Не удалось прочитать {op.rel_path} как UTF-8: {exc}",
-                file=sys.stderr,
-            )
+            msg = f"Не удалось прочитать {op.rel_path} как UTF-8: {exc}"
+            print(f"❌ [{idx}] {msg}", file=sys.stderr)
+            _record_error(ctx, idx, op.rel_path, msg, is_security=True)
             return False
         eol = "\r\n" if "\r\n" in raw_str else "\n"
         orig_norm = raw_str.replace("\r\n", "\n")
@@ -549,25 +589,29 @@ def _apply_write_op(
     rel_norm: Path,
 ) -> bool:
     if op.directive not in ("WRITE", "NEW_FILE"):
-        print(
-            f"❌ [{idx}] Для блока CONTENT требуется явная директива "
-            f"WRITE: или NEW_FILE: ({op.rel_path})",
-            file=sys.stderr,
+        msg = (
+            f"Для блока CONTENT требуется явная директива "
+            f"WRITE: или NEW_FILE: ({op.rel_path})"
         )
+        print(f"❌ [{idx}] {msg}", file=sys.stderr)
+        _record_error(ctx, idx, op.rel_path, msg, is_security=False)
         return False
 
     if target.exists() and target.is_dir():
-        print(f"❌ [{idx}] Целевой путь является директорией: {op.rel_path}", file=sys.stderr)
+        msg = f"Целевой путь является директорией: {op.rel_path}"
+        print(f"❌ [{idx}] {msg}", file=sys.stderr)
+        _record_error(ctx, idx, op.rel_path, msg, is_security=True)
         return False
 
     is_ai_doc = len(rel_norm.parts) >= 1 and rel_norm.parts[0] == ".ai"
     existed_on_disk = target.exists()
     if existed_on_disk and not is_ai_doc and not ctx.force_write:
-        print(
-            f"❌ [{idx}] Файл уже существует: {op.rel_path} "
-            "(для перезаписи вне .ai/ используйте --force-write или SEARCH/REPLACE)",
-            file=sys.stderr,
+        msg = (
+            f"Файл уже существует: {op.rel_path} "
+            "(для перезаписи вне .ai/ используйте --force-write или SEARCH/REPLACE)"
         )
+        print(f"❌ [{idx}] {msg}", file=sys.stderr)
+        _record_error(ctx, idx, op.rel_path, msg, is_security=True)
         return False
 
     new_body = op.replace_block + ("\n" if op.replace_block else "")
@@ -604,16 +648,14 @@ def _try_tier1_match(
     replace_block: str,
     rel_path: str,
     idx: int,
-) -> tuple[str, tuple[str, int, str] | None]:
+) -> tuple[str, tuple[str, int, str] | None, str]:
     count = content.count(search_block)
     if count == 0:
-        return "MISS", None
+        return "MISS", None, ""
     if count > 1:
-        print(
-            f"❌ [{idx}] Найдено {count} совпадений в {rel_path} — нужен больший контекст",
-            file=sys.stderr,
-        )
-        return "AMBIGUOUS", None
+        msg = f"Найдено {count} совпадений в {rel_path} — нужен больший контекст"
+        print(f"❌ [{idx}] {msg}", file=sys.stderr)
+        return "AMBIGUOUS", None, msg
 
     match_idx = content.index(search_block)
     start_line = content[:match_idx].count("\n") + 1
@@ -621,7 +663,7 @@ def _try_tier1_match(
         new_content = content.replace(search_block + "\n", "", 1)
     else:
         new_content = content.replace(search_block, replace_block, 1)
-    return "OK", (new_content, start_line, "T1")
+    return "OK", (new_content, start_line, "T1"), ""
 
 
 def _try_tier2_match(
@@ -630,19 +672,17 @@ def _try_tier2_match(
     replace_block: str,
     rel_path: str,
     idx: int,
-) -> tuple[str, tuple[str, int, str] | None]:
+) -> tuple[str, tuple[str, int, str] | None, str]:
     t2_match, t2_count = find_trimmed_eol_match(content, search_block)
     if t2_count == 1 and t2_match is not None:
         line_start, line_count = t2_match
         new_content = _replace_lines_window(content, line_start, line_count, replace_block)
-        return "OK", (new_content, line_start + 1, "T2")
+        return "OK", (new_content, line_start + 1, "T2"), ""
     if t2_count > 1:
-        print(
-            f"❌ [{idx}] Найдено {t2_count} совпадений (без trailing whitespace) в {rel_path}",
-            file=sys.stderr,
-        )
-        return "AMBIGUOUS", None
-    return "MISS", None
+        msg = f"Найдено {t2_count} совпадений (без trailing whitespace) в {rel_path}"
+        print(f"❌ [{idx}] {msg}", file=sys.stderr)
+        return "AMBIGUOUS", None, msg
+    return "MISS", None, ""
 
 
 def _try_tier3_match(
@@ -651,20 +691,18 @@ def _try_tier3_match(
     replace_block: str,
     rel_path: str,
     idx: int,
-) -> tuple[str, tuple[str, int, str] | None]:
+) -> tuple[str, tuple[str, int, str] | None, str]:
     match, t3_count = find_indent_agnostic_match(content, search_block)
     if t3_count == 1 and match is not None:
         line_start, line_count, s_base_ws, w_base_ws = match
         adj_replace = reindent_replace(replace_block, s_base_ws, w_base_ws)
         new_content = _replace_lines_window(content, line_start, line_count, adj_replace)
-        return "OK", (new_content, line_start + 1, "T3-indent")
+        return "OK", (new_content, line_start + 1, "T3-indent"), ""
     if t3_count > 1:
-        print(
-            f"❌ [{idx}] Найдено >1 совпадений (indent-agnostic) в {rel_path}",
-            file=sys.stderr,
-        )
-        return "AMBIGUOUS", None
-    return "MISS", None
+        msg = f"Найдено >1 совпадений (indent-agnostic) в {rel_path}"
+        print(f"❌ [{idx}] {msg}", file=sys.stderr)
+        return "AMBIGUOUS", None, msg
+    return "MISS", None, ""
 
 
 def _match_and_replace(
@@ -673,19 +711,20 @@ def _match_and_replace(
     replace_block: str,
     rel_path: str,
     idx: int,
-) -> tuple[str, int, str] | None:
+) -> tuple[tuple[str, int, str] | None, str, str]:
     for matcher in (_try_tier1_match, _try_tier2_match, _try_tier3_match):
-        status, result = matcher(content, search_block, replace_block, rel_path, idx)
+        status, result, reason = matcher(content, search_block, replace_block, rel_path, idx)
         if status == "OK":
-            return result
+            return result, "", ""
         if status == "AMBIGUOUS":
-            return None
+            return None, reason, ""
 
-    print(f"❌ [{idx}] SEARCH-блок не найден в {rel_path}", file=sys.stderr)
+    reason = f"SEARCH-блок не найден в {rel_path}"
+    print(f"❌ [{idx}] {reason}", file=sys.stderr)
     miss_hint = format_search_miss_hint(content, search_block, rel_path)
     if miss_hint:
         print(miss_hint, file=sys.stderr)
-    return None
+    return None, reason, miss_hint
 
 
 def _ensure_patch_target_loaded(
@@ -696,16 +735,22 @@ def _ensure_patch_target_loaded(
 ) -> FileState | None:
     if target not in ctx.file_states:
         if not target.exists():
-            print(f"❌ [{idx}] Файл не найден: {op.rel_path}", file=sys.stderr)
+            msg = f"Файл не найден: {op.rel_path}"
+            print(f"❌ [{idx}] {msg}", file=sys.stderr)
+            _record_error(ctx, idx, op.rel_path, msg, is_security=False)
             return None
         if target.is_dir():
-            print(f"❌ [{idx}] Целевой путь является директорией: {op.rel_path}", file=sys.stderr)
+            msg = f"Целевой путь является директорией: {op.rel_path}"
+            print(f"❌ [{idx}] {msg}", file=sys.stderr)
+            _record_error(ctx, idx, op.rel_path, msg, is_security=True)
             return None
 
     try:
         return _load_target(ctx.file_states, target, repo_root=ctx.repo_root_resolved)
     except (OSError, UnicodeDecodeError) as exc:
-        print(f"❌ [{idx}] Не удалось прочитать {op.rel_path} как UTF-8: {exc}", file=sys.stderr)
+        msg = f"Не удалось прочитать {op.rel_path} как UTF-8: {exc}"
+        print(f"❌ [{idx}] {msg}", file=sys.stderr)
+        _record_error(ctx, idx, op.rel_path, msg, is_security=True)
         return None
 
 
@@ -724,16 +769,22 @@ def _validate_sha_and_search(
     ):
         actual_sha = norm_sha8(st.orig)
         if not actual_sha.startswith(op.expected_sha):
-            print(
-                f"❌ [{idx}] Дрейф файла {op.rel_path}: ожидался sha:{op.expected_sha}, "
-                f"на диске sha:{actual_sha} (обход: --ignore-sha)",
-                file=sys.stderr,
+            msg = (
+                f"Дрейф файла {op.rel_path}: ожидался sha:{op.expected_sha}, "
+                f"на диске sha:{actual_sha} (обход: --ignore-sha)"
+            )
+            print(f"❌ [{idx}] {msg}", file=sys.stderr)
+            _record_error(
+                ctx, idx, op.rel_path, msg, is_security=False, actual_sha=actual_sha
             )
             return False
         ctx.sha_checked.add(target)
 
     if not op.search_block:
-        print(f"❌ [{idx}] Пустой SEARCH-блок для {op.rel_path}", file=sys.stderr)
+        msg = f"Пустой SEARCH-блок для {op.rel_path}"
+        print(f"❌ [{idx}] {msg}", file=sys.stderr)
+        disk_sha = norm_sha8(st.orig) if st.orig is not None else None
+        _record_error(ctx, idx, op.rel_path, msg, is_security=False, actual_sha=disk_sha)
         return False
     return True
 
@@ -749,10 +800,20 @@ def _apply_patch_op(
     if st is None or not _validate_sha_and_search(ctx, idx, op, target, st):
         return False
 
-    matched = _match_and_replace(
+    matched, reason, hint = _match_and_replace(
         st.content, op.search_block, op.replace_block, op.rel_path or "", idx
     )
     if matched is None:
+        actual_sha = norm_sha8(st.orig) if st.orig is not None else None
+        _record_error(
+            ctx,
+            idx,
+            op.rel_path,
+            reason,
+            is_security=False,
+            hint=hint,
+            actual_sha=actual_sha,
+        )
         return False
 
     new_content, start_line, tier = matched
@@ -778,7 +839,8 @@ def _apply_patch_op(
 
 def _process_op(ctx: _ApplyCtx, idx: int, op: PatchOp) -> None:
     if op.op_type == "ERROR":
-        _print_op_parse_error(idx, op)
+        reason = _print_op_parse_error(idx, op)
+        _record_error(ctx, idx, op.rel_path, reason, is_security=False)
         ctx.failed += 1
         return
 
@@ -868,7 +930,9 @@ def _commit_patch_writes(
             if out_snapshot is not None:
                 out_snapshot.append(snap_dir)
         except OSError as exc:
-            print(f"❌ Не удалось создать снапшот отката в .ai/undo/: {exc}", file=sys.stderr)
+            msg = f"Не удалось создать снапшот отката в .ai/undo/: {exc}"
+            print(f"❌ {msg}", file=sys.stderr)
+            _record_error(ctx, 0, "", msg, is_security=True)
             return 1
 
     try:
@@ -876,13 +940,68 @@ def _commit_patch_writes(
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(out_bytes)
     except OSError as exc:
-        print(f"❌ Ошибка записи файлов: {exc}", file=sys.stderr)
+        msg = f"Ошибка записи файлов: {exc}"
+        print(f"❌ {msg}", file=sys.stderr)
+        _record_error(ctx, 0, "", msg, is_security=False)
         return 1
 
     _print_applied_ops(ctx.applied_ops)
     print(f"Итого: применено {ctx.applied}, ошибок {ctx.failed}.")
     _print_diff_summary(ctx.repo_root_resolved, ctx.file_states)
     return 0 if ctx.failed == 0 else 1
+
+
+def _find_pending_task_write_state(ctx: _ApplyCtx) -> FileState | None:
+    is_nt = os.name == "nt"
+    task_rel_norm = TASK_FILE_REL.casefold() if is_nt else TASK_FILE_REL
+    for op in ctx.applied_ops:
+        if op.kind not in ("CREATE", "OVERWRITE"):
+            continue
+        rel_posix = PurePosixPath(op.rel.replace("\\", "/")).as_posix()
+        rel_cmp = rel_posix.casefold() if is_nt else rel_posix
+        if rel_cmp != task_rel_norm:
+            continue
+        st = ctx.file_states.get(op.target)
+        if st is not None and (st.orig is None or st.content != st.orig):
+            return st
+    return None
+
+
+def _prepare_completed_task_archive_payload(
+    ctx: _ApplyCtx,
+    *,
+    dry_run: bool,
+    partial: bool,
+) -> bytes | None:
+    if dry_run or ctx.applied == 0 or (ctx.failed > 0 and not partial):
+        return None
+    st = _find_pending_task_write_state(ctx)
+    if st is None or st.orig_bytes is None:
+        return None
+    plan = load_task_plan(ctx.repo_root_resolved)
+    if plan is None or not plan.is_completed:
+        return None
+    return st.orig_bytes
+
+
+def _archive_completed_task_after_write(
+    ctx: _ApplyCtx,
+    payload: bytes | None,
+) -> None:
+    if payload is None:
+        return
+    archived = archive_plan(
+        ctx.repo_root_resolved,
+        payload=payload,
+        unlink_source=False,
+    )
+    if archived is None:
+        return
+    try:
+        archived_label = archived.resolve().relative_to(ctx.repo_root_resolved).as_posix()
+    except ValueError:
+        archived_label = str(archived)
+    print(f"📦 Завершённый план архивирован в {archived_label}.")
 
 
 def apply_patch_text(
@@ -896,6 +1015,7 @@ def apply_patch_text(
     mode: str = "once",
     out_snapshot: list[Path] | None = None,
     snapshot_writer: SnapshotWriter | None = None,
+    out_errors: list[PatchFailure] | None = None,
 ) -> int:
     text = normalize_newlines(patch_text)
 
@@ -905,40 +1025,51 @@ def apply_patch_text(
         return 2
 
     if is_request_payload(text) and is_patch_payload(text):
-        print(
-            "❌ Смешанный ответ: одновременно найдены REQUEST и FILE:/WRITE: — "
+        return _record_early_error(
+            "Смешанный ответ: одновременно найдены REQUEST и FILE:/WRITE: — "
             "правки отклонены, чтобы не менять код на неполном контексте.",
-            file=sys.stderr,
+            out_errors,
         )
-        return 1
 
     if not text.strip():
-        print("❌ Блоки FILE/SEARCH/REPLACE или WRITE/CONTENT не найдены.", file=sys.stderr)
-        return 1
+        return _record_early_error(
+            "Блоки FILE/SEARCH/REPLACE или WRITE/CONTENT не найдены.", out_errors
+        )
 
     ops = parse_patch_ops(text)
     if not ops:
-        print("❌ Блоки FILE/SEARCH/REPLACE или WRITE/CONTENT не найдены.", file=sys.stderr)
-        return 1
+        return _record_early_error(
+            "Блоки FILE/SEARCH/REPLACE или WRITE/CONTENT не найдены.", out_errors
+        )
 
     ctx = _ApplyCtx(
         repo_root_resolved=repo_root.resolve(),
         file_states={},
         sha_checked=set(),
         applied_ops=[],
+        errors=[],
         force_write=force_write,
         ignore_sha=ignore_sha,
     )
     for i, op in enumerate(ops, 1):
         _process_op(ctx, i, op)
 
-    return _commit_patch_writes(
+    archive_payload = _prepare_completed_task_archive_payload(
+        ctx, dry_run=dry_run, partial=partial
+    )
+    errors_before_commit = len(ctx.errors)
+    rc = _commit_patch_writes(
         ctx,
         dry_run=dry_run,
         partial=partial,
         out_snapshot=out_snapshot,
         snapshot_writer=snapshot_writer,
     )
+    if len(ctx.errors) == errors_before_commit:
+        _archive_completed_task_after_write(ctx, archive_payload)
+    if out_errors is not None and ctx.errors:
+        out_errors.extend(ctx.errors)
+    return rc
 
 
 def _print_new_file_diff(rel: Path, content: str) -> None:

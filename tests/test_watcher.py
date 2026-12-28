@@ -17,9 +17,12 @@ from ai_kit.core.contracts import (
     BLOCK_SEP_MARKER,
     CONTENT_END_MARKER,
     CONTENT_START_MARKER,
+    PATCH_REJECT_MARKER,
     SEARCH_END_MARKER,
     SEARCH_START_MARKER,
+    is_outgoing_prompt,
     is_patch_payload,
+    is_request_payload,
 )
 from ai_kit.core.git_repo import norm_sha8
 from ai_kit.core.verify_output import compact_verify_error
@@ -73,6 +76,83 @@ def test_is_patch_payload_tolerates_trailing_whitespace_on_markers():
 
 def test_run_verify_no_commands_returns_0(tmp_path: Path):
     assert watcher_mod.run_verify(tmp_path, None) == 0
+
+
+def test_run_verify_and_invoke_verify_skip_allowlist_unless_full_or_no_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    import json
+
+    _make_py_project(tmp_path)
+    (tmp_path / "README.md").write_text("# Docs\n", encoding="utf-8")
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "guide.RST").write_text("Guide\n", encoding="utf-8")
+    (tmp_path / ".ai" / "archive").mkdir(parents=True)
+    (tmp_path / ".ai" / "current-task.md").write_text("# Task\n", encoding="utf-8")
+    (tmp_path / ".ai" / "current-map.md").write_text("# Map\n", encoding="utf-8")
+    (tmp_path / ".ai" / "archive" / "old.txt").write_text("old\n", encoding="utf-8")
+
+    snap_allow = tmp_path / ".ai" / "undo" / "snap_allow"
+    snap_allow.mkdir(parents=True)
+    (snap_allow / "manifest.json").write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {"rel_path": "README.md"},
+                    {"rel_path": "docs\\guide.RST"},
+                    {"rel_path": ".ai/current-task.md"},
+                    {"rel_path": ".ai/current-map.md"},
+                    {"rel_path": ".ai/archive/old.txt"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ran: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        ran.append(cmd)
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    assert watcher_mod.run_verify(tmp_path, None, undo_snapshot=snap_allow) == 0
+    assert ran == []
+    assert "пропущен" in capsys.readouterr().out
+
+    assert watcher_mod._invoke_verify(tmp_path, "custom-cmd", undo_snapshot=snap_allow) == 0
+    assert ran == []
+
+    assert watcher_mod.run_verify(tmp_path, None, undo_snapshot=snap_allow, full_verify=True) == 0
+    assert len(ran) == 2
+
+    ran.clear()
+    assert watcher_mod._invoke_verify(tmp_path, None, undo_snapshot=snap_allow, full_verify=True) == 0
+    assert len(ran) == 2
+
+    ran.clear()
+    assert watcher_mod.run_verify(tmp_path, None, undo_snapshot=None) == 0
+    assert len(ran) == 3
+
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "config.toml").write_text("k = 1\n", encoding="utf-8")
+    snap_cfg = tmp_path / ".ai" / "undo" / "snap_cfg"
+    snap_cfg.mkdir(parents=True)
+    (snap_cfg / "manifest.json").write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {"rel_path": "README.md"},
+                    {"rel_path": "pkg\\config.toml"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    ran.clear()
+    assert watcher_mod.run_verify(tmp_path, None, undo_snapshot=snap_cfg) == 0
+    assert len(ran) == 2
 
 
 def test_run_verify_failure_copies_last_45_lines_to_clipboard(
@@ -570,23 +650,23 @@ def test_handle_watch_verify_notifies_before_step_done_with_and_without_auto_dif
     watcher_mod._handle_watch_verify(ctx_diff_ok, "patch", None)
     assert events == [
         "verify",
+        "step_done:watch=True:done=False:no_done=False",
         "diff:review",
         f"notify:ai-apply ✅:Проверено и diff (review) в буфере ({tmp_path.name})",
-        "step_done:watch=True:done=False:no_done=False",
     ]
 
-    # 2. auto_diff fails -> warning notify before step_done
+    # 2. auto_diff fails -> warning notify after step_done
     events.clear()
     diff_rc["code"] = 2
     watcher_mod._handle_watch_verify(ctx_diff_ok, "patch", None)
     assert events == [
         "verify",
+        "step_done:watch=True:done=False:no_done=False",
         "diff:review",
         "notify:ai-apply ⚠️:Проверено, но ai-diff завершился (2)",
-        "step_done:watch=True:done=False:no_done=False",
     ]
 
-    # 3. no auto_diff -> notify before step_done
+    # 3. no auto_diff -> notify after step_done
     events.clear()
     ctx_plain = watcher_mod._WatchCtx(
         repo_root=tmp_path,
@@ -600,8 +680,8 @@ def test_handle_watch_verify_notifies_before_step_done_with_and_without_auto_dif
     watcher_mod._handle_watch_verify(ctx_plain, "patch", None)
     assert events == [
         "verify",
-        f"notify:ai-apply ✅:Фиксы применены и проверены ({tmp_path.name})",
         "step_done:watch=True:done=False:no_done=False",
+        f"notify:ai-apply ✅:Фиксы применены и проверены ({tmp_path.name})",
     ]
 
     # 4. verify fails -> neither auto_diff nor step_done runs
@@ -646,3 +726,525 @@ def test_patch_touches_task_file_includes_map_file_and_skips_step_done(
     watcher_mod._maybe_handle_step_done(tmp_path, map_patch, watch=True)
     watcher_mod._maybe_handle_step_done(tmp_path, map_patch_mixed, watch=True)
     assert calls == []
+
+
+def test_watch_patch_reject_normal_copies_hint_sha_and_prevents_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    target = tmp_path / "app.py"
+    target.write_text("def greet():\n    x = 1\n    return x\n", encoding="utf-8")
+    expected_sha = norm_sha8(target.read_text(encoding="utf-8"))
+    bad_patch = (
+        "FILE: app.py\n"
+        f"{SEARCH_START_MARKER}\n"
+        "def greet():\n"
+        "    x = 999\n"
+        "    return x\n"
+        f"{BLOCK_SEP_MARKER}\n"
+        "def greet():\n"
+        "    return 2\n"
+        f"{SEARCH_END_MARKER}\n"
+    )
+    clip = {"text": "initial"}
+    polls = {"n": 0}
+    notes: list[tuple[str, str]] = []
+
+    def fake_read() -> str:
+        polls["n"] += 1
+        if polls["n"] == 2:
+            clip["text"] = bad_patch
+        elif polls["n"] >= 6:
+            raise KeyboardInterrupt
+        return clip["text"]
+
+    monkeypatch.setattr(watcher_mod, "read_clipboard", fake_read)
+    monkeypatch.setattr(
+        watcher_mod, "write_clipboard", lambda t: clip.__setitem__("text", t) or True
+    )
+    monkeypatch.setattr(watcher_mod, "notify_user", lambda t, m: notes.append((t, m)))
+    monkeypatch.setattr(watcher_mod.time, "sleep", lambda _s: None)
+
+    args = apply_mod.build_parser().parse_args(["--watch"])
+    assert watcher_mod._watch_loop(tmp_path, args, None, 16000, "") == 0
+
+    fb = clip["text"]
+    assert fb.startswith(PATCH_REJECT_MARKER)
+    assert f"- `app.py` `[sha:{expected_sha}]`" in fb
+    assert "SEARCH-блок не найден в app.py" in fb
+    assert "Ближайший фрагмент" in fb
+    assert is_outgoing_prompt(fb)
+    assert not is_patch_payload(fb)
+    assert not is_request_payload(fb)
+    assert len(notes) == 1
+    assert "буфере" in notes[0][1]
+
+    # Re-polling the generated reject feedback must not trigger another reject
+    ctx = watcher_mod._WatchCtx(
+        repo_root=tmp_path,
+        args=args,
+        verify_cmd=None,
+        max_req_tokens=16000,
+        auto_diff_mode="",
+        auto_diff_runner=None,
+        last_hash="different",
+    )
+    notes.clear()
+    watcher_mod._process_watch_clipboard(ctx, fb, watcher_mod._hash_text(fb))
+    assert notes == []
+
+
+def test_watch_patch_reject_security_suppresses_content_hint_and_sha(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("OUTSIDE_SECRET_DATA", encoding="utf-8")
+    existing = repo / "secret.py"
+    existing.write_text("SECRET_TOKEN = 'super-secret-value'\n", encoding="utf-8")
+    normal = repo / "normal.py"
+    normal.write_text("def f():\n    val = 1\n    return val\n", encoding="utf-8")
+    bad_utf8 = repo / "bin.dat"
+    bad_utf8.write_bytes(b"\xff\xfe\x00\x80")
+
+    link = repo / "link.txt"
+    try:
+        link.symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip("symbolic links are not supported in this environment")
+
+    security_payloads = [
+        f"FILE: ../outside.txt\n{SEARCH_START_MARKER}\nOUT\n{BLOCK_SEP_MARKER}\nX\n{SEARCH_END_MARKER}\n",
+        f"FILE: link.txt\n{SEARCH_START_MARKER}\nOUT\n{BLOCK_SEP_MARKER}\nX\n{SEARCH_END_MARKER}\n",
+        _write_block(".ai/undo/snap/f.txt", "x"),
+        f"FILE: bin.dat\n{SEARCH_START_MARKER}\na\n{BLOCK_SEP_MARKER}\nb\n{SEARCH_END_MARKER}\n",
+        _write_block("secret.py", "new")
+        + f"FILE: normal.py\n{SEARCH_START_MARKER}\ndef f():\n    val = 999\n    return val\n"
+        + f"{BLOCK_SEP_MARKER}\npass\n{SEARCH_END_MARKER}\n",
+    ]
+    clip = {"text": ""}
+    notes: list[tuple[str, str]] = []
+    monkeypatch.setattr(watcher_mod, "read_clipboard", lambda: clip["text"])
+    monkeypatch.setattr(
+        watcher_mod, "write_clipboard", lambda t: clip.__setitem__("text", t) or True
+    )
+    monkeypatch.setattr(watcher_mod, "notify_user", lambda t, m: notes.append((t, m)))
+
+    args = apply_mod.build_parser().parse_args(["--watch"])
+    for payload in security_payloads:
+        clip["text"] = payload
+        ctx = watcher_mod._WatchCtx(
+            repo_root=repo,
+            args=args,
+            verify_cmd=None,
+            max_req_tokens=16000,
+            auto_diff_mode="",
+            auto_diff_runner=None,
+            last_hash=watcher_mod._hash_text(payload),
+        )
+        watcher_mod._process_watch_clipboard(ctx, payload, ctx.last_hash)
+        fb = clip["text"]
+        assert fb.startswith(PATCH_REJECT_MARKER)
+        assert ctx.last_hash == watcher_mod._hash_text(fb)
+        assert "OUTSIDE_SECRET_DATA" not in fb
+        assert "super-secret-value" not in fb
+        assert "Ближайший фрагмент" not in fb
+        assert "[sha:" not in fb
+        assert is_outgoing_prompt(fb)
+        assert not is_patch_payload(fb)
+
+
+def test_watch_mixed_request_and_patch_sends_reject_feedback_and_updates_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    mixed = "<<<<<<< REQUEST\nREAD: a.py\n>>>>>>> END\n" + _write_block("a.py", "x")
+    clip = {"text": mixed}
+    notes: list[tuple[str, str]] = []
+    monkeypatch.setattr(watcher_mod, "read_clipboard", lambda: clip["text"])
+    monkeypatch.setattr(
+        watcher_mod, "write_clipboard", lambda t: clip.__setitem__("text", t) or True
+    )
+    monkeypatch.setattr(watcher_mod, "notify_user", lambda t, m: notes.append((t, m)))
+
+    args = apply_mod.build_parser().parse_args(["--watch"])
+    ctx = watcher_mod._WatchCtx(
+        repo_root=tmp_path,
+        args=args,
+        verify_cmd=None,
+        max_req_tokens=16000,
+        auto_diff_mode="",
+        auto_diff_runner=None,
+        last_hash=watcher_mod._hash_text(mixed),
+    )
+    watcher_mod._process_watch_clipboard(ctx, mixed, ctx.last_hash)
+    fb = clip["text"]
+    assert fb.startswith(PATCH_REJECT_MARKER)
+    assert "REQUEST" in fb
+    assert ctx.last_hash == watcher_mod._hash_text(fb)
+    assert is_outgoing_prompt(fb)
+    assert not is_patch_payload(fb)
+    assert not is_request_payload(fb)
+    assert len(notes) == 1
+
+
+def _write_plan(tmp_path: Path, body: str) -> None:
+    ai_dir = tmp_path / ".ai"
+    ai_dir.mkdir(parents=True, exist_ok=True)
+    (ai_dir / "current-task.md").write_text(body, encoding="utf-8")
+
+
+def _write_snapshot_manifest(tmp_path: Path, name: str, rel_paths: list[str]) -> Path:
+    import json
+
+    snap = tmp_path / ".ai" / "undo" / name
+    snap.mkdir(parents=True, exist_ok=True)
+    (snap / "manifest.json").write_text(
+        json.dumps({"entries": [{"rel_path": rel} for rel in rel_paths]}),
+        encoding="utf-8",
+    )
+    return snap
+
+
+def test_is_shared_or_config_path_and_has_pytest_testmon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    for shared_rel in (
+        "pyproject.toml",
+        "pkg/config.toml",
+        "tests/conftest.py",
+        "src/pkg/__init__.py",
+        "src/ai_kit/core/contracts.py",
+        "src/ai_kit/core/config.py",
+        "src/shared/utils.py",
+        "pkg/common/helpers.py",
+        "requirements-dev.txt",
+        ".github/workflows/ci.yml",
+        "ruff.toml",
+    ):
+        assert watcher_mod._is_shared_or_config_path(shared_rel), shared_rel
+
+    for normal_rel in (
+        "src/ai_kit/core/watcher.py",
+        "src/app/feature.py",
+        "tests/test_watcher.py",
+        "README.md",
+        ".ai/current-task.md",
+    ):
+        assert not watcher_mod._is_shared_or_config_path(normal_rel), normal_rel
+
+    assert not watcher_mod._has_pytest_testmon(tmp_path, None)
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd, returncode=0, stdout="options:\n  --testmon"
+        ),
+    )
+    assert watcher_mod._has_pytest_testmon(tmp_path, "pytest")
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, returncode=0, stdout="options:\n  -q"),
+    )
+    assert not watcher_mod._has_pytest_testmon(tmp_path, "pytest")
+
+    def boom(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise OSError("failed")
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    assert not watcher_mod._has_pytest_testmon(tmp_path, "pytest")
+
+
+def test_two_tier_verify_intermediate_step_uses_paired_or_changed_tests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pytest_bin, ruff_bin = _make_py_project(tmp_path)
+    _write_plan(tmp_path, "# Task\n- [ ] Шаг 1\n- [ ] Шаг 2\n")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "src" / "other.py").write_text("y = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_mod.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_other.py").write_text("def test_o(): pass\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text("# Doc\n", encoding="utf-8")
+
+    snap_paired = _write_snapshot_manifest(tmp_path, "snap_paired", ["src/mod.py", "README.md"])
+    ran: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        ran.append(cmd)
+        if cmd == [str(pytest_bin), "--help"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="usage: pytest [-q]")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert watcher_mod.run_verify(tmp_path, None, undo_snapshot=snap_paired) == 0
+    assert ran == [
+        [str(pytest_bin), "--help"],
+        [str(ruff_bin), "check", "--fix", "src/mod.py"],
+        [str(pytest_bin), "-q", "--tb=short", "tests/test_mod.py"],
+        [str(ruff_bin), "check", "src/mod.py"],
+    ]
+
+    ran.clear()
+    snap_test_only = _write_snapshot_manifest(tmp_path, "snap_test", ["tests/test_mod.py"])
+    assert watcher_mod.run_verify(tmp_path, None, undo_snapshot=snap_test_only) == 0
+    assert ran == [
+        [str(pytest_bin), "--help"],
+        [str(ruff_bin), "check", "--fix", "tests/test_mod.py"],
+        [str(pytest_bin), "-q", "--tb=short", "tests/test_mod.py"],
+        [str(ruff_bin), "check", "tests/test_mod.py"],
+    ]
+
+
+def test_two_tier_verify_uses_testmon_and_treats_deselected_exit5_as_ok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pytest_bin, ruff_bin = _make_py_project(tmp_path)
+    _write_plan(tmp_path, "# Task\n- [ ] Шаг 1\n- [ ] Шаг 2\n")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "orphan.py").write_text("x = 1\n", encoding="utf-8")
+    snap = _write_snapshot_manifest(tmp_path, "snap_tm", ["src/orphan.py"])
+
+    ran: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        ran.append(cmd)
+        if cmd == [str(pytest_bin), "--help"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="  --testmon")
+        if cmd == [str(pytest_bin), "-q", "--tb=short", "--testmon"]:
+            return subprocess.CompletedProcess(cmd, returncode=5, stdout="5 deselected in 0.01s")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert watcher_mod.run_verify(tmp_path, None, undo_snapshot=snap) == 0
+    assert ran == [
+        [str(pytest_bin), "--help"],
+        [str(ruff_bin), "check", "--fix", "src/orphan.py"],
+        [str(pytest_bin), "-q", "--tb=short", "--testmon"],
+        [str(ruff_bin), "check", "src/orphan.py"],
+    ]
+
+
+def test_two_tier_verify_escalates_to_full_on_all_conditions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pytest_bin, ruff_bin = _make_py_project(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    for name in ("a", "b", "c", "d"):
+        (tmp_path / "src" / f"{name}.py").write_text("v = 1\n", encoding="utf-8")
+        (tmp_path / "tests" / f"test_{name}.py").write_text("def test_x(): pass\n", encoding="utf-8")
+    (tmp_path / "src" / "orphan.py").write_text("v = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "conftest.py").write_text("", encoding="utf-8")
+
+    ran: list[list[str]] = []
+    testmon_enabled = {"on": True}
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        ran.append(cmd)
+        if cmd == [str(pytest_bin), "--help"]:
+            out = "--testmon" if testmon_enabled["on"] else "-q"
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout=out)
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    snap_one = _write_snapshot_manifest(tmp_path, "snap_one", ["src/a.py"])
+    snap_many = _write_snapshot_manifest(
+        tmp_path, "snap_many", ["src/a.py", "src/b.py", "src/c.py", "src/d.py"]
+    )
+    snap_shared = _write_snapshot_manifest(tmp_path, "snap_shared", ["tests/conftest.py"])
+    snap_orphan = _write_snapshot_manifest(tmp_path, "snap_orphan", ["src/orphan.py"])
+
+    def assert_full_ran() -> None:
+        assert [str(pytest_bin), "-q", "--tb=short"] in ran
+        assert [str(ruff_bin), "check", "."] in ran
+
+    # 1. Missing plan -> full
+    ran.clear()
+    assert watcher_mod.run_verify(tmp_path, None, undo_snapshot=snap_one) == 0
+    assert_full_ran()
+
+    # 2. Plan without checklist -> full
+    _write_plan(tmp_path, "# Task\nJust text without checkboxes.\n")
+    ran.clear()
+    assert watcher_mod.run_verify(tmp_path, None, undo_snapshot=snap_one) == 0
+    assert_full_ran()
+
+    # 3. Final step -> full
+    _write_plan(tmp_path, "# Task\n- [x] Шаг 1\n- [ ] Шаг 2\n")
+    ran.clear()
+    assert watcher_mod.run_verify(tmp_path, None, undo_snapshot=snap_one) == 0
+    assert_full_ran()
+
+    # Intermediate step for remaining checks
+    _write_plan(tmp_path, "# Task\n- [ ] Шаг 1\n- [ ] Шаг 2\n")
+
+    # 4. --full-verify -> full
+    ran.clear()
+    assert watcher_mod.run_verify(tmp_path, None, undo_snapshot=snap_one, full_verify=True) == 0
+    assert_full_ran()
+
+    # 5. undo_snapshot is None -> full
+    ran.clear()
+    assert watcher_mod.run_verify(tmp_path, None, undo_snapshot=None) == 0
+    assert_full_ran()
+
+    # 6. > 3 files -> full
+    ran.clear()
+    assert watcher_mod.run_verify(tmp_path, None, undo_snapshot=snap_many) == 0
+    assert_full_ran()
+
+    # 7. shared/config file (even with --testmon) -> full
+    ran.clear()
+    assert watcher_mod.run_verify(tmp_path, None, undo_snapshot=snap_shared) == 0
+    assert_full_ran()
+
+    # 8. Missing paired test without --testmon -> full
+    testmon_enabled["on"] = False
+    ran.clear()
+    assert watcher_mod.run_verify(tmp_path, None, undo_snapshot=snap_orphan) == 0
+    assert_full_ran()
+
+
+def test_watch_loop_and_handle_watch_verify_forward_full_verify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    seen_full: list[bool] = []
+
+    def fake_invoke(
+        repo_root: Path,
+        verify_cmd: str | None,
+        *,
+        allow_autofix: bool = True,
+        undo_snapshot: Path | None = None,
+        full_verify: bool = False,
+    ) -> int:
+        seen_full.append(full_verify)
+        return 0
+
+    monkeypatch.setattr(watcher_mod, "_invoke_verify", fake_invoke)
+    monkeypatch.setattr(watcher_mod, "notify_user", lambda *a, **k: None)
+    monkeypatch.setattr(watcher_mod, "_maybe_handle_step_done", lambda *a, **k: None)
+    monkeypatch.setattr(watcher_mod.time, "sleep", lambda _s: None)
+
+    patch = _write_block("w.txt", "hello", directive="NEW_FILE")
+    reads = {"n": 0}
+
+    def fake_read() -> str:
+        reads["n"] += 1
+        if reads["n"] == 2:
+            return patch
+        if reads["n"] >= 4:
+            raise KeyboardInterrupt
+        return "initial"
+
+    monkeypatch.setattr(watcher_mod, "read_clipboard", fake_read)
+    args = apply_mod.build_parser().parse_args(["--watch", "--verify", "--full-verify"])
+    assert watcher_mod._watch_loop(tmp_path, args, None, 16000, "", full_verify=True) == 0
+    assert seen_full == [True]
+
+
+def test_handle_watch_verify_step_done_runs_next_step_ctx_or_full_gate_auto_diff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pytest_bin, _ruff_bin = _make_py_project(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_mod.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text("# Doc\n", encoding="utf-8")
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if cmd == [str(pytest_bin), "--help"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="usage: pytest [-q]")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    clip_state = {"text": "initial"}
+    notes: list[tuple[str, str]] = []
+    ctx_calls: list[Path] = []
+    diff_calls: list[str] = []
+    ctx_rc = {"code": 0}
+
+    def fake_next_ctx(root: Path) -> int:
+        ctx_calls.append(root)
+        clip_state["text"] = f"next-ctx-{len(ctx_calls)}"
+        return ctx_rc["code"]
+
+    def fake_diff(_root: Path, mode: str) -> int:
+        diff_calls.append(mode)
+        clip_state["text"] = f"diff-{len(diff_calls)}"
+        return 0
+
+    monkeypatch.setattr(watcher_mod, "read_clipboard", lambda: clip_state["text"])
+    monkeypatch.setattr(watcher_mod, "notify_user", lambda t, m: notes.append((t, m)))
+
+    snap_code = _write_snapshot_manifest(tmp_path, "snap_code", ["src/mod.py"])
+    snap_doc = _write_snapshot_manifest(tmp_path, "snap_doc", ["README.md"])
+
+    # 1. Intermediate step not marked (--no-done) + Tier 1 fast verify -> NO auto_diff
+    _write_plan(tmp_path, "# Task\n- [ ] Шаг 1\n- [ ] Шаг 2\n")
+    args_no_done = apply_mod.build_parser().parse_args(["--watch", "--verify", "--no-done"])
+    ctx = watcher_mod._WatchCtx(
+        repo_root=tmp_path,
+        args=args_no_done,
+        verify_cmd=None,
+        max_req_tokens=16000,
+        auto_diff_mode="review",
+        auto_diff_runner=fake_diff,
+        next_step_ctx_runner=fake_next_ctx,
+        last_hash="stale",
+    )
+    watcher_mod._handle_watch_verify(ctx, _write_block("src/mod.py", "x = 2"), snap_code)
+    assert ctx_calls == []
+    assert diff_calls == []
+
+    # 2. Allowlist-skip + --no-done -> NO auto_diff
+    notes.clear()
+    watcher_mod._handle_watch_verify(ctx, _write_block("README.md", "# Updated"), snap_doc)
+    assert ctx_calls == []
+    assert diff_calls == []
+
+    # 3. Intermediate step marked (--done) -> runs next_step_ctx_runner, syncs last_hash, skips auto_diff
+    notes.clear()
+    args_done = apply_mod.build_parser().parse_args(["--watch", "--verify", "--done"])
+    ctx_done = watcher_mod._WatchCtx(
+        repo_root=tmp_path,
+        args=args_done,
+        verify_cmd=None,
+        max_req_tokens=16000,
+        auto_diff_mode="review",
+        auto_diff_runner=fake_diff,
+        next_step_ctx_runner=fake_next_ctx,
+        last_hash="stale",
+        full_verify=True,
+    )
+    watcher_mod._handle_watch_verify(ctx_done, _write_block("src/mod.py", "x = 3"), snap_code)
+    assert ctx_calls == [tmp_path]
+    assert diff_calls == []
+    assert ctx_done.last_hash == watcher_mod._hash_text("next-ctx-1")
+    assert notes[-1][0] == "ai-apply ✅"
+    assert "контекст следующего шага" in notes[-1][1]
+
+    # 4. Final step marked (--done) -> full verify gate runs auto_diff, skips next_step_ctx_runner
+    notes.clear()
+    watcher_mod._handle_watch_verify(ctx_done, _write_block("src/mod.py", "x = 4"), snap_code)
+    assert ctx_calls == [tmp_path]
+    assert diff_calls == ["review"]
+    assert ctx_done.last_hash == watcher_mod._hash_text("diff-1")
+    assert "diff (review)" in notes[-1][1]
+
+    # 5. Non-zero next_step_ctx_runner -> warning notify and last_hash synced
+    _write_plan(tmp_path, "# Task\n- [ ] Шаг 1\n- [ ] Шаг 2\n")
+    notes.clear()
+    ctx_calls.clear()
+    ctx_rc["code"] = 2
+    watcher_mod._handle_watch_verify(ctx_done, _write_block("src/mod.py", "x = 5"), snap_code)
+    assert ctx_calls == [tmp_path]
+    assert ctx_done.last_hash == watcher_mod._hash_text("next-ctx-1")
+    assert notes[-1] == ("ai-apply ⚠️", "Шаг выполнен, но ai-ctx code завершился (2)")

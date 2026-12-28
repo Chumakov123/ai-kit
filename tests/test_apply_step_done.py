@@ -19,7 +19,7 @@ from ai_kit.core.contracts import (
     SEARCH_END_MARKER,
     SEARCH_START_MARKER,
 )
-from ai_kit.core.task_plan import ARCHIVE_DIR_REL, TASK_FILE_REL
+from ai_kit.core.task_plan import ARCHIVE_DIR_REL, MAP_FILE_REL, TASK_FILE_REL
 
 PLAN_TWO_STEPS = (
     "# План: Демо\n\n"
@@ -76,6 +76,7 @@ def _setup_repo(
         task_file.write_text(plan_text, encoding="utf-8")
     monkeypatch.setattr(apply_mod, "find_repo_root", lambda require_git=True: tmp_path)
     monkeypatch.setattr(apply_mod, "load_config", lambda root: AiKitConfig())
+    monkeypatch.setattr(apply_mod, "_run_next_step_ctx", lambda _root: 0)
     return task_file
 
 
@@ -101,7 +102,7 @@ def test_done_flag_marks_intermediate_step_and_prints_new_chat_hint(
     assert "2/2" in out
 
 
-def test_done_flag_on_last_step_marks_checked_and_archives_plan(
+def test_done_flag_on_last_step_keeps_completed_plan_and_defers_archive(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -112,16 +113,16 @@ def test_done_flag_on_last_step_marks_checked_and_archives_plan(
 
     assert apply_mod.main(["--verify", "--done"]) == 0
 
-    assert not task_file.exists()
-    archived = list((tmp_path / ARCHIVE_DIR_REL).glob("*.md"))
-    assert len(archived) == 1
-    archived_text = archived[0].read_text(encoding="utf-8")
-    assert "- [x] Шаг 1: Создать модуль `app.py`" in archived_text
-    assert "- [x] Шаг 2: Добавить тесты" in archived_text
+    assert task_file.is_file()
+    updated_text = task_file.read_text(encoding="utf-8")
+    assert "- [x] Шаг 1: Создать модуль `app.py`" in updated_text
+    assert "- [x] Шаг 2: Добавить тесты" in updated_text
+    assert not (tmp_path / ARCHIVE_DIR_REL).exists()
 
     out = capsys.readouterr().out
     assert "Шаг 2/2 отмечен выполненным" in out
-    assert "архивирован" in out
+    assert "--archive" in out
+    assert TASK_FILE_REL in out
     assert "новый чат" in out
 
 
@@ -394,10 +395,9 @@ def test_watch_loop_done_with_auto_diff_syncs_last_hash_and_archives(
 
     assert diff_saw_task_before_archive == [True]
     assert clipboard_state["text"] == "diff-clipboard-output"
-    assert not task_file.exists()
-    archived = list((tmp_path / ARCHIVE_DIR_REL).glob("*.md"))
-    assert len(archived) == 1
-    assert "- [x] Шаг 2: Добавить тесты" in archived[0].read_text(encoding="utf-8")
+    assert task_file.is_file()
+    assert "- [x] Шаг 2: Добавить тесты" in task_file.read_text(encoding="utf-8")
+    assert not (tmp_path / ARCHIVE_DIR_REL).exists()
 
 
 def test_watch_loop_tty_ctrl_c_at_prompt_skips_step_and_continues_watch(
@@ -494,9 +494,9 @@ def test_watch_confirm_notification_yes_no_skips_input_and_runs_after_notify(
     watcher_mod._handle_watch_verify(ctx, patch, None)
 
     assert len(events) == 2
-    assert events[0].startswith("notify:ai-apply ✅:")
-    assert events[1].startswith("confirm:ai-apply: шаг 1/2:")
-    assert "Создать модуль" in events[1]
+    assert events[0].startswith("confirm:ai-apply: шаг 1/2:")
+    assert "Создать модуль" in events[0]
+    assert events[1].startswith("notify:ai-apply ✅:")
     assert "--done" not in capsys.readouterr().err
     expected_marker = "- [x] Шаг 1:" if decision else "- [ ] Шаг 1:"
     assert expected_marker in task_file.read_text(encoding="utf-8")
@@ -622,3 +622,118 @@ def test_watch_done_and_no_done_skip_confirm_notification(
     )
     watcher_mod._handle_watch_verify(ctx_done, patch, None)
     assert "- [x] Шаг 1:" in task_file.read_text(encoding="utf-8")
+
+
+def test_writing_new_plan_archives_completed_plan_and_preserves_undo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    completed_plan = (
+        "# План: Старый\n\n"
+        "## Шаги\n"
+        "- [x] Шаг 1: Готово\n"
+        "- [x] Шаг 2: Тоже готово\n"
+    )
+    new_plan = "# План: Новый\n\n## Шаги\n- [ ] Шаг 1: Начать заново\n"
+    task_file = _setup_repo(tmp_path, monkeypatch, completed_plan)
+    map_file = tmp_path / MAP_FILE_REL
+    map_file.write_text("# Old map\n", encoding="utf-8")
+
+    # dry-run must not archive
+    assert (
+        apply_mod.apply_patch_text(
+            _write_block(TASK_FILE_REL, new_plan.rstrip("\n"), directive="WRITE"),
+            tmp_path,
+            dry_run=True,
+        )
+        == 0
+    )
+    assert not (tmp_path / ARCHIVE_DIR_REL).exists()
+    assert task_file.read_text(encoding="utf-8") == completed_plan
+
+    # rollback on failing op must not archive
+    failing_batch = _write_block(
+        TASK_FILE_REL, new_plan.rstrip("\n"), directive="WRITE"
+    ) + _patch_block("missing.py", "a", "b")
+    assert apply_mod.apply_patch_text(failing_batch, tmp_path) == 1
+    assert not (tmp_path / ARCHIVE_DIR_REL).exists()
+    assert task_file.read_text(encoding="utf-8") == completed_plan
+
+    # snapshot_writer failure must not archive or clear map
+    def fail_snapshot(_root: Path, _writes: object) -> Path:
+        raise OSError("snapshot failed")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(apply_mod, "create_undo_snapshot", fail_snapshot)
+        assert (
+            apply_mod.apply_patch_text(
+                _write_block(TASK_FILE_REL, new_plan.rstrip("\n"), directive="WRITE"),
+                tmp_path,
+            )
+            == 1
+        )
+    assert not (tmp_path / ARCHIVE_DIR_REL).exists()
+    assert map_file.is_file()
+    assert task_file.read_text(encoding="utf-8") == completed_plan
+
+    # write_bytes failure must not archive or clear map
+    def fail_write(self: Path, data: bytes) -> int:
+        raise OSError("disk full")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "write_bytes", fail_write)
+        assert (
+            apply_mod.apply_patch_text(
+                _write_block(TASK_FILE_REL, new_plan.rstrip("\n"), directive="WRITE"),
+                tmp_path,
+            )
+            == 1
+        )
+    assert not (tmp_path / ARCHIVE_DIR_REL).exists()
+    assert map_file.is_file()
+    assert task_file.read_text(encoding="utf-8") == completed_plan
+
+    # valid WRITE archives completed plan, clears map, writes new plan, and supports undo
+    assert (
+        apply_mod.apply_patch_text(
+            _write_block(TASK_FILE_REL, new_plan.rstrip("\n"), directive="WRITE"),
+            tmp_path,
+        )
+        == 0
+    )
+    archived = list((tmp_path / ARCHIVE_DIR_REL).glob("*.md"))
+    assert len(archived) == 1
+    assert archived[0].read_text(encoding="utf-8") == completed_plan
+    assert not map_file.exists()
+    assert task_file.read_text(encoding="utf-8") == new_plan
+
+    assert apply_mod.main(["--undo"]) == 0
+    assert task_file.read_text(encoding="utf-8") == completed_plan
+
+
+def test_writing_new_plan_does_not_archive_incomplete_or_patched_plan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    task_file = _setup_repo(tmp_path, monkeypatch, PLAN_LAST_STEP)
+    assert (
+        apply_mod.apply_patch_text(
+            _write_block(TASK_FILE_REL, "# Новый\n- [ ] Шаг 1", directive="NEW_FILE"),
+            tmp_path,
+        )
+        == 0
+    )
+    assert not (tmp_path / ARCHIVE_DIR_REL).exists()
+    assert task_file.read_text(encoding="utf-8") == "# Новый\n- [ ] Шаг 1\n"
+
+    completed = "# План\n- [x] Шаг 1\n"
+    task_file.write_text(completed, encoding="utf-8")
+    assert (
+        apply_mod.apply_patch_text(
+            _patch_block(TASK_FILE_REL, "# План", "# План v2"),
+            tmp_path,
+        )
+        == 0
+    )
+    assert not (tmp_path / ARCHIVE_DIR_REL).exists()
+    assert "# План v2" in task_file.read_text(encoding="utf-8")

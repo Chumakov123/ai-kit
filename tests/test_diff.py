@@ -10,6 +10,7 @@ from ai_kit.commands.diff import (
     main,
     safe_truncate_md,
 )
+from ai_kit.core.config import read_current_task
 from ai_kit.core.stack import detect_stack
 
 
@@ -44,6 +45,23 @@ def test_safe_truncate_md_closes_open_fence():
     assert "[truncated" in truncated
 
 
+def test_diff_untracked_excludes_testmondata(tmp_path: Path, monkeypatch, capsys):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], check=True, cwd=repo, capture_output=True)
+    (repo / "pyproject.toml").write_text('[project]\nrequires-python=">=3.11"\n', encoding="utf-8")
+    (repo / "feature.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+    (repo / ".testmondata").write_bytes(b"SQLite format 3\x00testmon")
+    (repo / ".testmondata-wal").write_bytes(b"wal-data")
+
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+    assert main(["--stdout", "-N"]) == 0
+    out = capsys.readouterr().out
+    assert "feature.py" in out
+    assert ".testmondata" not in out
+
+
 def test_build_intent_block_reads_ticket_and_task(tmp_path: Path):
     (tmp_path / ".ai").mkdir()
     (tmp_path / ".ai" / "current-task.md").write_text("Fix login crash", encoding="utf-8")
@@ -56,6 +74,41 @@ def test_build_intent_block_reads_ticket_and_task(tmp_path: Path):
     assert "PAY-123" in block
     assert "Prevent NPE" in block
     assert "Fix login crash" in block
+
+
+def test_diff_includes_completed_task_while_default_read_skips_it(
+    tmp_path: Path, monkeypatch, capsys
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], check=True, cwd=repo, capture_output=True)
+    (repo / "pyproject.toml").write_text('[project]\nrequires-python=">=3.11"\n', encoding="utf-8")
+    (repo / "feature.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+    (repo / ".ai").mkdir()
+    (repo / ".ai" / "current-task.md").write_text(
+        "# Task: Completed feature\n\n## Steps\n- [x] Шаг 1: Implement feature\n",
+        encoding="utf-8",
+    )
+
+    assert read_current_task(repo) == ""
+    assert read_current_task(repo, errors="replace") == ""
+    assert read_current_task(repo, max_lines=40) == ""
+
+    block = build_intent_block(
+        repo,
+        branch="main",
+        explicit_intent="",
+        base_ref="HEAD",
+    )
+    assert "Completed feature" in block
+    assert "Шаг 1: Implement feature" in block
+
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+    assert main(["--stdout", "-N"]) == 0
+    out = capsys.readouterr().out
+    assert "Current task (.ai/current-task.md)" in out
+    assert "Completed feature" in out
 
 
 def test_diff_main_blocks_secrets_in_git_repo(tmp_path: Path, monkeypatch):

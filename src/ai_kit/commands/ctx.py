@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Literal
 
 from ai_kit.core.android import get_repomix_ignores, is_ignored_repo_path
-from ai_kit.core.cli_io import emit_output, pick_with_fzf
+from ai_kit.core.cli_io import emit_output, estimate_tokens, pick_with_fzf
+from ai_kit.core.clipboard import write_clipboard
 from ai_kit.core.config import load_config, read_current_task
 from ai_kit.core.contracts import (
     PATCH_BLOCK_INSTRUCTIONS,
@@ -359,6 +360,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-secrets", action="store_true", help="Do not abort if secret scanner flags packed code")
     p.add_argument("--no-prompt", action="store_true", help="Pack context without mode instructions")
     p.add_argument("--stdout", action="store_true", help="Print to stdout instead of clipboard")
+    p.add_argument(
+        "--clipboard",
+        action="store_true",
+        help="Force copying output to clipboard even when stdout is not a TTY",
+    )
     p.add_argument("--max-tokens", type=int, default=None, help="Warn if output exceeds N estimated tokens")
     p.add_argument("targets", nargs="*", help="[map|plan|code|test|audit] [paths...]")
     return p
@@ -536,11 +542,13 @@ def _normalize_stdin_path(raw_p: str, cwd: Path, resolved_root: Path, repo_root:
     return raw_p
 
 
-def _read_stdin_paths(repo_root: Path) -> _TargetSelection:
+def _read_stdin_paths(repo_root: Path, *, allow_empty: bool = False) -> _TargetSelection | None:
     cwd = Path.cwd()
     resolved_root = repo_root.resolve()
     raw_stdin = [ln.strip() for ln in sys.stdin.read().splitlines() if ln.strip()]
     if not raw_stdin:
+        if allow_empty:
+            return None
         print("⚠️  Из stdin не передано ни одного пути.", file=sys.stderr)
         return _TargetSelection(exit_code=1)
     normalized = [_normalize_stdin_path(raw_p, cwd, resolved_root, repo_root) for raw_p in raw_stdin]
@@ -701,7 +709,9 @@ def _resolve_targets(
     if paths:
         return _TargetSelection(paths=paths)
     if not sys.stdin.isatty():
-        return _read_stdin_paths(repo_root)
+        stdin_selection = _read_stdin_paths(repo_root, allow_empty=bool(args.clipboard))
+        if stdin_selection is not None:
+            return stdin_selection
     if args.tree:
         return _TargetSelection(paths=["."])
     return _select_default_paths(
@@ -1373,13 +1383,46 @@ def _emit_packed_context(
         has_docs=bool(args.doc_libs),
         output_len=len(output),
     )
+    large_hint = f"Совет: 'ai-ctx {req.mode} --compress' или 'ai-ctx --tree <путь>'."
+    if args.clipboard and not args.stdout:
+        return _emit_to_clipboard(
+            output,
+            max_tokens=max_tokens,
+            summary_line=summary,
+            large_hint=large_hint,
+        )
     return emit_output(
         output,
         to_stdout=args.stdout,
         max_tokens=max_tokens,
         summary_line=summary,
-        large_hint=f"Совет: 'ai-ctx {req.mode} --compress' или 'ai-ctx --tree <путь>'.",
+        large_hint=large_hint,
     )
+
+
+def _emit_to_clipboard(
+    output: str,
+    *,
+    max_tokens: int,
+    summary_line: str,
+    large_hint: str,
+) -> int:
+    tokens = estimate_tokens(output)
+    if tokens > max_tokens:
+        hint = f" {large_hint}" if large_hint else ""
+        print(
+            f"⚠️  Большой контекст: ~{tokens} токенов (лимит {max_tokens}).{hint}",
+            file=sys.stderr,
+        )
+    if write_clipboard(output):
+        if summary_line:
+            print(f"{summary_line} (~{tokens} токенов)")
+        else:
+            print(f"✅ Скопировано! (~{tokens} токенов)")
+        return 0
+    print("ℹ️  Инструмент буфера обмена не найден, вывожу в stdout:", file=sys.stderr)
+    sys.stdout.write(output if output.endswith("\n") else output + "\n")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:

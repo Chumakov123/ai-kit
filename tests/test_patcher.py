@@ -14,6 +14,7 @@ from ai_kit.core.contracts import (
 )
 from ai_kit.core.git_repo import norm_sha8
 from ai_kit.core.patcher import (
+    PatchFailure,
     _format_link,
     _load_target,
     _print_diff_summary,
@@ -559,3 +560,76 @@ def test_apply_dry_run_partial_and_diff_summary_helpers(
     # _format_link plain label for jetbrains / non-tty
     assert _format_link(target, 12, is_jetbrains=True) == "app.py:12"
     assert _format_link(target, 12, is_jetbrains=False) == "app.py:12"
+
+
+def test_apply_patch_text_records_non_security_out_errors(tmp_path: Path):
+    target = tmp_path / "app.py"
+    target.write_text("def greet():\n    x = 1\n    return x\n", encoding="utf-8")
+    actual_sha = norm_sha8(target.read_text(encoding="utf-8"))
+
+    # SEARCH miss populates hint and actual_sha with is_security=False
+    miss_errors: list[PatchFailure] = []
+    rc = apply_patch_text(
+        _patch_block("app.py", "def greet():\n    x = 999\n    return x", "pass"),
+        tmp_path,
+        out_errors=miss_errors,
+    )
+    assert rc == 1
+    assert len(miss_errors) == 1
+    assert miss_errors[0].is_security is False
+    assert miss_errors[0].rel_path == "app.py"
+    assert miss_errors[0].actual_sha == actual_sha
+    assert "Ближайший фрагмент" in miss_errors[0].hint
+
+    # SHA drift populates actual_sha with is_security=False
+    drift_errors: list[PatchFailure] = []
+    assert (
+        apply_patch_text(
+            _patch_block("app.py", "x = 1", "x = 2", sha="deadbeef"),
+            tmp_path,
+            out_errors=drift_errors,
+        )
+        == 1
+    )
+    assert len(drift_errors) == 1
+    assert drift_errors[0].is_security is False
+    assert drift_errors[0].actual_sha == actual_sha
+
+
+def test_apply_patch_text_marks_security_errors_without_hint_or_sha(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("TOP_SECRET_OUTSIDE", encoding="utf-8")
+
+    existing = repo / "secret.py"
+    existing.write_text("API_KEY = 'do-not-leak'\n", encoding="utf-8")
+    bad_utf8 = repo / "bin.dat"
+    bad_utf8.write_bytes(b"\xff\xfe\x00\x80")
+    big = repo / "big.txt"
+    big.write_text("BIG_CONTENT_LINE\n" * 5, encoding="utf-8")
+    subdir = repo / "dir"
+    subdir.mkdir()
+    link = repo / "sym.txt"
+    _try_symlink(link, outside)
+
+    monkeypatch.setattr(patcher_mod, "MAX_PATCH_FILE_BYTES", 20)
+
+    cases = [
+        _patch_block("../outside.txt", "TOP", "X"),
+        _patch_block("sym.txt", "TOP", "X"),
+        _write_block(".ai/undo/snap/f.txt", "x"),
+        _patch_block("dir", "a", "b"),
+        _patch_block("big.txt", "BIG", "SMALL"),
+        _patch_block("bin.dat", "a", "b"),
+        _write_block("secret.py", "overwrite"),
+    ]
+    for payload in cases:
+        errors: list[PatchFailure] = []
+        assert apply_patch_text(payload, repo, out_errors=errors) == 1
+        assert len(errors) == 1
+        assert errors[0].is_security is True
+        assert errors[0].hint == ""
+        assert errors[0].actual_sha is None

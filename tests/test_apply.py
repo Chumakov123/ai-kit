@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ast
 import io
+import subprocess
 import sys
 from pathlib import Path
 
@@ -17,6 +19,7 @@ from ai_kit.core.contracts import (
     SEARCH_END_MARKER,
     SEARCH_START_MARKER,
 )
+from ai_kit.core.task_plan import ARCHIVE_DIR_REL, MAP_FILE_REL, TASK_FILE_REL
 from ai_kit.core.undo import UNDO_DIR_REL
 
 
@@ -260,3 +263,179 @@ def test_main_max_req_tokens_precedence_and_validation(
         with pytest.raises(SystemExit) as exc:
             main(["--max-req-tokens", bad_value])
         assert exc.value.code != 0
+
+
+def test_main_full_verify_flag_forwards_to_run_once_and_watch_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(apply_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(apply_mod, "load_config", lambda root: AiKitConfig())
+
+    assert apply_mod.build_parser().parse_args(["--full-verify"]).full_verify is True
+
+    invoke_full: list[bool] = []
+    monkeypatch.setattr(
+        apply_mod,
+        "_invoke_verify",
+        lambda root, cmd, *, allow_autofix=True, undo_snapshot=None, full_verify=False: (
+            invoke_full.append(full_verify) or 0
+        ),
+    )
+
+    p1 = _write_block("f1.txt", "1", directive="NEW_FILE")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(p1))
+    assert main(["--verify"]) == 0
+    p2 = _write_block("f2.txt", "2", directive="NEW_FILE")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(p2))
+    assert main(["--full-verify"]) == 0
+    assert invoke_full == [False, True]
+
+    watch_full: list[bool] = []
+    watch_ctx_runners: list[object] = []
+
+    def fake_watch(
+        repo_root: Path,
+        args: object,
+        verify_cmd: str | None,
+        max_req_tokens: int,
+        auto_diff_mode: str = "",
+        *,
+        auto_diff_runner: object = None,
+        next_step_ctx_runner: object = None,
+        full_verify: bool = False,
+    ) -> int:
+        watch_full.append(full_verify)
+        watch_ctx_runners.append(next_step_ctx_runner)
+        return 0
+
+    monkeypatch.setattr(apply_mod, "_watch_loop", fake_watch)
+    assert main(["--watch", "--full-verify"]) == 0
+    assert watch_full == [True]
+    assert watch_ctx_runners == [apply_mod._run_next_step_ctx]
+
+
+def test_main_archive_flag_behaviour_and_conflicts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    monkeypatch.setattr(apply_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(apply_mod, "load_config", lambda root: AiKitConfig())
+
+    # Missing .ai/current-task.md -> returns 1
+    assert main(["--archive"]) == 1
+    assert TASK_FILE_REL in capsys.readouterr().err
+
+    task_file = tmp_path / TASK_FILE_REL
+    map_file = tmp_path / MAP_FILE_REL
+    task_file.parent.mkdir(parents=True, exist_ok=True)
+    task_body = "# План\n- [x] Шаг 1\n"
+    task_file.write_text(task_body, encoding="utf-8")
+    map_file.write_text("# Map\n", encoding="utf-8")
+
+    # Incompatible with --watch and --undo
+    assert main(["--archive", "--watch"]) == 1
+    assert main(["--archive", "--undo"]) == 1
+    assert task_file.is_file()
+    assert not (tmp_path / ARCHIVE_DIR_REL).exists()
+
+    # --dry-run does not move or clear anything
+    assert main(["--archive", "--dry-run"]) == 0
+    assert task_file.is_file()
+    assert map_file.is_file()
+    assert not (tmp_path / ARCHIVE_DIR_REL).exists()
+
+    # Successful --archive
+    capsys.readouterr()
+    assert main(["--archive"]) == 0
+    assert not task_file.exists()
+    assert not map_file.exists()
+    archived = list((tmp_path / ARCHIVE_DIR_REL).glob("*.md"))
+    assert len(archived) == 1
+    assert archived[0].read_text(encoding="utf-8") == task_body
+    assert ".ai/archive/" in capsys.readouterr().out
+
+
+def test_run_next_step_ctx_subprocess_fallback_and_no_ctx_import(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    tree = ast.parse(Path(apply_mod.__file__).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            assert all("ai_kit.commands.ctx" not in alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert node.module != "ai_kit.commands.ctx"
+
+    calls: list[tuple[list[str], object, object, bool]] = []
+
+    def fake_run(
+        cmd: list[str], *, cwd: object = None, stdin: object = None, check: bool = False
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append((cmd, cwd, stdin, check))
+        return subprocess.CompletedProcess(cmd, returncode=0)
+
+    monkeypatch.setattr(apply_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        apply_mod.shutil, "which", lambda name: "/bin/ai-ctx" if name == "ai-ctx" else None
+    )
+    assert apply_mod._run_next_step_ctx(tmp_path) == 0
+    assert calls[-1] == (
+        ["/bin/ai-ctx", "code", "--clipboard"],
+        tmp_path,
+        subprocess.DEVNULL,
+        False,
+    )
+
+    monkeypatch.setattr(apply_mod.shutil, "which", lambda _name: None)
+    assert apply_mod._run_next_step_ctx(tmp_path) == 0
+    assert calls[-1] == (
+        [sys.executable, "-m", "ai_kit.commands.ctx", "code", "--clipboard"],
+        tmp_path,
+        subprocess.DEVNULL,
+        False,
+    )
+
+    monkeypatch.setattr(
+        apply_mod.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, returncode=2),
+    )
+    assert apply_mod._run_next_step_ctx(tmp_path) == 2
+    assert "кодом 2" in capsys.readouterr().err
+
+    def boom(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise OSError("missing executable")
+
+    monkeypatch.setattr(apply_mod.subprocess, "run", boom)
+    assert apply_mod._run_next_step_ctx(tmp_path) == 1
+    assert "ai-ctx code" in capsys.readouterr().err
+
+
+def test_run_once_calls_next_step_ctx_or_auto_diff_after_verify(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    task_file = tmp_path / TASK_FILE_REL
+    task_file.parent.mkdir(parents=True, exist_ok=True)
+    task_file.write_text("# План\n- [ ] Шаг 1: `a.py`\n- [ ] Шаг 2: `b.py`\n", encoding="utf-8")
+
+    monkeypatch.setattr(apply_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(apply_mod, "load_config", lambda _root: AiKitConfig(auto_diff="review"))
+    monkeypatch.setattr(watcher_mod, "run_verify", lambda _root, _cmd: 0)
+
+    ctx_calls: list[Path] = []
+    diff_calls: list[str] = []
+    monkeypatch.setattr(apply_mod, "_run_next_step_ctx", lambda root: ctx_calls.append(root) or 0)
+    monkeypatch.setattr(apply_mod, "_run_auto_diff", lambda _root, mode: diff_calls.append(mode) or 0)
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(_write_block("a.py", "x = 1")))
+    assert main(["--verify", "--done"]) == 0
+    assert ctx_calls == [tmp_path]
+    assert diff_calls == []
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(_write_block("b.py", "y = 2")))
+    assert main(["--verify", "--done"]) == 0
+    assert ctx_calls == [tmp_path]
+    assert diff_calls == ["review"]

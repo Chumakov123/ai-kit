@@ -67,6 +67,7 @@ PYTHON_DIFF_EXCLUDES: tuple[str, ...] = (
     ":(top,exclude)build/*",
     ":(top,exclude)*.egg-info/*",
     ":(top,exclude).env*",
+    ":(top,exclude).testmondata*",
 )
 
 ANDROID_REPOMIX_IGNORES: tuple[str, ...] = (

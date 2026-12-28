@@ -975,3 +975,55 @@ def test_map_prompt_variants_and_fast_cli(
     assert "Summarize concisely from facts only:" in out_default
     assert 'When the user replies with "save"' in out_default
     assert "WRITE: .ai/current-map.md" in out_default
+
+
+def test_ctx_clipboard_flag_forces_clipboard_and_falls_back_to_stdout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _init_git(tmp_path)
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nrequires-python=">=3.11"\n', encoding="utf-8"
+    )
+    (tmp_path / "app.py").write_text("def run() -> int:\n    return 1\n", encoding="utf-8")
+    ai_dir = tmp_path / ".ai"
+    ai_dir.mkdir()
+    (ai_dir / "current-task.md").write_text(
+        "# Plan\n- [ ] Шаг 1: Update `app.py`\n- [ ] Шаг 2: Finish\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("ai_kit.commands.ctx.shutil.which", lambda _n: None)
+    monkeypatch.setenv("AI_AGENT", "1")
+    monkeypatch.setattr("ai_kit.commands.ctx.sys.stdin", io.StringIO(""))
+    monkeypatch.setattr("ai_kit.commands.ctx.sys.stdout.isatty", lambda: False)
+
+    copied: list[str] = []
+    monkeypatch.setattr(
+        "ai_kit.commands.ctx.write_clipboard", lambda text: copied.append(text) or True
+    )
+
+    assert main(["code", "--clipboard"]) == 0
+    cap_ok = capsys.readouterr()
+    assert len(copied) == 1
+    assert "## File: app.py" in copied[0]
+    assert "Шаг 1: Update `app.py`" in copied[0]
+    assert "токенов" in cap_ok.out
+    assert "не передано ни одного пути" not in cap_ok.err
+
+    monkeypatch.setattr("ai_kit.commands.ctx.write_clipboard", lambda _text: False)
+    assert main(["code", "--clipboard"]) == 0
+    cap_fb = capsys.readouterr()
+    assert "Инструмент буфера обмена не найден" in cap_fb.err
+    assert "## File: app.py" in cap_fb.out
+
+    copied.clear()
+    monkeypatch.setattr(
+        "ai_kit.commands.ctx.write_clipboard", lambda text: copied.append(text) or True
+    )
+    assert main(["code", "--clipboard", "--stdout", "app.py"]) == 0
+    cap_stdout = capsys.readouterr()
+    assert copied == []
+    assert "## File: app.py" in cap_stdout.out

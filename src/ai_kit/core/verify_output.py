@@ -67,6 +67,9 @@ _STDLIB_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 _NOISE_PATH_PARTS = frozenset({".venv", "venv", "site-packages", "dist-packages"})
+_VERIFY_SKIP_SUFFIXES = frozenset({".md", ".rst"})
+_VERIFY_SKIP_EXACT_PATHS = frozenset({".ai/current-task.md", ".ai/current-map.md"})
+_VERIFY_SKIP_DENY_NAMES = frozenset({"config.toml", "pyproject.toml"})
 
 
 def _stdlib_dirs() -> tuple[Path, ...]:
@@ -82,11 +85,11 @@ def _stdlib_dirs() -> tuple[Path, ...]:
     return tuple(dict.fromkeys(dirs))
 
 
-def _resolve_snapshot_py_rel(repo_root: Path, entry: object) -> str | None:
+def _resolve_snapshot_rel(repo_root: Path, entry: object) -> str | None:
     if not isinstance(entry, dict):
         return None
     raw_rel = entry.get("rel_path")
-    if not isinstance(raw_rel, str) or not raw_rel.endswith(".py"):
+    if not isinstance(raw_rel, str):
         return None
     resolved = safe_resolve_repo_path(repo_root, raw_rel, reject_symlinks=True)
     if resolved is None:
@@ -95,7 +98,7 @@ def _resolve_snapshot_py_rel(repo_root: Path, entry: object) -> str | None:
     return posix_rel.as_posix() if target.is_file() else None
 
 
-def collect_snapshot_py_files(
+def collect_snapshot_files(
     repo_root: Path,
     undo_snapshot: Path | None,
     *,
@@ -115,13 +118,58 @@ def collect_snapshot_py_files(
         return []
 
     seen: set[str] = set()
-    py_files: list[str] = []
+    files: list[str] = []
     for entry in entries:
-        rel_str = _resolve_snapshot_py_rel(repo_root, entry)
+        rel_str = _resolve_snapshot_rel(repo_root, entry)
         if rel_str is not None and rel_str not in seen:
             seen.add(rel_str)
-            py_files.append(rel_str)
-    return py_files
+            files.append(rel_str)
+    return files
+
+
+def collect_snapshot_py_files(
+    repo_root: Path,
+    undo_snapshot: Path | None,
+    *,
+    manifest_name: str = UNDO_MANIFEST_NAME,
+) -> list[str]:
+    return [
+        rel
+        for rel in collect_snapshot_files(repo_root, undo_snapshot, manifest_name=manifest_name)
+        if PurePosixPath(rel).suffix.casefold() == ".py"
+    ]
+
+
+def _is_verify_skip_allowed(rel_posix: str) -> bool:
+    posix = PurePosixPath(rel_posix.replace("\\", "/"))
+    parts_lower = tuple(part.casefold() for part in posix.parts)
+    if not parts_lower:
+        return False
+    name_lower = parts_lower[-1]
+    if name_lower in _VERIFY_SKIP_DENY_NAMES:
+        return False
+    if name_lower.startswith("requirements") and name_lower.endswith(".txt"):
+        return False
+    if posix.suffix.casefold() in _VERIFY_SKIP_SUFFIXES:
+        return True
+    norm_lower = "/".join(parts_lower)
+    if norm_lower in _VERIFY_SKIP_EXACT_PATHS:
+        return True
+    return len(parts_lower) >= 3 and parts_lower[0] == ".ai" and parts_lower[1] == "archive"
+
+
+def should_skip_verify_for_snapshot(
+    repo_root: Path,
+    undo_snapshot: Path | None,
+    *,
+    manifest_name: str = UNDO_MANIFEST_NAME,
+) -> bool:
+    if undo_snapshot is None:
+        return False
+    files = collect_snapshot_files(repo_root, undo_snapshot, manifest_name=manifest_name)
+    if not files:
+        return False
+    return all(_is_verify_skip_allowed(rel) for rel in files)
 
 
 def _format_syntax_error(rel_posix: str, exc: SyntaxError) -> str:

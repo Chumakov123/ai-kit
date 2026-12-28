@@ -68,7 +68,7 @@ def build_intent_block(
             formatted = " | ".join(commits.splitlines())
             intent_lines.append(f"- **Branch commits ({resolved_base}..HEAD):** {formatted}")
 
-    txt = read_current_task(repo_root, max_lines=15)
+    txt = read_current_task(repo_root, max_lines=15, include_completed=True)
     if txt:
         intent_lines.append(f"- **Current task (.ai/current-task.md):**\n{txt}")
 

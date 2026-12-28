@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from ai_kit.core.cli_io import estimate_tokens, should_use_stdout
 from ai_kit.core.clipboard import (
@@ -21,40 +21,80 @@ from ai_kit.core.clipboard import (
     write_clipboard,
 )
 from ai_kit.core.contracts import (
+    PATCH_REJECT_MARKER,
     fence_for_text,
     is_patch_payload,
     is_request_payload,
     normalize_newlines,
 )
+from ai_kit.core.ctx_builder import collect_paired_tests
 from ai_kit.core.git_repo import safe_resolve_repo_path
-from ai_kit.core.patcher import apply_patch_text, parse_patch_ops
+from ai_kit.core.patcher import PatchFailure, apply_patch_text, parse_patch_ops
 from ai_kit.core.request import execute_request_text
 from ai_kit.core.task_plan import (
     MAP_FILE_REL,
     TASK_FILE_REL,
-    archive_plan,
     load_task_plan,
     mark_plan_step_done,
 )
 from ai_kit.core.toolchains import find_gradle_runner, resolve_venv_bin
 from ai_kit.core.undo import _snapshot_sha_lines, _sync_undo_snapshot_shas, create_undo_snapshot
 from ai_kit.core.verify_output import (
+    _is_verify_skip_allowed,
     check_python_syntax,
-    collect_snapshot_py_files,
+    collect_snapshot_files,
     compact_verify_error,
+    should_skip_verify_for_snapshot,
     write_last_test_log,
 )
 
 _MAX_VERIFY_ERROR_LINES = 75
+_MAX_REJECT_ERROR_LINES = 60
+_MAX_FAST_VERIFY_FILES = 3
+_PYTEST_EXIT_NO_TESTS = 5
 _WATCH_CONFIRM_TIMEOUT_SEC = 10
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_SHARED_OR_CONFIG_NAMES = frozenset(
+    {
+        "__init__.py",
+        "conftest.py",
+        "contracts.py",
+        "config.py",
+        "settings.py",
+        "pyproject.toml",
+        "config.toml",
+        "setup.py",
+        "setup.cfg",
+        "pytest.ini",
+        "tox.ini",
+        "ruff.toml",
+        ".ruff.toml",
+        "mypy.ini",
+        ".mypy.ini",
+        ".flake8",
+        ".coveragerc",
+        "package.json",
+        "tsconfig.json",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "gradle.properties",
+        "makefile",
+    }
+)
+_SHARED_OR_CONFIG_SUFFIXES = frozenset({".toml", ".ini", ".cfg", ".yaml", ".yml"})
+_SHARED_OR_CONFIG_DIR_PARTS = frozenset({"shared", "common", "config", "configs", ".github"})
 
 AutoDiffRunner = Callable[[Path, str], int]
+NextStepCtxRunner = Callable[[Path], int]
 
 __all__ = [
     "AutoDiffRunner",
+    "NextStepCtxRunner",
     "_handle_request",
     "_invoke_verify",
+    "_invoke_verify_with_gate",
     "_maybe_handle_step_done",
     "_patch_touches_task_file",
     "_watch_loop",
@@ -71,10 +111,66 @@ class _WatchCtx:
     auto_diff_mode: str
     auto_diff_runner: AutoDiffRunner | None
     last_hash: str
+    full_verify: bool = False
+    next_step_ctx_runner: NextStepCtxRunner | None = None
 
 
 def _hash_text(s: str) -> str:
     return hashlib.sha256(s.encode("utf-8", errors="ignore")).hexdigest()
+
+
+def _collect_reject_sha_lines(errors: list[PatchFailure]) -> list[str]:
+    if any(err.is_security for err in errors):
+        return []
+    seen: set[str] = set()
+    lines: list[str] = []
+    for err in errors:
+        if err.rel_path and err.actual_sha and err.rel_path not in seen:
+            seen.add(err.rel_path)
+            lines.append(f"- `{err.rel_path}` `[sha:{err.actual_sha}]`")
+    return lines
+
+
+def _format_patch_reject_feedback(errors: list[PatchFailure]) -> str:
+    has_security = any(err.is_security for err in errors)
+    sha_lines = _collect_reject_sha_lines(errors)
+    detail_lines: list[str] = []
+    for err in errors:
+        prefix = f"[{err.idx}] " if err.idx > 0 else ""
+        detail_lines.append(f"{prefix}{err.reason}")
+        if not has_security and err.hint:
+            detail_lines.extend(err.hint.splitlines())
+    if not detail_lines:
+        detail_lines.append("Патч отклонён.")
+    if len(detail_lines) > _MAX_REJECT_ERROR_LINES:
+        omitted = len(detail_lines) - _MAX_REJECT_ERROR_LINES
+        detail_lines = [*detail_lines[:_MAX_REJECT_ERROR_LINES], f"... (+{omitted} строк)"]
+    body = "\n".join(detail_lines)
+    fence = fence_for_text(body)
+    sha_section = (
+        "Актуальные [sha:] затронутых файлов:\n" + "\n".join(sha_lines) + "\n"
+        if sha_lines
+        else ""
+    )
+    return (
+        f"{PATCH_REJECT_MARKER}\n"
+        "Патч отклонён при применении.\n"
+        f"{sha_section}"
+        "Исправь причину и верни ТОЛЬКО блоки FILE/SEARCH/REPLACE (или WRITE) "
+        "внутри блока ```text (или ````text, если внутри есть ```):\n"
+        f"{fence}text\n{body}\n{fence}\n"
+    )
+
+
+def _send_patch_reject_feedback(errors: list[PatchFailure]) -> bool:
+    feedback = _format_patch_reject_feedback(errors)
+    if not write_clipboard(feedback):
+        return False
+    print(
+        "📋 Причина отказа патча скопирована в буфер — вставьте в чат (Ctrl+V).",
+        file=sys.stderr,
+    )
+    return True
 
 
 def _send_verify_feedback(
@@ -92,6 +188,195 @@ def _send_verify_feedback(
     )
     write_clipboard(feedback)
     print("📋 Сжатый лог ошибки скопирован в буфер — вставьте в чат (Ctrl+V).", file=sys.stderr)
+
+
+def _is_shared_or_config_path(rel_posix: str) -> bool:
+    posix = PurePosixPath(rel_posix.replace("\\", "/"))
+    parts_lower = tuple(part.casefold() for part in posix.parts)
+    if not parts_lower:
+        return False
+    name_lower = parts_lower[-1]
+    if name_lower in _SHARED_OR_CONFIG_NAMES:
+        return True
+    if name_lower.startswith("requirements") and name_lower.endswith(".txt"):
+        return True
+    if posix.suffix.casefold() in _SHARED_OR_CONFIG_SUFFIXES:
+        return True
+    return any(part in _SHARED_OR_CONFIG_DIR_PARTS for part in parts_lower[:-1])
+
+
+def _is_python_test_path(rel_posix: str) -> bool:
+    posix = PurePosixPath(rel_posix.replace("\\", "/"))
+    if posix.suffix.casefold() != ".py":
+        return False
+    name_lower = posix.name.casefold()
+    return name_lower.startswith("test_") or posix.stem.casefold().endswith("_test")
+
+
+def _collect_fast_test_targets(repo_root: Path, changed_py: list[str]) -> tuple[list[str], bool]:
+    changed_tests = [rel for rel in changed_py if _is_python_test_path(rel)]
+    non_test_py = [rel for rel in changed_py if not _is_python_test_path(rel)]
+    if not non_test_py:
+        return changed_tests, bool(changed_tests)
+    paired_all: list[str] = []
+    for rel in non_test_py:
+        paired_for_file = [
+            cand
+            for cand in collect_paired_tests(repo_root, [rel])
+            if PurePosixPath(cand).suffix.casefold() == ".py"
+        ]
+        if not paired_for_file:
+            return [], False
+        paired_all.extend(paired_for_file)
+    targets = list(dict.fromkeys([*changed_tests, *paired_all]))
+    return targets, bool(targets)
+
+
+def _has_pytest_testmon(repo_root: Path, pytest_exe: str | None) -> bool:
+    if not pytest_exe:
+        return False
+    try:
+        res = subprocess.run(
+            [pytest_exe, "--help"],
+            check=False,
+            cwd=repo_root,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return False
+    return res.returncode == 0 and "--testmon" in res.stdout
+
+
+def _is_final_or_missing_plan(repo_root: Path) -> tuple[bool, str]:
+    plan = load_task_plan(repo_root)
+    if plan is None:
+        return True, "нет .ai/current-task.md"
+    if not plan.has_checklist:
+        return True, "в плане нет чеклиста"
+    if sum(1 for step in plan.steps if not step.checked) <= 1:
+        return True, "финальный шаг плана"
+    return False, ""
+
+
+def _has_non_py_code_file(files: list[str]) -> bool:
+    return any(
+        PurePosixPath(rel).suffix.casefold() != ".py" and not _is_verify_skip_allowed(rel)
+        for rel in files
+    )
+
+
+def _escalate_reason_for_files(
+    repo_root: Path,
+    files: list[str],
+    *,
+    use_testmon: bool | None,
+) -> str:
+    if len(files) > _MAX_FAST_VERIFY_FILES:
+        return f"изменено {len(files)} файлов (> {_MAX_FAST_VERIFY_FILES})"
+    if any(_is_shared_or_config_path(rel) for rel in files):
+        return "изменены shared/config-файлы"
+    if _has_non_py_code_file(files):
+        return "изменены не-Python файлы"
+    changed_py = [rel for rel in files if PurePosixPath(rel).suffix.casefold() == ".py"]
+    if not changed_py:
+        return "нет изменённых .py файлов"
+    has_testmon = (
+        _has_pytest_testmon(repo_root, resolve_venv_bin(repo_root, "pytest"))
+        if use_testmon is None
+        else use_testmon
+    )
+    if not has_testmon and not _collect_fast_test_targets(repo_root, changed_py)[1]:
+        return "нет парных тестов"
+    return ""
+
+
+def _should_escalate_full_verify(
+    repo_root: Path,
+    *,
+    full_verify: bool = False,
+    undo_snapshot: Path | None = None,
+    changed_files: list[str] | None = None,
+    use_testmon: bool | None = None,
+) -> tuple[bool, str]:
+    if full_verify:
+        return True, "--full-verify"
+    if undo_snapshot is None:
+        return True, "нет undo-снимка"
+    final_or_missing, plan_reason = _is_final_or_missing_plan(repo_root)
+    if final_or_missing:
+        return True, plan_reason
+    files = (
+        collect_snapshot_files(repo_root, undo_snapshot)
+        if changed_files is None
+        else changed_files
+    )
+    if not files:
+        return True, "нет данных об изменённых файлах"
+    reason = _escalate_reason_for_files(repo_root, files, use_testmon=use_testmon)
+    return (True, reason) if reason else (False, "")
+
+
+def _build_fast_pytest_command(
+    repo_root: Path,
+    pytest_exe: str,
+    changed_py: list[str],
+    *,
+    use_testmon: bool,
+    test_targets: list[str] | None,
+) -> tuple[str, list[str]] | None:
+    if use_testmon:
+        return "pytest -q --tb=short --testmon", [pytest_exe, "-q", "--tb=short", "--testmon"]
+    targets = (
+        _collect_fast_test_targets(repo_root, changed_py)[0]
+        if test_targets is None
+        else test_targets
+    )
+    if not targets:
+        return None
+    return f"pytest -q --tb=short {' '.join(targets)}", [pytest_exe, "-q", "--tb=short", *targets]
+
+
+def _build_fast_verify_commands(
+    repo_root: Path,
+    changed_py: list[str],
+    *,
+    pytest_exe: str | None = None,
+    ruff_exe: str | None = None,
+    use_testmon: bool | None = None,
+    test_targets: list[str] | None = None,
+) -> tuple[list[tuple[str, list[str]]], bool, str | None]:
+    resolved_pytest = resolve_venv_bin(repo_root, "pytest") if pytest_exe is None else pytest_exe
+    resolved_ruff = resolve_venv_bin(repo_root, "ruff") if ruff_exe is None else ruff_exe
+    commands: list[tuple[str, list[str]]] = []
+    will_run_pytest = False
+    if resolved_pytest:
+        testmon = (
+            _has_pytest_testmon(repo_root, resolved_pytest)
+            if use_testmon is None
+            else use_testmon
+        )
+        pytest_entry = _build_fast_pytest_command(
+            repo_root,
+            resolved_pytest,
+            changed_py,
+            use_testmon=testmon,
+            test_targets=test_targets,
+        )
+        if pytest_entry is not None:
+            commands.append(pytest_entry)
+            will_run_pytest = True
+    if resolved_ruff:
+        ruff_targets = changed_py or ["."]
+        commands.append(
+            (f"ruff check {' '.join(ruff_targets)}", [resolved_ruff, "check", *ruff_targets])
+        )
+    return commands, will_run_pytest, resolved_ruff or None
 
 
 def _build_verify_commands(
@@ -117,6 +402,49 @@ def _build_verify_commands(
     if ruff_exe:
         commands.append(("ruff check .", [ruff_exe, "check", "."]))
     return commands, bool(pytest_exe), ruff_exe
+
+
+def _select_verify_commands(
+    repo_root: Path,
+    verify_cmd: str | None,
+    *,
+    undo_snapshot: Path | None,
+    full_verify: bool,
+    changed_files: list[str],
+    changed_py: list[str],
+) -> tuple[list[tuple[str, list[str]]], bool, str | None, bool]:
+    full_commands, will_run_pytest, ruff_exe = _build_verify_commands(repo_root, verify_cmd)
+    if verify_cmd or not (repo_root / "pyproject.toml").is_file() or not full_commands:
+        return full_commands, will_run_pytest, ruff_exe, False
+    escalate_pre, reason_pre = _should_escalate_full_verify(
+        repo_root,
+        full_verify=full_verify,
+        undo_snapshot=undo_snapshot,
+        changed_files=changed_files,
+        use_testmon=True,
+    )
+    if escalate_pre:
+        print(f"🔎 Режим verify: full ({reason_pre}).")
+        return full_commands, will_run_pytest, ruff_exe, False
+    pytest_exe = resolve_venv_bin(repo_root, "pytest")
+    use_testmon = _has_pytest_testmon(repo_root, pytest_exe)
+    test_targets: list[str] = []
+    if not use_testmon:
+        test_targets, has_targets = _collect_fast_test_targets(repo_root, changed_py)
+        if not has_targets:
+            print("🔎 Режим verify: full (нет парных тестов).")
+            return full_commands, will_run_pytest, ruff_exe, False
+    mode_detail = "pytest --testmon" if use_testmon else f"tests: {' '.join(test_targets)}"
+    print(f"⚡ Режим verify: fast (промежуточный шаг, {mode_detail}).")
+    fast_commands, fast_pytest, fast_ruff = _build_fast_verify_commands(
+        repo_root,
+        changed_py,
+        pytest_exe=pytest_exe or "",
+        ruff_exe=ruff_exe or "",
+        use_testmon=use_testmon,
+        test_targets=test_targets,
+    )
+    return fast_commands, fast_pytest, fast_ruff, True
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,19 +654,38 @@ def _aggregate_verify_failures(
     return "\n".join(out_lines), log_rel
 
 
-def run_verify(
+_LAST_VERIFY_FULL_GATE: bool | None = None
+
+
+def _run_verify_detail(
     repo_root: Path,
     verify_cmd: str | None,
     *,
     allow_autofix: bool = True,
     undo_snapshot: Path | None = None,
-) -> int:
-    commands, will_run_pytest, ruff_exe = _build_verify_commands(repo_root, verify_cmd)
-    changed_py = collect_snapshot_py_files(repo_root, undo_snapshot)
-    if will_run_pytest and changed_py and not _check_syntax_before_pytest(
+    full_verify: bool = False,
+) -> tuple[int, bool]:
+    if (
+        undo_snapshot is not None
+        and not full_verify
+        and should_skip_verify_for_snapshot(repo_root, undo_snapshot)
+    ):
+        print("⏭️  Verify пропущен: изменены только документация/план (allowlist без кода).")
+        return 0, False
+    changed_files = collect_snapshot_files(repo_root, undo_snapshot)
+    changed_py = [rel for rel in changed_files if PurePosixPath(rel).suffix.casefold() == ".py"]
+    commands, will_run_pytest, ruff_exe, is_fast = _select_verify_commands(
+        repo_root,
+        verify_cmd,
+        undo_snapshot=undo_snapshot,
+        full_verify=full_verify,
+        changed_files=changed_files,
+        changed_py=changed_py,
+    )
+    if (will_run_pytest or is_fast) and changed_py and not _check_syntax_before_pytest(
         repo_root, changed_py, undo_snapshot
     ):
-        return 1
+        return 1, False
     _maybe_run_ruff_autofix(
         repo_root,
         ruff_exe,
@@ -348,18 +695,25 @@ def run_verify(
     )
     if not commands:
         print("ℹ️  --verify: команды проверки не найдены (gradlew / pyproject.toml / --verify-cmd).")
-        return 0
+        return 0, True
     failures: list[_VerifyFailure] = []
     for cmd_label, cmd in commands:
         print(f"🔍 Проверяю: {cmd_label}")
         res = _run_single_verify_cmd(repo_root, cmd_label, cmd)
+        if (
+            res.returncode == _PYTEST_EXIT_NO_TESTS
+            and "--testmon" in cmd
+            and "deselected" in res.stdout.lower()
+        ):
+            print("ℹ️  pytest --testmon: затронутых тестов нет (все пропущены).")
+            continue
         if res.returncode != 0:
             failures.append(
                 _VerifyFailure(cmd_label, res.returncode, _clean_verify_output(res.stdout))
             )
     if not failures:
         print("✅ Verify: OK")
-        return 0
+        return 0, not is_fast
     short_err, _ = _aggregate_verify_failures(repo_root, failures)
     first_rc = failures[0].returncode
     failed_label = ", ".join(item.cmd_label for item in failures)
@@ -367,7 +721,27 @@ def run_verify(
     if short_err:
         print(short_err, file=sys.stderr)
     _send_verify_feedback(failed_label, first_rc, short_err, repo_root, undo_snapshot)
-    return first_rc
+    return first_rc, False
+
+
+def run_verify(
+    repo_root: Path,
+    verify_cmd: str | None,
+    *,
+    allow_autofix: bool = True,
+    undo_snapshot: Path | None = None,
+    full_verify: bool = False,
+) -> int:
+    global _LAST_VERIFY_FULL_GATE
+    rc, is_full_gate = _run_verify_detail(
+        repo_root,
+        verify_cmd,
+        allow_autofix=allow_autofix,
+        undo_snapshot=undo_snapshot,
+        full_verify=full_verify,
+    )
+    _LAST_VERIFY_FULL_GATE = is_full_gate
+    return rc
 
 
 _REAL_RUN_VERIFY = run_verify
@@ -379,10 +753,77 @@ def _invoke_verify(
     *,
     allow_autofix: bool = True,
     undo_snapshot: Path | None = None,
+    full_verify: bool = False,
 ) -> int:
     if run_verify is _REAL_RUN_VERIFY:
-        return run_verify(repo_root, verify_cmd, allow_autofix=allow_autofix, undo_snapshot=undo_snapshot)
+        return run_verify(
+            repo_root,
+            verify_cmd,
+            allow_autofix=allow_autofix,
+            undo_snapshot=undo_snapshot,
+            full_verify=full_verify,
+        )
     return run_verify(repo_root, verify_cmd)
+
+
+def _infer_full_verify_gate(
+    repo_root: Path,
+    verify_cmd: str | None,
+    *,
+    undo_snapshot: Path | None,
+    full_verify: bool,
+) -> bool:
+    if (
+        undo_snapshot is not None
+        and not full_verify
+        and should_skip_verify_for_snapshot(repo_root, undo_snapshot)
+    ):
+        return False
+    if verify_cmd or full_verify or undo_snapshot is None:
+        return True
+    if not (repo_root / "pyproject.toml").is_file():
+        return True
+    escalate, _ = _should_escalate_full_verify(
+        repo_root,
+        full_verify=full_verify,
+        undo_snapshot=undo_snapshot,
+    )
+    return escalate
+
+
+def _invoke_verify_with_gate(
+    repo_root: Path,
+    verify_cmd: str | None,
+    *,
+    allow_autofix: bool = True,
+    undo_snapshot: Path | None = None,
+    full_verify: bool = False,
+    invoker: Callable[..., int] | None = None,
+) -> tuple[int, bool]:
+    global _LAST_VERIFY_FULL_GATE
+    _LAST_VERIFY_FULL_GATE = None
+    verify_fn = _invoke_verify if invoker is None else invoker
+    try:
+        rc = verify_fn(
+            repo_root,
+            verify_cmd,
+            allow_autofix=allow_autofix,
+            undo_snapshot=undo_snapshot,
+            full_verify=full_verify,
+        )
+        gate = _LAST_VERIFY_FULL_GATE
+    finally:
+        _LAST_VERIFY_FULL_GATE = None
+    if rc != 0:
+        return rc, False
+    if gate is not None:
+        return 0, gate
+    return 0, _infer_full_verify_gate(
+        repo_root,
+        verify_cmd,
+        undo_snapshot=undo_snapshot,
+        full_verify=full_verify,
+    )
 
 
 def _handle_request(
@@ -474,20 +915,13 @@ def _confirm_step_done(
     return answer.strip().lower() in ("", "y", "yes", "д", "да")
 
 
-def _report_completed_plan(repo_root: Path) -> None:
-    archived = archive_plan(repo_root)
-    if archived is not None:
-        try:
-            archived_label = archived.resolve().relative_to(repo_root.resolve()).as_posix()
-        except ValueError:
-            archived_label = str(archived)
-        print(f"📦 Все шаги выполнены — план архивирован в {archived_label}.")
-    else:
-        print(
-            "⚠️  Все шаги выполнены, но не удалось архивировать .ai/current-task.md.",
-            file=sys.stderr,
-        )
-    print("💡 План завершён. Рекомендуется начать новый чат для следующей задачи.")
+def _report_completed_plan() -> None:
+    print(f"🎉 Все шаги выполнены — {TASK_FILE_REL} сохранён для финального ревью.")
+    print(
+        "💡 Архивация отложена: выполните `ai-apply --archive` после ревью "
+        f"или запишите новый план в {TASK_FILE_REL} (предыдущий заархивируется автоматически). "
+        "Рекомендуется начать новый чат для следующей задачи."
+    )
 
 
 def _maybe_handle_step_done(
@@ -497,12 +931,12 @@ def _maybe_handle_step_done(
     done: bool = False,
     no_done: bool = False,
     watch: bool = False,
-) -> None:
+) -> bool:
     if no_done or _patch_touches_task_file(patch_text, repo_root):
-        return
+        return False
     plan = load_task_plan(repo_root)
     if plan is None or not plan.has_checklist or plan.active_step is None:
-        return
+        return False
     active = plan.active_step
     if not done and not _confirm_step_done(
         active.index,
@@ -510,29 +944,31 @@ def _maybe_handle_step_done(
         step_title=active.title,
         watch=watch,
     ):
-        return
+        return False
     done_step = mark_plan_step_done(repo_root, active.index)
     if done_step is None:
-        return
+        return False
     print(f"✅ Шаг {done_step.index}/{plan.total_steps} отмечен выполненным: {done_step.title}")
     updated_plan = load_task_plan(repo_root)
     if updated_plan is not None and updated_plan.is_completed:
-        _report_completed_plan(repo_root)
-        return
+        _report_completed_plan()
+        return False
     next_step = updated_plan.active_step if updated_plan is not None else None
     if updated_plan is not None and next_step is not None:
         print(
             f"💡 Рекомендуется начать новый чат для следующего шага "
             f"({next_step.index}/{updated_plan.total_steps}: {next_step.title})."
         )
-    else:
-        print("💡 Рекомендуется начать новый чат для следующего шага.")
+        return True
+    print("💡 Рекомендуется начать новый чат для следующего шага.")
+    return False
 
 
 def _print_watch_banner(ctx: _WatchCtx, init_clip: str) -> None:
     print(f"👀 [ai-apply --watch] Репозиторий: {ctx.repo_root}")
     if ctx.args.verify:
-        print("   🔍 Автопроверка (--verify) включена.")
+        mode_note = " (полный режим --full-verify)" if ctx.full_verify else ""
+        print(f"   🔍 Автопроверка (--verify) включена{mode_note}.")
         if ctx.auto_diff_mode:
             print(f"   📎 Авто-diff ({ctx.auto_diff_mode}, с untracked) включён.")
     if ctx.args.allow_test:
@@ -565,12 +1001,30 @@ def _handle_watch_request(ctx: _WatchCtx, clip: str, cur_hash: str) -> None:
         notify_user("ai-apply ⚠️", "Ошибка REQUEST — проверь терминал")
 
 
-def _handle_watch_verify(ctx: _WatchCtx, clip: str, undo_snapshot: Path | None) -> None:
-    if _invoke_verify(ctx.repo_root, ctx.verify_cmd, undo_snapshot=undo_snapshot) != 0:
-        ctx.last_hash = _hash_text(read_clipboard())
-        notify_user("ai-apply ⚠️", "Патч применён, но проверка упала — лог в буфере")
+def _notify_post_verify(
+    ctx: _WatchCtx,
+    *,
+    has_next_step: bool,
+    is_full_gate: bool,
+) -> None:
+    if has_next_step:
+        if ctx.next_step_ctx_runner is not None:
+            ctx_rc = ctx.next_step_ctx_runner(ctx.repo_root)
+            ctx.last_hash = _hash_text(read_clipboard())
+            if ctx_rc == 0:
+                notify_user(
+                    "ai-apply ✅",
+                    f"Шаг выполнен — контекст следующего шага в буфере ({ctx.repo_root.name})",
+                )
+            else:
+                notify_user(
+                    "ai-apply ⚠️",
+                    f"Шаг выполнен, но ai-ctx code завершился ({ctx_rc})",
+                )
+            return
+        notify_user("ai-apply ✅", f"Фиксы применены и проверены ({ctx.repo_root.name})")
         return
-    if ctx.auto_diff_mode and ctx.auto_diff_runner is not None:
+    if is_full_gate and ctx.auto_diff_mode and ctx.auto_diff_runner is not None:
         diff_rc = ctx.auto_diff_runner(ctx.repo_root, ctx.auto_diff_mode)
         ctx.last_hash = _hash_text(read_clipboard())
         if diff_rc == 0:
@@ -580,20 +1034,48 @@ def _handle_watch_verify(ctx: _WatchCtx, clip: str, undo_snapshot: Path | None) 
             )
         else:
             notify_user("ai-apply ⚠️", f"Проверено, но ai-diff завершился ({diff_rc})")
-    else:
-        notify_user("ai-apply ✅", f"Фиксы применены и проверены ({ctx.repo_root.name})")
-    _maybe_handle_step_done(
-        ctx.repo_root,
-        clip,
-        done=ctx.args.done,
-        no_done=ctx.args.no_done,
-        watch=True,
+        return
+    notify_user("ai-apply ✅", f"Фиксы применены и проверены ({ctx.repo_root.name})")
+
+
+def _handle_watch_verify(
+    ctx: _WatchCtx,
+    clip: str,
+    undo_snapshot: Path | None,
+    *,
+    full_verify: bool | None = None,
+) -> None:
+    effective_full = (
+        ctx.full_verify or bool(getattr(ctx.args, "full_verify", False))
+        if full_verify is None
+        else full_verify
     )
+    verify_rc, is_full_gate = _invoke_verify_with_gate(
+        ctx.repo_root,
+        ctx.verify_cmd,
+        undo_snapshot=undo_snapshot,
+        full_verify=effective_full,
+    )
+    if verify_rc != 0:
+        ctx.last_hash = _hash_text(read_clipboard())
+        notify_user("ai-apply ⚠️", "Патч применён, но проверка упала — лог в буфере")
+        return
+    has_next_step = bool(
+        _maybe_handle_step_done(
+            ctx.repo_root,
+            clip,
+            done=ctx.args.done,
+            no_done=ctx.args.no_done,
+            watch=True,
+        )
+    )
+    _notify_post_verify(ctx, has_next_step=has_next_step, is_full_gate=is_full_gate)
 
 
 def _handle_watch_patch(ctx: _WatchCtx, clip: str) -> None:
     print(f"\n📥 Патч обнаружен ({time.strftime('%H:%M:%S')}):")
     snap_out: list[Path] = []
+    reject_errors: list[PatchFailure] = []
     rc = apply_patch_text(
         clip,
         ctx.repo_root,
@@ -604,9 +1086,18 @@ def _handle_watch_patch(ctx: _WatchCtx, clip: str) -> None:
         mode="watch",
         out_snapshot=snap_out,
         snapshot_writer=create_undo_snapshot,
+        out_errors=reject_errors,
     )
     if rc != 0:
-        notify_user("ai-apply ⚠️", "Патч отклонён — проверь терминал")
+        copied = rc == 1 and _send_patch_reject_feedback(reject_errors)
+        if copied:
+            ctx.last_hash = _hash_text(read_clipboard())
+        notify_msg = (
+            "Патч отклонён — причина в буфере"
+            if copied
+            else "Патч отклонён — проверь терминал"
+        )
+        notify_user("ai-apply ⚠️", notify_msg)
         return
     if ctx.args.dry_run:
         notify_user(
@@ -617,14 +1108,30 @@ def _handle_watch_patch(ctx: _WatchCtx, clip: str) -> None:
     if not ctx.args.verify:
         notify_user("ai-apply ✅", f"Фиксы применены в {ctx.repo_root.name}")
         return
-    _handle_watch_verify(ctx, clip, snap_out[0] if snap_out else None)
+    _handle_watch_verify(
+        ctx,
+        clip,
+        snap_out[0] if snap_out else None,
+        full_verify=ctx.full_verify or bool(getattr(ctx.args, "full_verify", False)),
+    )
 
 
 def _process_watch_clipboard(ctx: _WatchCtx, clip: str, cur_hash: str) -> None:
     has_patch = is_patch_payload(clip)
     has_req = is_request_payload(clip)
     if has_patch and has_req:
-        print(f"\n⚠️  Смешанный ответ ({time.strftime('%H:%M:%S')}): REQUEST + FILE/WRITE — пропущено.")
+        msg = (
+            "Смешанный ответ: одновременно найдены REQUEST и FILE:/WRITE: — "
+            "правки отклонены, чтобы не менять код на неполном контексте."
+        )
+        print(
+            f"\n⚠️  Смешанный ответ ({time.strftime('%H:%M:%S')}): "
+            "REQUEST + FILE/WRITE — пропущено."
+        )
+        if _send_patch_reject_feedback(
+            [PatchFailure(idx=0, rel_path="", reason=msg, is_security=False)]
+        ):
+            ctx.last_hash = _hash_text(read_clipboard())
         notify_user("ai-apply ⚠️", "Смешанный REQUEST и патч — не применено")
         print("\n👀 Жду следующий патч/REQUEST...")
     elif has_req:
@@ -653,6 +1160,8 @@ def _watch_loop(
     auto_diff_mode: str = "",
     *,
     auto_diff_runner: AutoDiffRunner | None = None,
+    next_step_ctx_runner: NextStepCtxRunner | None = None,
+    full_verify: bool = False,
 ) -> int:
     init_clip = read_clipboard()
     ctx = _WatchCtx(
@@ -663,6 +1172,8 @@ def _watch_loop(
         auto_diff_mode=auto_diff_mode,
         auto_diff_runner=auto_diff_runner,
         last_hash=_hash_text(init_clip),
+        full_verify=full_verify or bool(getattr(args, "full_verify", False)),
+        next_step_ctx_runner=next_step_ctx_runner,
     )
     _print_watch_banner(ctx, init_clip)
     try:

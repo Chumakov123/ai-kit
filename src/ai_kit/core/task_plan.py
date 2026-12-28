@@ -540,9 +540,11 @@ def archive_plan(
     archive_dir: Path | None = None,
     map_file: Path | None = None,
     clear_map: bool = True,
+    payload: bytes | None = None,
+    unlink_source: bool = True,
 ) -> Path | None:
     src_path = _resolve_plan_path(repo_root, task_file, TASK_FILE_REL)
-    if src_path is None or not src_path.is_file():
+    if src_path is None or (payload is None and not src_path.is_file()):
         return None
 
     dest_dir = _resolve_plan_path(repo_root, archive_dir, ARCHIVE_DIR_REL)
@@ -550,18 +552,19 @@ def archive_plan(
         return None
 
     try:
-        payload = src_path.read_bytes()
+        data = src_path.read_bytes() if payload is None else payload
         dest_dir.mkdir(parents=True, exist_ok=True)
     except OSError:
         return None
 
     stamp = (now or datetime.now()).strftime(_ARCHIVE_TIMESTAMP_FORMAT)
-    dest_path = _write_unique_archive(dest_dir, stamp, payload)
+    dest_path = _write_unique_archive(dest_dir, stamp, data)
     if dest_path is None:
         return None
 
-    with suppress(OSError):
-        src_path.unlink()
+    if unlink_source:
+        with suppress(OSError):
+            src_path.unlink()
     if clear_map and (task_file is None or map_file is not None):
         clear_context_map(repo_root, map_file=map_file)
     return dest_path

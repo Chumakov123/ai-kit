@@ -13,9 +13,11 @@ from ai_kit.core.patcher import apply_patch_text
 from ai_kit.core.verify_output import (
     _extract_wrapped_title,
     check_python_syntax,
+    collect_snapshot_files,
     collect_snapshot_py_files,
     compact_verify_error,
     format_search_miss_hint,
+    should_skip_verify_for_snapshot,
     write_last_test_log,
 )
 
@@ -235,6 +237,59 @@ def test_collect_snapshot_py_files_edge_cases(tmp_path: Path):
         encoding="utf-8",
     )
     assert collect_snapshot_py_files(tmp_path, snap) == ["pkg/mod.py"]
+    assert collect_snapshot_files(tmp_path, snap) == ["pkg/notes.txt", "pkg/mod.py"]
+
+
+def test_should_skip_verify_for_snapshot_allowlist_and_exclusions(tmp_path: Path):
+    assert not should_skip_verify_for_snapshot(tmp_path, None)
+
+    snap = tmp_path / ".ai" / "undo" / "s_allow"
+    snap.mkdir(parents=True)
+    manifest = snap / "manifest.json"
+    manifest.write_text(json.dumps({"entries": []}), encoding="utf-8")
+    assert not should_skip_verify_for_snapshot(tmp_path, snap)
+
+    def _write_entries(rels: list[str]) -> None:
+        for rel in rels:
+            p = tmp_path / rel.replace("\\", "/")
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("x\n", encoding="utf-8")
+        manifest.write_text(
+            json.dumps({"entries": [{"rel_path": rel} for rel in rels]}),
+            encoding="utf-8",
+        )
+
+    _write_entries(
+        [
+            "README.md",
+            "docs\\Guide.RST",
+            ".ai/current-task.md",
+            ".AI\\Current-Map.MD",
+            ".ai/archive/2026-12-27-plan.txt",
+        ]
+    )
+    assert collect_snapshot_files(tmp_path, snap) == [
+        "README.md",
+        "docs/Guide.RST",
+        ".ai/current-task.md",
+        ".AI/Current-Map.MD",
+        ".ai/archive/2026-12-27-plan.txt",
+    ]
+    assert should_skip_verify_for_snapshot(tmp_path, snap)
+
+    for excluded in (
+        "config.toml",
+        "nested\\Config.TOML",
+        "pyproject.toml",
+        "pkg/pyproject.toml",
+        "requirements.txt",
+        "deps\\Requirements-Dev.TXT",
+        ".ai/archive/pyproject.toml",
+        "src/app.py",
+        ".ai/notes.txt",
+    ):
+        _write_entries(["README.md", excluded])
+        assert not should_skip_verify_for_snapshot(tmp_path, snap), excluded
 
 
 def test_check_python_syntax_caret_and_unreadable_file(

@@ -6,9 +6,11 @@ from dataclasses import dataclass
 # Маркеры исходящих промптов: по ним ai-apply --watch игнорирует собственный вывод скриптов ai-*
 PROMPT_OUTPUT_MARKER = "Output rules:"
 REQUEST_RESPONSE_MARKER = "### REQUEST Context (ai-kit)"
+PATCH_REJECT_MARKER = "### PATCH Rejected (ai-kit)"
 WATCH_IGNORE_MARKERS = (
     PROMPT_OUTPUT_MARKER,
     REQUEST_RESPONSE_MARKER,
+    PATCH_REJECT_MARKER,
     "### Diff\n```",
     "This file is a merged representation",
     "# Files\n\n## File: ",
