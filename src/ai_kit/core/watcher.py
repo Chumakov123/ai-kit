@@ -31,13 +31,20 @@ from ai_kit.core.contracts import (
 from ai_kit.core.ctx_builder import collect_paired_tests
 from ai_kit.core.git_repo import safe_resolve_repo_path
 from ai_kit.core.patcher import PatchFailure, apply_patch_text, parse_patch_ops
-from ai_kit.core.request import execute_request_text
+from ai_kit.core.request import execute_request_text, parse_request_ops
 from ai_kit.core.task_plan import (
     MAP_FILE_REL,
     TASK_FILE_REL,
     extract_step_paths,
     load_task_plan,
     mark_plan_step_done,
+)
+from ai_kit.core.telemetry import (
+    classify_patch_failure,
+    parse_request_manifest_stats,
+    record_patch_event,
+    record_request_event,
+    record_verify_event,
 )
 from ai_kit.core.toolchains import find_gradle_runner, resolve_venv_bin
 from ai_kit.core.undo import _snapshot_sha_lines, _sync_undo_snapshot_shas, create_undo_snapshot
@@ -456,6 +463,17 @@ def _build_verify_commands(
     return commands, bool(pytest_exe), ruff_exe
 
 
+@dataclass(frozen=True, slots=True)
+class _VerifySelection:
+    commands: list[tuple[str, list[str]]]
+    will_run_pytest: bool
+    ruff_exe: str | None
+    is_fast: bool
+    tier: str
+    escalated: bool = False
+    escalate_reason: str = ""
+
+
 def _select_verify_commands(
     repo_root: Path,
     verify_cmd: str | None,
@@ -464,10 +482,10 @@ def _select_verify_commands(
     full_verify: bool,
     changed_files: list[str],
     changed_py: list[str],
-) -> tuple[list[tuple[str, list[str]]], bool, str | None, bool]:
+) -> _VerifySelection:
     full_commands, will_run_pytest, ruff_exe = _build_verify_commands(repo_root, verify_cmd)
     if verify_cmd or not (repo_root / "pyproject.toml").is_file() or not full_commands:
-        return full_commands, will_run_pytest, ruff_exe, False
+        return _VerifySelection(full_commands, will_run_pytest, ruff_exe, False, tier="custom")
     escalate_pre, reason_pre = _should_escalate_full_verify(
         repo_root,
         full_verify=full_verify,
@@ -477,7 +495,15 @@ def _select_verify_commands(
     )
     if escalate_pre:
         print(f"🔎 Режим verify: full ({reason_pre}).")
-        return full_commands, will_run_pytest, ruff_exe, False
+        return _VerifySelection(
+            full_commands,
+            will_run_pytest,
+            ruff_exe,
+            False,
+            tier="tier2",
+            escalated=True,
+            escalate_reason=reason_pre,
+        )
     pytest_exe = resolve_venv_bin(repo_root, "pytest")
     use_testmon = _has_pytest_testmon(repo_root, pytest_exe)
     test_targets: list[str] = []
@@ -485,7 +511,15 @@ def _select_verify_commands(
         test_targets, has_targets = _collect_fast_test_targets(repo_root, changed_py)
         if not has_targets:
             print("🔎 Режим verify: full (нет парных тестов).")
-            return full_commands, will_run_pytest, ruff_exe, False
+            return _VerifySelection(
+                full_commands,
+                will_run_pytest,
+                ruff_exe,
+                False,
+                tier="tier2",
+                escalated=True,
+                escalate_reason="нет парных тестов",
+            )
         completed_targets = _collect_completed_step_test_targets(repo_root)
         test_targets = list(dict.fromkeys([*test_targets, *completed_targets]))
     mode_detail = "pytest --testmon" if use_testmon else f"tests: {' '.join(test_targets)}"
@@ -498,7 +532,7 @@ def _select_verify_commands(
         use_testmon=use_testmon,
         test_targets=test_targets,
     )
-    return fast_commands, fast_pytest, fast_ruff, True
+    return _VerifySelection(fast_commands, fast_pytest, fast_ruff, True, tier="tier1")
 
 
 @dataclass(frozen=True, slots=True)
@@ -722,49 +756,54 @@ def _aggregate_verify_failures(
 _LAST_VERIFY_FULL_GATE: bool | None = None
 
 
-def _run_verify_detail(
+def _record_verify_outcome(
     repo_root: Path,
-    verify_cmd: str | None,
     *,
-    allow_autofix: bool = True,
-    undo_snapshot: Path | None = None,
-    full_verify: bool = False,
-    verify_attempt: int = 0,
-) -> tuple[int, bool]:
-    if (
-        undo_snapshot is not None
-        and not full_verify
-        and should_skip_verify_for_snapshot(repo_root, undo_snapshot)
-    ):
-        print("⏭️  Verify пропущен: изменены только документация/план (allowlist без кода).")
-        return 0, False
-    changed_files = collect_snapshot_files(repo_root, undo_snapshot)
-    changed_py = [rel for rel in changed_files if PurePosixPath(rel).suffix.casefold() == ".py"]
-    commands, will_run_pytest, ruff_exe, is_fast = _select_verify_commands(
+    rc: int,
+    tool: str,
+    status: str,
+    tier: str,
+    started: float,
+    escalated: bool = False,
+    escalate_reason: str = "",
+) -> None:
+    extra: dict[str, object] = {"tier": tier, "escalated": escalated}
+    if escalate_reason:
+        extra["escalate_reason"] = escalate_reason
+    record_verify_event(
         repo_root,
-        verify_cmd,
-        undo_snapshot=undo_snapshot,
-        full_verify=full_verify,
-        changed_files=changed_files,
-        changed_py=changed_py,
+        rc=rc,
+        tool=tool,
+        status=status,
+        duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+        extra=extra,
     )
-    if (will_run_pytest or is_fast) and changed_py and not _check_syntax_before_pytest(
+
+
+def _record_selection_verify_outcome(
+    repo_root: Path,
+    selection: _VerifySelection,
+    *,
+    rc: int,
+    tool: str,
+    status: str,
+    started: float,
+) -> None:
+    _record_verify_outcome(
         repo_root,
-        changed_py,
-        undo_snapshot,
-        verify_attempt=verify_attempt,
-    ):
-        return 1, False
-    _maybe_run_ruff_autofix(
-        repo_root,
-        ruff_exe,
-        allow_autofix=allow_autofix,
-        undo_snapshot=undo_snapshot,
-        changed_py=changed_py,
+        rc=rc,
+        tool=tool,
+        status=status,
+        tier=selection.tier,
+        started=started,
+        escalated=selection.escalated,
+        escalate_reason=selection.escalate_reason,
     )
-    if not commands:
-        print("ℹ️  --verify: команды проверки не найдены (gradlew / pyproject.toml / --verify-cmd).")
-        return 0, True
+
+
+def _execute_verify_commands(
+    repo_root: Path, commands: list[tuple[str, list[str]]]
+) -> list[_VerifyFailure]:
     failures: list[_VerifyFailure] = []
     for cmd_label, cmd in commands:
         print(f"🔍 Проверяю: {cmd_label}")
@@ -780,9 +819,18 @@ def _run_verify_detail(
             failures.append(
                 _VerifyFailure(cmd_label, res.returncode, _clean_verify_output(res.stdout))
             )
-    if not failures:
-        print("✅ Verify: OK")
-        return 0, not is_fast
+    return failures
+
+
+def _report_verify_failures(
+    repo_root: Path,
+    failures: list[_VerifyFailure],
+    *,
+    undo_snapshot: Path | None,
+    verify_attempt: int,
+    selection: _VerifySelection,
+    started: float,
+) -> int:
     short_err, _ = _aggregate_verify_failures(repo_root, failures)
     first_rc = failures[0].returncode
     failed_label = ", ".join(item.cmd_label for item in failures)
@@ -796,6 +844,81 @@ def _run_verify_detail(
         repo_root,
         undo_snapshot,
         verify_attempt=verify_attempt,
+    )
+    _record_selection_verify_outcome(
+        repo_root, selection, rc=first_rc, tool=failed_label, status="fail", started=started
+    )
+    return first_rc
+
+
+def _run_verify_detail(
+    repo_root: Path,
+    verify_cmd: str | None,
+    *,
+    allow_autofix: bool = True,
+    undo_snapshot: Path | None = None,
+    full_verify: bool = False,
+    verify_attempt: int = 0,
+) -> tuple[int, bool]:
+    started = time.monotonic()
+    if (
+        undo_snapshot is not None
+        and not full_verify
+        and should_skip_verify_for_snapshot(repo_root, undo_snapshot)
+    ):
+        print("⏭️  Verify пропущен: изменены только документация/план (allowlist без кода).")
+        _record_verify_outcome(
+            repo_root, rc=0, tool="verify", status="skip", tier="skip", started=started
+        )
+        return 0, False
+    changed_files = collect_snapshot_files(repo_root, undo_snapshot)
+    changed_py = [rel for rel in changed_files if PurePosixPath(rel).suffix.casefold() == ".py"]
+    selection = _select_verify_commands(
+        repo_root,
+        verify_cmd,
+        undo_snapshot=undo_snapshot,
+        full_verify=full_verify,
+        changed_files=changed_files,
+        changed_py=changed_py,
+    )
+    if (
+        (selection.will_run_pytest or selection.is_fast)
+        and changed_py
+        and not _check_syntax_before_pytest(
+            repo_root, changed_py, undo_snapshot, verify_attempt=verify_attempt
+        )
+    ):
+        _record_selection_verify_outcome(
+            repo_root, selection, rc=1, tool="ast.parse", status="syntax_error", started=started
+        )
+        return 1, False
+    _maybe_run_ruff_autofix(
+        repo_root,
+        selection.ruff_exe,
+        allow_autofix=allow_autofix,
+        undo_snapshot=undo_snapshot,
+        changed_py=changed_py,
+    )
+    if not selection.commands:
+        print("ℹ️  --verify: команды проверки не найдены (gradlew / pyproject.toml / --verify-cmd).")
+        _record_selection_verify_outcome(
+            repo_root, selection, rc=0, tool="verify", status="no_commands", started=started
+        )
+        return 0, True
+    failures = _execute_verify_commands(repo_root, selection.commands)
+    if not failures:
+        print("✅ Verify: OK")
+        _record_selection_verify_outcome(
+            repo_root, selection, rc=0, tool=verify_cmd or "verify", status="ok", started=started
+        )
+        return 0, not selection.is_fast
+    first_rc = _report_verify_failures(
+        repo_root,
+        failures,
+        undo_snapshot=undo_snapshot,
+        verify_attempt=verify_attempt,
+        selection=selection,
+        started=started,
     )
     return first_rc, False
 
@@ -943,16 +1066,34 @@ def _handle_request(
     allow_secrets: bool = False,
     force_clipboard: bool,
 ) -> tuple[int, str]:
+    started = time.monotonic()
     rc, response = execute_request_text(
-        payload, repo_root, max_tokens=max_req_tokens, allow_test=allow_test, allow_secrets=allow_secrets
+        payload,
+        repo_root,
+        max_tokens=max_req_tokens,
+        allow_test=allow_test,
+        allow_secrets=allow_secrets,
     )
+    duration_ms = max(0, int((time.monotonic() - started) * 1000))
+    ops_count = len(parse_request_ops(payload))
     if rc != 0:
+        record_request_event(repo_root, rc=rc, ops=ops_count, tokens=0, duration_ms=duration_ms)
         if rc == 2:
             print("🛑 REQUEST отклонён проверкой секретов.", file=sys.stderr)
         elif response:
             print(f"❌ {response}", file=sys.stderr)
         return rc, ""
     tokens = estimate_tokens(response)
+    truncated, unchanged = parse_request_manifest_stats(response)
+    record_request_event(
+        repo_root,
+        rc=rc,
+        ops=ops_count,
+        tokens=tokens,
+        duration_ms=duration_ms,
+        truncated=truncated,
+        unchanged=unchanged,
+    )
     if not force_clipboard and should_use_stdout(False):
         sys.stdout.write(response if response.endswith("\n") else response + "\n")
         return 0, response
@@ -1193,10 +1334,46 @@ def _handle_watch_verify(
     _notify_post_verify(ctx, has_next_step=has_next_step, is_full_gate=is_full_gate)
 
 
+def _summarize_patch_failures(errors: list[PatchFailure]) -> tuple[dict[str, int], bool]:
+    failure_kinds: dict[str, int] = {}
+    is_security = False
+    for err in errors:
+        kind = classify_patch_failure(err.reason, is_security=err.is_security)
+        failure_kinds[kind] = failure_kinds.get(kind, 0) + 1
+        if err.is_security or kind == "security":
+            is_security = True
+    return failure_kinds, is_security
+
+
+def _compute_patch_telemetry(
+    repo_root: Path,
+    patch_text: str,
+    *,
+    rc: int,
+    snap_out: list[Path],
+    reject_errors: list[PatchFailure],
+) -> tuple[int, int, int, dict[str, int], bool]:
+    failure_kinds, is_security = _summarize_patch_failures(reject_errors)
+    ops = parse_patch_ops(patch_text)
+    failed = len(reject_errors) if reject_errors else (1 if rc != 0 else 0)
+    if rc == 0:
+        applied = len(ops) if ops else 1
+        snap_files = collect_snapshot_files(repo_root, snap_out[0]) if snap_out else []
+        files = len(snap_files) if snap_files else len({op.rel_path for op in ops if op.rel_path})
+    elif snap_out:
+        applied = max(0, len(ops) - failed)
+        files = len(collect_snapshot_files(repo_root, snap_out[0]))
+    else:
+        applied = 0
+        files = 0
+    return applied, failed, files, failure_kinds, is_security
+
+
 def _handle_watch_patch(ctx: _WatchCtx, clip: str) -> None:
     print(f"\n📥 Патч обнаружен ({time.strftime('%H:%M:%S')}):")
     snap_out: list[Path] = []
     reject_errors: list[PatchFailure] = []
+    started = time.monotonic()
     rc = apply_patch_text(
         clip,
         ctx.repo_root,
@@ -1209,6 +1386,25 @@ def _handle_watch_patch(ctx: _WatchCtx, clip: str) -> None:
         snapshot_writer=create_undo_snapshot,
         out_errors=reject_errors,
     )
+    if not ctx.args.dry_run and rc != 2 and clip.strip():
+        applied, failed, files, failure_kinds, is_security = _compute_patch_telemetry(
+            ctx.repo_root,
+            clip,
+            rc=rc,
+            snap_out=snap_out,
+            reject_errors=reject_errors,
+        )
+        record_patch_event(
+            ctx.repo_root,
+            rc=rc,
+            source="watch",
+            applied=applied,
+            failed=failed,
+            files=files,
+            failure_kinds=failure_kinds,
+            duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+            extra={"is_security": is_security},
+        )
     if rc != 0:
         copied = rc == 1 and _send_patch_reject_feedback(reject_errors)
         if copied:

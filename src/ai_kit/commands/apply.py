@@ -4,6 +4,7 @@ import argparse
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from ai_kit.commands import diff as diff_mod
@@ -11,11 +12,20 @@ from ai_kit.core.clipboard import read_clipboard
 from ai_kit.core.config import load_config
 from ai_kit.core.contracts import is_patch_payload, is_request_payload
 from ai_kit.core.git_repo import find_repo_root
+from ai_kit.core.patcher import PatchFailure
 from ai_kit.core.patcher import apply_patch_text as _core_apply_patch_text
 from ai_kit.core.task_plan import TASK_FILE_REL, archive_plan
+from ai_kit.core.telemetry import (
+    TELEMETRY_FILE_REL,
+    format_telemetry_stats,
+    load_telemetry_events,
+    record_patch_event,
+    summarize_telemetry,
+)
 from ai_kit.core.undo import create_undo_snapshot, undo_last_patch
 from ai_kit.core.watcher import (
     NextStepCtxRunner,
+    _compute_patch_telemetry,
     _handle_request,
     _invoke_verify,
     _invoke_verify_with_gate,
@@ -36,6 +46,7 @@ def apply_patch_text(
     ignore_sha: bool = False,
     mode: str = "once",
     out_snapshot: list[Path] | None = None,
+    out_errors: list[PatchFailure] | None = None,
 ) -> int:
     return _core_apply_patch_text(
         patch_text,
@@ -47,6 +58,7 @@ def apply_patch_text(
         mode=mode,
         out_snapshot=out_snapshot,
         snapshot_writer=create_undo_snapshot,
+        out_errors=out_errors,
     )
 
 
@@ -153,6 +165,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Archive .ai/current-task.md to .ai/archive/ and clear .ai/current-map.md",
     )
+    p.add_argument(
+        "--stats",
+        action="store_true",
+        help="Show summary metrics from .ai/telemetry.jsonl",
+    )
     return p
 
 
@@ -179,6 +196,22 @@ def _run_archive_command(repo_root: Path, args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_stats_command(repo_root: Path, args: argparse.Namespace) -> int:
+    if args.watch or args.undo or args.archive:
+        print(
+            "❌ Флаг --stats нельзя использовать вместе с --watch, --undo или --archive.",
+            file=sys.stderr,
+        )
+        return 1
+    events, corrupt_lines = load_telemetry_events(repo_root)
+    if not events and corrupt_lines == 0:
+        print(f"ℹ️  Телеметрия отсутствует или пуста ({TELEMETRY_FILE_REL.as_posix()}).")
+        return 0
+    summary = summarize_telemetry(events, corrupt_lines=corrupt_lines)
+    print(format_telemetry_stats(summary))
+    return 0
+
+
 def _run_undo_command(repo_root: Path, args: argparse.Namespace, verify_cmd: str | None) -> int:
     if args.watch:
         print("❌ Флаги --undo и --watch нельзя использовать вместе.", file=sys.stderr)
@@ -197,6 +230,38 @@ def _run_undo_command(repo_root: Path, args: argparse.Namespace, verify_cmd: str
             full_verify=args.full_verify,
         )
     return rc
+
+
+def _record_once_patch_telemetry(
+    repo_root: Path,
+    payload: str,
+    *,
+    rc: int,
+    dry_run: bool,
+    snap_out: list[Path],
+    reject_errors: list[PatchFailure],
+    started: float,
+) -> None:
+    if dry_run or rc == 2 or not payload.strip():
+        return
+    applied, failed, files, failure_kinds, is_security = _compute_patch_telemetry(
+        repo_root,
+        payload,
+        rc=rc,
+        snap_out=snap_out,
+        reject_errors=reject_errors,
+    )
+    record_patch_event(
+        repo_root,
+        rc=rc,
+        source="once",
+        applied=applied,
+        failed=failed,
+        files=files,
+        failure_kinds=failure_kinds,
+        duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+        extra={"is_security": is_security},
+    )
 
 
 def _run_once(
@@ -230,6 +295,8 @@ def _run_once(
         )
         return rc
     snap_out: list[Path] = []
+    reject_errors: list[PatchFailure] = []
+    started = time.monotonic()
     rc = apply_patch_text(
         payload,
         repo_root,
@@ -239,6 +306,16 @@ def _run_once(
         ignore_sha=args.ignore_sha,
         mode="once",
         out_snapshot=snap_out,
+        out_errors=reject_errors,
+    )
+    _record_once_patch_telemetry(
+        repo_root,
+        payload,
+        rc=rc,
+        dry_run=args.dry_run,
+        snap_out=snap_out,
+        reject_errors=reject_errors,
+        started=started,
     )
     if rc != 0 or args.dry_run or not args.verify:
         return rc
@@ -274,6 +351,8 @@ def main(argv: list[str] | None = None) -> int:
     cfg_max_req = cfg.max_req_tokens if cfg.max_req_tokens is not None else cfg.max_tokens_ctx
     max_req_tokens = args.max_req_tokens if args.max_req_tokens is not None else cfg_max_req
     auto_diff_mode = _resolve_auto_diff_mode(args, cfg.auto_diff)
+    if args.stats:
+        return _run_stats_command(repo_root, args)
     if args.archive:
         return _run_archive_command(repo_root, args)
     if args.undo:

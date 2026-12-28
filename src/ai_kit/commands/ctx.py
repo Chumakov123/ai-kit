@@ -59,6 +59,7 @@ from ai_kit.core.task_plan import (
     load_task_plan,
     render_active_step,
 )
+from ai_kit.core.telemetry import record_ctx_event
 
 MODES = ("map", "plan", "code", "test", "audit")
 CompressStatus = Literal["full", "partial", "compress"]
@@ -1768,6 +1769,30 @@ def _emit_packed_context(
     if secret_target and not check_secrets(secret_target, allow_secrets=args.allow_secrets):
         return 2
 
+    return _emit_assembled_context(
+        req,
+        packed=packed,
+        extras=extras,
+        compress_status=compress_status,
+        selection=selection,
+        task_plan=task_plan,
+        context_map=context_map,
+        max_tokens=max_tokens,
+    )
+
+
+def _emit_assembled_context(
+    req: _RunRequest,
+    *,
+    packed: str,
+    extras: _ModeExtras,
+    compress_status: CompressStatus,
+    selection: _TargetSelection,
+    task_plan: TaskPlan | None,
+    context_map: str | None,
+    max_tokens: int,
+) -> int:
+    args = req.args
     docs_block = _fetch_docs_block(args.doc_libs, args.doc_query, args.task, req.stack)
     prompt = _load_mode_prompt(
         req.repo_root, req.mode, req.stack, no_prompt=args.no_prompt, fast=args.fast
@@ -1807,7 +1832,7 @@ def _emit_packed_context(
         has_docs=bool(args.doc_libs),
         output_len=len(output),
     )
-    return _dispatch_context_output(
+    rc = _dispatch_context_output(
         args,
         mode=req.mode,
         packed=packed,
@@ -1815,6 +1840,18 @@ def _emit_packed_context(
         summary=summary,
         max_tokens=max_tokens,
     )
+    if rc == 0:
+        record_ctx_event(
+            req.repo_root,
+            tokens=estimate_tokens(output),
+            mode=req.mode,
+            target_count=len(selection.stdin_files),
+            has_task=bool(task_file_block),
+            has_map=bool(map_file_block),
+            max_tokens=max_tokens,
+            extra={"compress": compress_status},
+        )
+    return rc
 
 
 def _dispatch_context_output(

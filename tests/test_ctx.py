@@ -1359,7 +1359,7 @@ def test_ctx_overhead_report_standalone_and_mode_cli(
     # Active step with only a missing WRITE file produces empty packed without division by zero.
     monkeypatch.setattr("ai_kit.commands.ctx.sys.stdin", io.StringIO(""))
     monkeypatch.setattr("ai_kit.commands.ctx.sys.stdin.isatty", lambda: True)
-    (repo / ".ai").mkdir()
+    (repo / ".ai").mkdir(exist_ok=True)
     (repo / ".ai" / "current-task.md").write_text(
         "# Plan\n- [ ] Шаг 1: Create `brand_new.py`\n",
         encoding="utf-8",
