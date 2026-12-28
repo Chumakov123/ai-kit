@@ -858,3 +858,17 @@ def test_bom_handling_in_context_map_and_extract_step_paths(tmp_path: Path) -> N
     backtick_paths = extract_step_paths("\ufeff`src/app.py` и `docs/new_guide.md`\r\n", tmp_path)
     assert backtick_paths.existing == ("src/app.py",)
     assert backtick_paths.missing == ("docs/new_guide.md",)
+
+
+def test_extract_step_paths_filters_matching_basenames_from_missing(tmp_path: Path) -> None:
+    _write_bytes(tmp_path / "src" / "app.py", b"print('ok')\n")
+
+    empty = extract_step_paths("", tmp_path)
+    assert empty.existing == ()
+    assert empty.missing == ()
+    assert extract_step_paths("   \n", tmp_path) == empty
+
+    step_text = "- [ ] Проверить `app.py`, `src/app.py`, `other/app.py` и `helper.py`.\n"
+    res = extract_step_paths(step_text, tmp_path)
+    assert res.existing == ("src/app.py",)
+    assert res.missing == ("other/app.py", "helper.py")

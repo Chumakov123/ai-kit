@@ -26,7 +26,7 @@ from ai_kit.core.ctx_builder import (
     collect_paired_tests,
     infer_lazy_paths,
 )
-from ai_kit.core.ctx_deps import build_step_context_block
+from ai_kit.core.ctx_deps import build_step_context_block, is_test_rel_path
 from ai_kit.core.git_repo import (
     find_repo_root,
     format_sha_block,
@@ -98,9 +98,9 @@ PLAN_WRITE_EXAMPLE = "\n".join([
     "- ...",
     "",
     "## Steps (vertical slices)",
-    "- [ ] Шаг 1: <атомарное изменение, 1–3 файла> (`путь/к/файлу`, `key_symbol`)",
+    "- [ ] Шаг 1: <атомарное изменение, 1–3 файла суммарно, включая затрагиваемые тесты> (`путь/к/файлу`, `key_symbol`)",
     "  - Что изменить и как проверить (тест/критерий готовности).",
-    "- [ ] Шаг 2: <следующий срез, 1–3 файла> (`путь/к/другому_файлу`, `other_symbol`)",
+    "- [ ] Шаг 2: <следующий срез, 1–3 файла суммарно, включая затрагиваемые тесты> (`путь/к/другому_файлу`, `other_symbol`)",
     "  - Что изменить и как проверить.",
     ">>>>>>> " + "END",
 ])
@@ -208,7 +208,7 @@ def _render_plan_prompt(architect: str, plan_edges: str, *, fast: bool) -> str:
             "- Do not write production code or patches in this step.",
             "- Do not read full files under `tests/` during planning; use `SIG` or `GREP` if test layout matters.",
             "- Do not ask questions; assume reasonable defaults for obvious details.",
-            "- Immediately output only a concise spec and atomic checklist steps (1–3 files per step, explicit file paths, and key symbols in each step title/body) inside one ```text block (or ````text if it contains ```) using this format:",
+            "- Immediately output only a concise spec and atomic checklist steps (1–3 files per step total, including affected tests, explicit file paths, and key symbols in each step title/body) inside one ```text block (or ````text if it contains ```) using this format:",
             PLAN_WRITE_EXAMPLE,
             "",
             PROTOCOL_REQUEST_INSTRUCTIONS,
@@ -222,7 +222,7 @@ def _render_plan_prompt(architect: str, plan_edges: str, *, fast: bool) -> str:
         "- Do not read full files under `tests/` during planning; use `SIG` or `GREP` if test layout matters.",
         "- Briefly list key facts about the current code (only what is visible in context).",
         f"- Propose reasonable defaults (considering: {plan_edges}). Ask up to 3 questions only for genuine ambiguity; if everything is clear, write 'Если дефолты ок — ответь save'.",
-        '- When the user replies with "save", output only a concise spec and atomic checklist steps (1–3 files per step, explicit file paths, and key symbols in each step title/body) inside one ```text block (or ````text if it contains ```) using this format:',
+        '- When the user replies with "save", output only a concise spec and atomic checklist steps (1–3 files per step total, including affected tests, explicit file paths, and key symbols in each step title/body) inside one ```text block (or ````text if it contains ```) using this format:',
         PLAN_WRITE_EXAMPLE,
         "",
         PROTOCOL_REQUEST_INSTRUCTIONS,
@@ -338,7 +338,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("-t", "--task", default="", help="Task/question appended at the end")
     p.add_argument("--compress", action="store_true", help="Force Tree-sitter compression (repomix --compress)")
+    p.add_argument(
+        "--compress-all",
+        action="store_true",
+        help="Compress all packed files including active-step sources",
+    )
     p.add_argument("--full", action="store_true", help="Disable compression (full file contents)")
+    p.add_argument(
+        "--tests",
+        action="store_true",
+        help="Include paired tests for the active step in compressed form",
+    )
+    p.add_argument(
+        "--full-tests",
+        action="store_true",
+        help="Include paired tests for the active step in full (overrides --tests)",
+    )
     p.add_argument(
         "--fast",
         action="store_true",
@@ -442,6 +457,9 @@ class _TargetSelection:
     use_stdin: bool = False
     auto_focused_step: bool = False
     auto_focused_map: bool = False
+    step_existing: list[str] = field(default_factory=list)
+    paired_tests: list[str] = field(default_factory=list)
+    available_paired_tests: list[str] = field(default_factory=list)
     step_new_files: list[str] = field(default_factory=list)
     exit_code: int | None = None
 
@@ -450,6 +468,7 @@ class _TargetSelection:
 class _ModeExtras:
     deps_block: str = ""
     new_files_block: str = ""
+    available_tests_block: str = ""
     sha_block: str = ""
     project_meta_block: str = ""
 
@@ -579,14 +598,27 @@ def _try_autofocus_step(
     repo_root: Path,
     task_plan: TaskPlan,
     ignore_pattern: str,
+    *,
+    include_tests: bool = False,
 ) -> _TargetSelection | None:
     step = task_plan.active_step
     if step is None:
         return None
     step_paths = extract_step_paths(step.raw_text, repo_root, ignore_pattern=ignore_pattern)
-    step_existing = list(step_paths.existing)
-    paired_tests = collect_paired_tests(repo_root, step_existing, ignore_pattern)
-    focused_files = list(dict.fromkeys([*step_existing, *paired_tests]))
+    step_existing = list(dict.fromkeys(step_paths.existing))
+    discovered_paired = [
+        p
+        for p in collect_paired_tests(repo_root, step_existing, ignore_pattern)
+        if p not in step_existing
+    ]
+    if include_tests:
+        paired_tests = discovered_paired
+        available_paired_tests: list[str] = []
+        focused_files = list(dict.fromkeys([*step_existing, *paired_tests]))
+    else:
+        paired_tests = []
+        available_paired_tests = discovered_paired
+        focused_files = list(step_existing)
     step_new_files = [p for p in step_paths.missing if p not in focused_files]
     if not focused_files and not step_new_files:
         return None
@@ -596,12 +628,20 @@ def _try_autofocus_step(
             f"{', '.join(focused_files)}",
             file=sys.stderr,
         )
+    if available_paired_tests:
+        print(
+            f"ℹ️  Доступные парные тесты (SIG/READ): {', '.join(available_paired_tests)}",
+            file=sys.stderr,
+        )
     if step_new_files:
         print(f"ℹ️  Новые файлы шага (WRITE): {', '.join(step_new_files)}", file=sys.stderr)
     return _TargetSelection(
         stdin_files=focused_files,
         use_stdin=True,
         auto_focused_step=True,
+        step_existing=step_existing,
+        paired_tests=paired_tests,
+        available_paired_tests=available_paired_tests,
         step_new_files=step_new_files,
     )
 
@@ -653,6 +693,7 @@ def _select_default_paths(
     use_task: bool,
     task_plan: TaskPlan | None,
     context_map: str | None = None,
+    include_tests: bool = False,
 ) -> _TargetSelection:
     if (
         mode == "code"
@@ -660,7 +701,12 @@ def _select_default_paths(
         and task_plan.has_checklist
         and not task_plan.is_completed
     ):
-        focused = _try_autofocus_step(repo_root, task_plan, ignore_pattern)
+        focused = _try_autofocus_step(
+            repo_root,
+            task_plan,
+            ignore_pattern,
+            include_tests=include_tests,
+        )
         if focused is not None:
             return focused
     elif mode == "plan" and context_map is not None:
@@ -722,6 +768,7 @@ def _resolve_targets(
         use_task=not args.no_task,
         task_plan=task_plan,
         context_map=context_map,
+        include_tests=bool(args.tests or args.full_tests),
     )
 
 
@@ -796,7 +843,7 @@ def _build_repomix_args(
     logs_count: int,
 ) -> tuple[list[str], bool]:
     do_compress = mode in ("map", "plan")
-    if args.compress:
+    if args.compress or args.compress_all:
         do_compress = True
     if args.full:
         do_compress = False
@@ -1101,6 +1148,150 @@ def _build_sha_block(
     return format_sha_block(repo_root, stdin_files, limit=30, skip_if_over_limit=True)
 
 
+def _with_repomix_compress(repomix_args: list[str], *, enabled: bool) -> list[str]:
+    base = [arg for arg in repomix_args if arg != "--compress"]
+    if enabled:
+        base.append("--compress")
+    return base
+
+
+def _strip_git_context_args(repomix_args: list[str]) -> list[str]:
+    result: list[str] = []
+    i = 0
+    while i < len(repomix_args):
+        arg = repomix_args[i]
+        if arg in ("--include-diffs", "--include-logs"):
+            i += 1
+            continue
+        if arg == "--include-logs-count":
+            i += 2
+            continue
+        result.append(arg)
+        i += 1
+    return result
+
+
+def _split_code_compress_groups(
+    files: list[str],
+    selection: _TargetSelection,
+    *,
+    full_tests: bool,
+) -> tuple[list[str], list[str]]:
+    if selection.auto_focused_step:
+        keep_full = set(selection.step_existing)
+        if full_tests:
+            keep_full.update(selection.paired_tests)
+        return (
+            [p for p in files if p in keep_full],
+            [p for p in files if p not in keep_full],
+        )
+    return (
+        [p for p in files if not is_test_rel_path(p)],
+        [p for p in files if is_test_rel_path(p)],
+    )
+
+
+def _split_pack_groups(
+    req: _RunRequest,
+    selection: _TargetSelection,
+    *,
+    do_compress: bool,
+) -> tuple[list[str], list[str]]:
+    args = req.args
+    files = selection.stdin_files
+    if not files:
+        return [], []
+    if args.full:
+        return list(files), []
+    if req.mode != "code" or args.compress_all:
+        return ([], list(files)) if do_compress else (list(files), [])
+    if do_compress:
+        return _split_code_compress_groups(files, selection, full_tests=bool(args.full_tests))
+    if (
+        selection.auto_focused_step
+        and selection.paired_tests
+        and args.tests
+        and not args.full_tests
+    ):
+        paired_set = set(selection.paired_tests)
+        return (
+            [p for p in files if p not in paired_set],
+            [p for p in files if p in paired_set],
+        )
+    return list(files), []
+
+
+def _pack_split_targets(
+    repomix_bin: str | None,
+    repomix_args: list[str],
+    req: _RunRequest,
+    full_files: list[str],
+    compressed_files: list[str],
+    *,
+    ignore_pattern: str,
+) -> tuple[str, CompressStatus, list[str], CompressStatus, int | None]:
+    parts: list[str] = []
+    full_status: CompressStatus = "full"
+    comp_status: CompressStatus = "compress"
+    if full_files:
+        full_packed, full_status, err_rc = _pack_target_files(
+            repomix_bin,
+            _with_repomix_compress(repomix_args, enabled=False),
+            req.repo_root,
+            full_files,
+            req.args,
+            ignore_pattern=ignore_pattern,
+            include_logs=req.include_logs,
+            do_compress=False,
+        )
+        if err_rc is not None:
+            return "", "full", [], "full", err_rc
+        if full_packed:
+            parts.append(full_packed)
+    if compressed_files:
+        comp_args = _with_repomix_compress(repomix_args, enabled=True)
+        comp_include_logs = req.include_logs
+        if full_files:
+            comp_args = _strip_git_context_args(comp_args)
+            comp_include_logs = False
+        comp_packed, comp_status, err_rc = _pack_target_files(
+            repomix_bin,
+            comp_args,
+            req.repo_root,
+            compressed_files,
+            req.args,
+            ignore_pattern=ignore_pattern,
+            include_logs=comp_include_logs,
+            do_compress=True,
+        )
+        if err_rc is not None:
+            return "", "full", [], "full", err_rc
+        if comp_packed:
+            parts.append(comp_packed)
+
+    overall_status, sha_files, sha_status = _finalize_split_status(
+        full_files, compressed_files, full_status, comp_status
+    )
+    return "\n\n".join(parts), overall_status, sha_files, sha_status, None
+
+
+def _finalize_split_status(
+    full_files: list[str],
+    compressed_files: list[str],
+    full_status: CompressStatus,
+    comp_status: CompressStatus,
+) -> tuple[CompressStatus, list[str], CompressStatus]:
+    if full_files and compressed_files:
+        if full_status == "full" and comp_status == "full":
+            return "full", [*full_files, *compressed_files], "full"
+        overall: CompressStatus = "partial" if comp_status != "full" else full_status
+        return overall, full_files, full_status
+    if compressed_files:
+        sha_files = compressed_files if comp_status == "full" else []
+        return comp_status, sha_files, comp_status
+    return full_status, full_files, full_status
+
+
 def _handle_code_mode(
     repo_root: Path,
     git_root: Path | None,
@@ -1109,10 +1300,12 @@ def _handle_code_mode(
     selection: _TargetSelection,
     task_plan: TaskPlan | None,
     *,
-    compress_status: CompressStatus,
+    sha_files: list[str],
+    sha_compress_status: CompressStatus,
 ) -> _ModeExtras:
     deps_block = ""
     new_files_block = ""
+    available_tests_block = ""
     if selection.auto_focused_step and task_plan is not None and task_plan.active_step is not None:
         deps_block = build_step_context_block(
             repo_root,
@@ -1120,17 +1313,20 @@ def _handle_code_mode(
             task_plan.active_step.raw_text,
             ignore_pattern=ignore_pattern,
             git_root=git_root,
+            stack=stack,
         )
         if selection.step_new_files:
             new_lines = "\n".join(f"- `{p}`" for p in selection.step_new_files)
             new_files_block = f"### New files for this step (WRITE)\n{new_lines}"
+        if selection.available_paired_tests:
+            test_lines = "\n".join(f"- `{p}`" for p in selection.available_paired_tests)
+            available_tests_block = f"### Available paired tests (use SIG/READ)\n{test_lines}"
     meta_line = build_project_meta(repo_root, stack, ignore_pattern=ignore_pattern)
     return _ModeExtras(
         deps_block=deps_block,
         new_files_block=new_files_block,
-        sha_block=_build_sha_block(
-            repo_root, selection.stdin_files, compress_status=compress_status
-        ),
+        available_tests_block=available_tests_block,
+        sha_block=_build_sha_block(repo_root, sha_files, compress_status=sha_compress_status),
         project_meta_block=f"### Project metadata\n{meta_line}" if meta_line else "",
     )
 
@@ -1144,7 +1340,8 @@ def _build_mode_extras(
     selection: _TargetSelection,
     task_plan: TaskPlan | None,
     *,
-    compress_status: CompressStatus,
+    sha_files: list[str],
+    sha_compress_status: CompressStatus,
 ) -> _ModeExtras:
     if mode == "code":
         return _handle_code_mode(
@@ -1154,13 +1351,12 @@ def _build_mode_extras(
             ignore_pattern,
             selection,
             task_plan,
-            compress_status=compress_status,
+            sha_files=sha_files,
+            sha_compress_status=sha_compress_status,
         )
     if mode in ("test", "audit"):
         return _ModeExtras(
-            sha_block=_build_sha_block(
-                repo_root, selection.stdin_files, compress_status=compress_status
-            ),
+            sha_block=_build_sha_block(repo_root, sha_files, compress_status=sha_compress_status),
         )
     return _ModeExtras()
 
@@ -1249,11 +1445,7 @@ def _build_task_file_block(
     if no_task or mode == "map":
         return ""
     if mode == "code" and task_plan is not None and task_plan.has_checklist:
-        rendered = render_active_step(
-            task_plan,
-            max_goal_chars=400,
-            max_constraints_chars=600,
-        )
+        rendered = render_active_step(task_plan)
         return f"### Current task (.ai/current-task.md)\n{rendered}" if rendered else ""
     tc = read_current_task(repo_root, errors="replace")
     return f"### Current task (.ai/current-task.md)\n{tc}" if tc else ""
@@ -1277,6 +1469,7 @@ def _assemble_output(
         extras.deps_block,
         extras.sha_block,
         extras.new_files_block,
+        extras.available_tests_block,
         map_file_block,
         task_file_block,
         f"### User request\n{task_query}" if task_query else "",
@@ -1329,15 +1522,14 @@ def _emit_packed_context(
         selection.stdin_files = expanded
         selection.use_stdin = True
 
-    packed, compress_status, err_rc = _pack_target_files(
+    full_files, compressed_files = _split_pack_groups(req, selection, do_compress=do_compress)
+    packed, compress_status, sha_files, sha_status, err_rc = _pack_split_targets(
         repomix_bin,
         repomix_args,
-        req.repo_root,
-        selection.stdin_files,
-        args,
+        req,
+        full_files,
+        compressed_files,
         ignore_pattern=ignore_pattern,
-        include_logs=req.include_logs,
-        do_compress=do_compress,
     )
     if err_rc is not None:
         return err_rc
@@ -1350,7 +1542,8 @@ def _emit_packed_context(
         ignore_pattern,
         selection,
         task_plan,
-        compress_status=compress_status,
+        sha_files=sha_files,
+        sha_compress_status=sha_status,
     )
     secret_target = "\n\n".join(part for part in (packed, extras.deps_block) if part)
     if secret_target and not check_secrets(secret_target, allow_secrets=args.allow_secrets):

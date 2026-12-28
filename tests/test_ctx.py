@@ -647,7 +647,7 @@ def test_ctx_kotlin_repomix_fallback_stderr_and_statuses(
         "stdout": f"# Files\n## File: Service.kt\n```kotlin\n{kt_src}```\n",
         "stderr": "kotlin wasm load failed",
     }
-    assert main(["--stdout", "code", "--compress", "Service.kt"]) == 0
+    assert main(["--stdout", "code", "--compress-all", "Service.kt"]) == 0
     cap = capsys.readouterr()
     assert "не сжал .kt/.kts" in cap.err
     assert "kotlin wasm load failed" in cap.err
@@ -665,7 +665,7 @@ def test_ctx_kotlin_repomix_fallback_stderr_and_statuses(
         ),
         "stderr": "partial tree-sitter warning",
     }
-    assert main(["--stdout", "code", "--compress", "Service.kt", "util.py"]) == 0
+    assert main(["--stdout", "code", "--compress-all", "Service.kt", "util.py"]) == 0
     cap = capsys.readouterr()
     assert "partial tree-sitter warning" in cap.err
     assert "code | compress" in summaries[-1]
@@ -713,7 +713,7 @@ def test_ctx_kotlin_repomix_fallback_stderr_and_statuses(
         ),
         "stderr": "",
     }
-    assert main(["--stdout", "code", "--compress", str(ext_kt)]) == 0
+    assert main(["--stdout", "code", "--compress-all", str(ext_kt)]) == 0
     cap = capsys.readouterr()
     assert "code | compress" in summaries[-1]
     assert "fun ping(): Boolean" in cap.out
@@ -735,7 +735,7 @@ def test_ctx_kotlin_repomix_fallback_stderr_and_statuses(
         "stdout": f"# Files\n## File: Service.kt\n```kotlin\n{numbered_kt}\n```\n",
         "stderr": "line-numbers mode stderr",
     }
-    assert main(["--stdout", "code", "--compress", "--line-numbers", "Service.kt"]) == 0
+    assert main(["--stdout", "code", "--compress-all", "--line-numbers", "Service.kt"]) == 0
     cap = capsys.readouterr()
     assert "--line-numbers" in cap.err
     assert "line-numbers mode stderr" in cap.err
@@ -754,7 +754,7 @@ def test_ctx_kotlin_repomix_fallback_stderr_and_statuses(
         ),
         "stderr": "",
     }
-    assert main(["--stdout", "code", "--compress", "util.py", "README.md"]) == 0
+    assert main(["--stdout", "code", "--compress-all", "util.py", "README.md"]) == 0
     cap = capsys.readouterr()
     assert "code | partial" in summaries[-1]
     assert "### Control SHAs (for ai-apply)" not in cap.out
@@ -769,7 +769,7 @@ def test_ctx_kotlin_repomix_fallback_stderr_and_statuses(
         "stdout": "# Files\n## File: util.py\n```python\n   1: def util():\n   2:     return 1\n```\n",
         "stderr": "",
     }
-    assert main(["--stdout", "code", "--compress", "--line-numbers", "util.py"]) == 0
+    assert main(["--stdout", "code", "--compress-all", "--line-numbers", "util.py"]) == 0
     cap = capsys.readouterr()
     assert "code | compress" in summaries[-1]
     assert "### Control SHAs (for ai-apply)" not in cap.out
@@ -785,7 +785,10 @@ def test_ctx_kotlin_repomix_fallback_stderr_and_statuses(
         ),
         "stderr": "line-numbers kt stderr",
     }
-    assert main(["--stdout", "code", "--compress", "--line-numbers", "Service.kt", "util.py"]) == 0
+    assert (
+        main(["--stdout", "code", "--compress-all", "--line-numbers", "Service.kt", "util.py"])
+        == 0
+    )
     cap = capsys.readouterr()
     assert "--line-numbers" in cap.err
     assert "line-numbers kt stderr" in cap.err
@@ -839,8 +842,8 @@ def test_ctx_kotlin_without_repomix_statuses_and_sha(
     monkeypatch.setattr("ai_kit.commands.ctx.emit_output", capture_emit)
     monkeypatch.setattr("ai_kit.commands.ctx.shutil.which", lambda _n: None)
 
-    # .kt only with --compress -> compress, no SHA
-    assert main(["--stdout", "code", "--compress", "App.kt"]) == 0
+    # .kt only with --compress-all -> compress, no SHA
+    assert main(["--stdout", "code", "--compress-all", "App.kt"]) == 0
     cap = capsys.readouterr()
     assert "code | compress" in summaries[-1]
     assert "stdlib-сжатие .kt/.kts" in cap.err
@@ -849,8 +852,8 @@ def test_ctx_kotlin_without_repomix_statuses_and_sha(
     assert "fun start(): Unit" in cap.out
     assert "println(1)" not in cap.out
 
-    # .kt + .py with --compress -> both compressed, no SHA
-    assert main(["--stdout", "code", "--compress", "App.kt", "helper.py"]) == 0
+    # .kt + .py with --compress-all -> both compressed, no SHA
+    assert main(["--stdout", "code", "--compress-all", "App.kt", "helper.py"]) == 0
     cap = capsys.readouterr()
     assert "code | compress" in summaries[-1]
     assert "AST-скелет .py + stdlib-сжатие .kt/.kts" in cap.err
@@ -860,8 +863,8 @@ def test_ctx_kotlin_without_repomix_statuses_and_sha(
     assert "def helper():" in cap.out
     assert "return 2" not in cap.out
 
-    # .py only with --compress -> AST-compressed, no SHA, legend without ⋮----
-    assert main(["--stdout", "code", "--compress", "helper.py"]) == 0
+    # .py only with --compress-all -> AST-compressed, no SHA, legend without ⋮----
+    assert main(["--stdout", "code", "--compress-all", "helper.py"]) == 0
     cap = capsys.readouterr()
     assert "code | compress" in summaries[-1]
     assert "AST-скелет .py" in cap.err
@@ -872,10 +875,10 @@ def test_ctx_kotlin_without_repomix_statuses_and_sha(
     assert "def helper():" in cap.out
     assert "return 2" not in cap.out
 
-    # .py + .md with --compress -> partial, no SHA
+    # .py + .md with --compress-all -> partial, no SHA
     notes = tmp_path / "NOTES.md"
     notes.write_text("# Notes\n", encoding="utf-8")
-    assert main(["--stdout", "code", "--compress", "helper.py", "NOTES.md"]) == 0
+    assert main(["--stdout", "code", "--compress-all", "helper.py", "NOTES.md"]) == 0
     cap = capsys.readouterr()
     assert "code | partial" in summaries[-1]
     assert "частичное сжатие" in cap.err
@@ -886,8 +889,8 @@ def test_ctx_kotlin_without_repomix_statuses_and_sha(
     assert "return 2" not in cap.out
     assert "# Notes" in cap.out
 
-    # .kt with --compress --line-numbers -> skip stdlib compression, full, SHA included
-    assert main(["--stdout", "code", "--compress", "--line-numbers", "App.kt"]) == 0
+    # .kt with --compress-all --line-numbers -> skip stdlib compression, full, SHA included
+    assert main(["--stdout", "code", "--compress-all", "--line-numbers", "App.kt"]) == 0
     cap = capsys.readouterr()
     assert "code | full" in summaries[-1]
     assert "--line-numbers" in cap.err
@@ -895,8 +898,8 @@ def test_ctx_kotlin_without_repomix_statuses_and_sha(
     assert "   1: class App {" in cap.out
     assert "println(1)" in cap.out
 
-    # .py with --compress --line-numbers -> still AST-compressed, no SHA
-    assert main(["--stdout", "code", "--compress", "--line-numbers", "helper.py"]) == 0
+    # .py with --compress-all --line-numbers -> still AST-compressed, no SHA
+    assert main(["--stdout", "code", "--compress-all", "--line-numbers", "helper.py"]) == 0
     cap = capsys.readouterr()
     assert "code | compress" in summaries[-1]
     assert "### Control SHAs (for ai-apply)" not in cap.out

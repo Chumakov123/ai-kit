@@ -739,4 +739,6 @@ def extract_step_paths(
     for raw_line in _split_lines_keepends(cleaned):
         _scan_line_paths(_strip_eol(raw_line), ctx)
 
-    return StepPaths(existing=tuple(ctx.existing), missing=tuple(ctx.missing))
+    existing_names = {PurePosixPath(p).name for p in ctx.existing}
+    missing = tuple(p for p in ctx.missing if "/" in p or p not in existing_names)
+    return StepPaths(existing=tuple(ctx.existing), missing=missing)

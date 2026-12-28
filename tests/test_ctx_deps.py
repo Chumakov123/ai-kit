@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 from ai_kit.core.ctx_deps import (
+    _order_symbol_search_files,
     build_step_context_block,
     collect_kt_defs,
     collect_py_defs,
@@ -163,3 +164,97 @@ def test_predicates_and_build_step_context_block(tmp_path: Path) -> None:
     assert "`local_sym`" not in block
 
     assert build_step_context_block(tmp_path, [], "No backticks here") == ""
+
+
+def test_cross_stack_filtering_for_python_stack(tmp_path: Path) -> None:
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "app.py").write_text("def py_fn() -> None:\n    pass\n", encoding="utf-8")
+
+    kt_dir = tmp_path / "app" / "src" / "main" / "kotlin" / "com" / "ex"
+    kt_dir.mkdir(parents=True)
+    (tmp_path / "app" / "build.gradle.kts").write_text("", encoding="utf-8")
+    (kt_dir / "Repo.kt").write_text("class Repo {\n    fun fetch() {}\n}\n", encoding="utf-8")
+    (kt_dir / "Legacy.java").write_text("class Legacy {}\n", encoding="utf-8")
+    (kt_dir / "Vm.kt").write_text(
+        "import com.ex.Repo\nimport com.ex.Legacy\nclass Vm(val r: Repo)\n",
+        encoding="utf-8",
+    )
+    vm_rel = "app/src/main/kotlin/com/ex/Vm.kt"
+    repo_rel = "app/src/main/kotlin/com/ex/Repo.kt"
+    legacy_rel = "app/src/main/kotlin/com/ex/Legacy.java"
+    gradle_rel = "app/build.gradle.kts"
+
+    # resolve_1hop_dependencies filters .kt/.java when stack="python" unless mentioned
+    assert resolve_1hop_dependencies(tmp_path, [vm_rel], stack="python") == []
+    assert resolve_1hop_dependencies(
+        tmp_path, [vm_rel], stack="python", step_text="Check MyRepo.kt"
+    ) == []
+    assert resolve_1hop_dependencies(
+        tmp_path, [vm_rel], stack="python", step_text="Update `Repo.kt`"
+    ) == [repo_rel]
+    assert resolve_1hop_dependencies(
+        tmp_path, [vm_rel], stack="python", step_text=f"Touch `{legacy_rel}`"
+    ) == [legacy_rel]
+    assert resolve_1hop_dependencies(tmp_path, [vm_rel], stack="android") == [
+        repo_rel,
+        legacy_rel,
+    ]
+    assert resolve_1hop_dependencies(tmp_path, [vm_rel], stack=None) == [
+        repo_rel,
+        legacy_rel,
+    ]
+
+    # _order_symbol_search_files filters .kt/.kts/.java when stack="python" unless mentioned
+    pool = ["src/app.py", repo_rel, legacy_rel, gradle_rel]
+    assert _order_symbol_search_files(pool, [], [repo_rel], "", stack="python") == ["src/app.py"]
+    assert _order_symbol_search_files(
+        pool,
+        [],
+        [repo_rel],
+        "",
+        stack="python",
+        step_text="Inspect Repo.kt and build.gradle.kts",
+    ) == [repo_rel, "src/app.py", gradle_rel]
+    assert _order_symbol_search_files(pool, [], [repo_rel], "", stack="android") == [
+        repo_rel,
+        "src/app.py",
+        legacy_rel,
+        gradle_rel,
+    ]
+    assert _order_symbol_search_files(pool, [], [repo_rel], "", stack=None) == [
+        repo_rel,
+        "src/app.py",
+        legacy_rel,
+        gradle_rel,
+    ]
+
+    # build_step_context_block filters Kotlin deps and symbol hits under stack="python"
+    block_py = build_step_context_block(
+        tmp_path,
+        [vm_rel],
+        "Call `fetch` and `py_fn`.",
+        stack="python",
+    )
+    assert repo_rel not in block_py
+    assert legacy_rel not in block_py
+    assert "`py_fn` (`src/app.py:1`)" in block_py
+
+    block_py_mentioned = build_step_context_block(
+        tmp_path,
+        [vm_rel],
+        "Check `Repo.kt` for `fetch` and `py_fn`.",
+        stack="python",
+    )
+    assert f"#### `{repo_rel}` (1-hop)" in block_py_mentioned
+    assert legacy_rel not in block_py_mentioned
+    assert "`py_fn` (`src/app.py:1`)" in block_py_mentioned
+
+    block_android = build_step_context_block(
+        tmp_path,
+        [vm_rel],
+        "Call `fetch` and `py_fn`.",
+        stack="android",
+    )
+    assert f"#### `{repo_rel}` (1-hop)" in block_android
+    assert "`py_fn` (`src/app.py:1`)" in block_android

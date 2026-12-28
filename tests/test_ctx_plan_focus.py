@@ -37,7 +37,7 @@ def test_plan_write_example_is_valid_checklist_for_task_plan() -> None:
     content = _extract_write_content(PLAN_WRITE_EXAMPLE)
     assert "- [ ] Шаг 1:" in content
     assert "- [ ] Шаг 2:" in content
-    assert "1–3 файла" in content
+    assert content.count("1–3 файла суммарно, включая затрагиваемые тесты") == 2
     assert "`путь/к/файлу`" in content
     assert "`key_symbol`" in content
 
@@ -60,7 +60,7 @@ def test_plan_prompt_requires_atomic_checklist_steps(stack: str, fast: bool) -> 
     prompt = builtin_prompt("plan", stack, fast=fast)  # type: ignore[arg-type]
     assert PLAN_WRITE_EXAMPLE in prompt
     assert "checklist steps" in prompt
-    assert "1–3 files" in prompt
+    assert "1–3 files per step total, including affected tests" in prompt
     assert "explicit file paths" in prompt
     assert "key symbols" in prompt
     assert "Respond to the user in Russian" in prompt
@@ -242,9 +242,11 @@ def test_ctx_code_autofocuses_active_step_deps_symbols_and_order(
     assert rc == 0
     assert "Автофокус шага 2/3 (current-task.md)" in err
 
-    # Packs active file + paired test, NOT completed or future files.
+    # Packs active file and lists paired test path without embedding full test file.
     assert "## File: src/demo/active_mod.py" in out
-    assert "## File: tests/test_active_mod.py" in out
+    assert "## File: tests/test_active_mod.py" not in out
+    assert "### Available paired tests (use SIG/READ)" in out
+    assert "- `tests/test_active_mod.py`" in out
     assert "## File: src/demo/done_mod.py" not in out
     assert "## File: src/demo/future_mod.py" not in out
     assert "## File: src/demo/dep_mod.py" not in out
@@ -282,15 +284,16 @@ def test_ctx_code_autofocuses_active_step_deps_symbols_and_order(
     assert "Шаг 1: Готово" not in out
     assert "Шаг 3: Будущий" not in out
 
-    # Section ordering: prompt -> metadata -> code -> deps -> new -> active step -> request.
+    # Section ordering: prompt -> metadata -> code -> deps -> new -> paired -> active -> request.
     idx_prompt = out.index(PROMPT_OUTPUT_MARKER)
     idx_meta = out.index("### Project metadata")
     idx_code = out.index("## File: src/demo/active_mod.py")
     idx_deps = out.index("### Active step dependencies and symbols")
     idx_new = out.index("### New files for this step (WRITE)")
+    idx_tests = out.index("### Available paired tests (use SIG/READ)")
     idx_task = out.index("### Current task (.ai/current-task.md)")
     idx_req = out.index("### User request\nСделай шаг")
-    assert idx_prompt < idx_meta < idx_code < idx_deps < idx_new < idx_task < idx_req
+    assert idx_prompt < idx_meta < idx_code < idx_deps < idx_new < idx_tests < idx_task < idx_req
 
 
 def test_ctx_code_explicit_paths_keep_priority_and_include_active_step(
@@ -311,6 +314,41 @@ def test_ctx_code_explicit_paths_keep_priority_and_include_active_step(
     assert "### Active step dependencies and symbols" not in out
     assert "### Project metadata" in out
     assert "Step 2 of 3" in out
+    assert "Шаг 1: Готово" not in out
+    assert "Шаг 3: Будущий" not in out
+
+
+def test_ctx_code_preserves_long_goal_and_constraints_without_truncation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _make_py_repo(tmp_path)
+    long_goal = "Цель: " + ("G" * 520) + "_GOAL_END"
+    long_constraints = "- Ограничение: " + ("C" * 760) + "_CONSTRAINTS_END"
+    _write(
+        repo / ".ai/current-task.md",
+        f"""\
+# Задача: Длинное описание
+
+## Цель
+{long_goal}
+
+## Ограничения
+{long_constraints}
+
+## Шаги
+- [x] Шаг 1: Готово (`src/demo/done_mod.py`)
+- [ ] Шаг 2: Активный (`src/demo/active_mod.py`)
+- [ ] Шаг 3: Будущий (`src/demo/future_mod.py`)
+""",
+    )
+    rc, out, _ = _run_ctx(monkeypatch, capsys, repo, ["code", "--stdout"])
+    assert rc == 0
+    assert long_goal in out
+    assert long_constraints in out
+    assert "_GOAL_END" in out
+    assert "_CONSTRAINTS_END" in out
     assert "Шаг 1: Готово" not in out
     assert "Шаг 3: Будущий" not in out
 
@@ -710,3 +748,281 @@ def test_ctx_map_not_attached_in_other_modes(
     assert "Автофокус карты" not in err
     assert "### Exploration map (.ai/current-map.md)" not in out
     assert "MAP_ONLY_SENTINEL" not in out
+
+
+def test_ctx_code_autofocus_tests_and_full_tests_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _make_py_repo(tmp_path)
+    summaries = _capture_summaries(monkeypatch)
+
+    # --tests: active source in full (with SHA), paired test compressed (without SHA).
+    rc_tests, out_tests, err_tests = _run_ctx(
+        monkeypatch, capsys, repo, ["code", "--tests", "--stdout"]
+    )
+    assert rc_tests == 0
+    assert "code | partial" in summaries[-1]
+    assert "Доступные парные тесты" not in err_tests
+    assert "### Available paired tests (use SIG/READ)" not in out_tests
+    assert "## File: src/demo/active_mod.py" in out_tests
+    assert "return public_helper(x)" in out_tests
+    assert "## File: tests/test_active_mod.py" in out_tests
+    assert "Python AST skeleton" in out_tests
+    assert "def test_run_active() -> None:" in out_tests
+    assert "assert run_active(1) == 2" not in out_tests
+    sha_tests = out_tests.split("### Control SHAs (for ai-apply)", 1)[1].split("### ", 1)[0]
+    assert "src/demo/active_mod.py" in sha_tests
+    assert "tests/test_active_mod.py" not in sha_tests
+
+    # --full-tests: both active source and paired test packed in full with SHAs.
+    rc_full_tests, out_full_tests, _ = _run_ctx(
+        monkeypatch, capsys, repo, ["code", "--full-tests", "--stdout"]
+    )
+    assert rc_full_tests == 0
+    assert "code | full" in summaries[-1]
+    assert "### Available paired tests (use SIG/READ)" not in out_full_tests
+    assert "return public_helper(x)" in out_full_tests
+    assert "assert run_active(1) == 2" in out_full_tests
+    sha_full_tests = out_full_tests.split("### Control SHAs (for ai-apply)", 1)[1].split(
+        "### ", 1
+    )[0]
+    assert "src/demo/active_mod.py" in sha_full_tests
+    assert "tests/test_active_mod.py" in sha_full_tests
+
+    # --tests --full-tests: --full-tests takes priority over --tests.
+    rc_both, out_both, _ = _run_ctx(
+        monkeypatch, capsys, repo, ["code", "--tests", "--full-tests", "--stdout"]
+    )
+    assert rc_both == 0
+    assert "code | full" in summaries[-1]
+    assert "assert run_active(1) == 2" in out_both
+
+    # --tests --full: --full disables compression.
+    rc_full, out_full, _ = _run_ctx(
+        monkeypatch, capsys, repo, ["code", "--tests", "--full", "--stdout"]
+    )
+    assert rc_full == 0
+    assert "code | full" in summaries[-1]
+    assert "assert run_active(1) == 2" in out_full
+
+    # --tests --compress-all: compresses both active source and paired test.
+    rc_all, out_all, _ = _run_ctx(
+        monkeypatch, capsys, repo, ["code", "--tests", "--compress-all", "--stdout"]
+    )
+    assert rc_all == 0
+    assert "code | compress" in summaries[-1]
+    assert "return public_helper(x)" not in out_all
+    assert "assert run_active(1) == 2" not in out_all
+    assert "### Control SHAs (for ai-apply)" not in out_all
+
+
+def test_ctx_code_autofocus_explicit_test_stays_full(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _make_py_repo(tmp_path)
+    _write(
+        repo / ".ai/current-task.md",
+        """\
+# Задача: Демо
+
+## Шаги
+- [ ] Шаг 1: Изменить (`src/demo/active_mod.py`, `tests/test_active_mod.py`)
+""",
+    )
+    summaries = _capture_summaries(monkeypatch)
+
+    rc_default, out_default, err_default = _run_ctx(monkeypatch, capsys, repo, ["code", "--stdout"])
+    assert rc_default == 0
+    assert "code | full" in summaries[-1]
+    assert "Доступные парные тесты" not in err_default
+    assert "### Available paired tests (use SIG/READ)" not in out_default
+    assert "## File: src/demo/active_mod.py" in out_default
+    assert "## File: tests/test_active_mod.py" in out_default
+    assert "assert run_active(1) == 2" in out_default
+    sha_default = out_default.split("### Control SHAs (for ai-apply)", 1)[1].split("### ", 1)[0]
+    assert "src/demo/active_mod.py" in sha_default
+    assert "tests/test_active_mod.py" in sha_default
+
+    rc_tests, out_tests, _ = _run_ctx(monkeypatch, capsys, repo, ["code", "--tests", "--stdout"])
+    assert rc_tests == 0
+    assert "code | full" in summaries[-1]
+    assert "assert run_active(1) == 2" in out_tests
+
+
+def test_ctx_code_selective_compress_explicit_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _make_py_repo(tmp_path)
+    summaries = _capture_summaries(monkeypatch)
+
+    # Explicit non-test + test with --compress -> partial, source full + SHA, test compressed.
+    rc_mix, out_mix, _ = _run_ctx(
+        monkeypatch,
+        capsys,
+        repo,
+        ["code", "--compress", "--stdout", "src/demo/active_mod.py", "tests/test_active_mod.py"],
+    )
+    assert rc_mix == 0
+    assert "code | partial" in summaries[-1]
+    assert "return public_helper(x)" in out_mix
+    assert "Python AST skeleton" in out_mix
+    assert "assert run_active(1) == 2" not in out_mix
+    sha_mix = out_mix.split("### Control SHAs (for ai-apply)", 1)[1].split("### ", 1)[0]
+    assert "src/demo/active_mod.py" in sha_mix
+    assert "tests/test_active_mod.py" not in sha_mix
+
+    # Explicit non-test only with --compress -> stays full + SHA.
+    rc_src, out_src, _ = _run_ctx(
+        monkeypatch,
+        capsys,
+        repo,
+        ["code", "--compress", "--stdout", "src/demo/active_mod.py"],
+    )
+    assert rc_src == 0
+    assert "code | full" in summaries[-1]
+    assert "return public_helper(x)" in out_src
+    assert "### Control SHAs (for ai-apply)" in out_src
+    assert "src/demo/active_mod.py" in out_src.split("### Control SHAs (for ai-apply)", 1)[1]
+
+    # Explicit test only with --compress -> compressed, no SHA.
+    rc_test, out_test, _ = _run_ctx(
+        monkeypatch,
+        capsys,
+        repo,
+        ["code", "--compress", "--stdout", "tests/test_active_mod.py"],
+    )
+    assert rc_test == 0
+    assert "code | compress" in summaries[-1]
+    assert "Python AST skeleton" in out_test
+    assert "assert run_active(1) == 2" not in out_test
+    assert "### Control SHAs (for ai-apply)" not in out_test
+
+    # --compress-all compresses both source and test, no SHA.
+    rc_all, out_all, _ = _run_ctx(
+        monkeypatch,
+        capsys,
+        repo,
+        [
+            "code",
+            "--compress-all",
+            "--stdout",
+            "src/demo/active_mod.py",
+            "tests/test_active_mod.py",
+        ],
+    )
+    assert rc_all == 0
+    assert "code | compress" in summaries[-1]
+    assert "return public_helper(x)" not in out_all
+    assert "assert run_active(1) == 2" not in out_all
+    assert "### Control SHAs (for ai-apply)" not in out_all
+
+    # --full overrides --compress: both full + SHA.
+    rc_full, out_full, _ = _run_ctx(
+        monkeypatch,
+        capsys,
+        repo,
+        [
+            "code",
+            "--compress",
+            "--full",
+            "--stdout",
+            "src/demo/active_mod.py",
+            "tests/test_active_mod.py",
+        ],
+    )
+    assert rc_full == 0
+    assert "code | full" in summaries[-1]
+    assert "return public_helper(x)" in out_full
+    assert "assert run_active(1) == 2" in out_full
+    sha_full = out_full.split("### Control SHAs (for ai-apply)", 1)[1].split("### ", 1)[0]
+    assert "src/demo/active_mod.py" in sha_full
+    assert "tests/test_active_mod.py" in sha_full
+
+
+def test_ctx_code_selective_compress_autofocus_and_explicit_step_test(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _make_py_repo(tmp_path)
+    summaries = _capture_summaries(monkeypatch)
+
+    # Autofocus + --compress (without --tests): active source full + SHA, paired test listed.
+    rc_only, out_only, _ = _run_ctx(
+        monkeypatch, capsys, repo, ["code", "--compress", "--stdout"]
+    )
+    assert rc_only == 0
+    assert "code | full" in summaries[-1]
+    assert "return public_helper(x)" in out_only
+    assert "### Available paired tests (use SIG/READ)" in out_only
+    assert "### Control SHAs (for ai-apply)" in out_only
+
+    # Autofocus + --compress --tests: active source full + SHA, paired test compressed.
+    rc_ct, out_ct, _ = _run_ctx(
+        monkeypatch, capsys, repo, ["code", "--compress", "--tests", "--stdout"]
+    )
+    assert rc_ct == 0
+    assert "code | partial" in summaries[-1]
+    assert "return public_helper(x)" in out_ct
+    assert "Python AST skeleton" in out_ct
+    assert "assert run_active(1) == 2" not in out_ct
+    sha_ct = out_ct.split("### Control SHAs (for ai-apply)", 1)[1].split("### ", 1)[0]
+    assert "src/demo/active_mod.py" in sha_ct
+    assert "tests/test_active_mod.py" not in sha_ct
+
+    # Autofocus + --compress --tests --full-tests: both full + SHA.
+    rc_ft, out_ft, _ = _run_ctx(
+        monkeypatch, capsys, repo, ["code", "--compress", "--tests", "--full-tests", "--stdout"]
+    )
+    assert rc_ft == 0
+    assert "code | full" in summaries[-1]
+    assert "return public_helper(x)" in out_ft
+    assert "assert run_active(1) == 2" in out_ft
+    sha_ft = out_ft.split("### Control SHAs (for ai-apply)", 1)[1].split("### ", 1)[0]
+    assert "src/demo/active_mod.py" in sha_ft
+    assert "tests/test_active_mod.py" in sha_ft
+
+    # Autofocus + --compress --tests --compress-all: both compressed, no SHA.
+    rc_ca, out_ca, _ = _run_ctx(
+        monkeypatch, capsys, repo, ["code", "--compress", "--tests", "--compress-all", "--stdout"]
+    )
+    assert rc_ca == 0
+    assert "code | compress" in summaries[-1]
+    assert "return public_helper(x)" not in out_ca
+    assert "assert run_active(1) == 2" not in out_ca
+    assert "### Control SHAs (for ai-apply)" not in out_ca
+
+    # Explicit test in step_existing stays full + SHA under --compress.
+    _write(
+        repo / ".ai/current-task.md",
+        """\
+# Задача: Демо
+
+## Шаги
+- [ ] Шаг 1: Изменить (`src/demo/active_mod.py`, `tests/test_active_mod.py`)
+""",
+    )
+    rc_exp, out_exp, _ = _run_ctx(monkeypatch, capsys, repo, ["code", "--compress", "--stdout"])
+    assert rc_exp == 0
+    assert "code | full" in summaries[-1]
+    assert "return public_helper(x)" in out_exp
+    assert "assert run_active(1) == 2" in out_exp
+    sha_exp = out_exp.split("### Control SHAs (for ai-apply)", 1)[1].split("### ", 1)[0]
+    assert "src/demo/active_mod.py" in sha_exp
+    assert "tests/test_active_mod.py" in sha_exp
+
+    # --compress-all still compresses explicitly listed step test and drops SHA.
+    rc_exp_all, out_exp_all, _ = _run_ctx(
+        monkeypatch, capsys, repo, ["code", "--compress-all", "--stdout"]
+    )
+    assert rc_exp_all == 0
+    assert "code | compress" in summaries[-1]
+    assert "return public_helper(x)" not in out_exp_all
+    assert "assert run_active(1) == 2" not in out_exp_all
+    assert "### Control SHAs (for ai-apply)" not in out_exp_all

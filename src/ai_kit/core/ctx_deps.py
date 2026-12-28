@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import re
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ai_kit.core.android import is_ignored_repo_path
 from ai_kit.core.git_repo import (
@@ -14,9 +15,13 @@ from ai_kit.core.git_repo import (
 from ai_kit.core.packer import code_fence, lang_for_path
 from ai_kit.core.signatures import extract_signatures
 
+if TYPE_CHECKING:
+    from ai_kit.core.stack import StackKind
+
 MAX_SCAN_FILE_BYTES = 512_000
 _MAX_SYMBOL_SCAN_FILES = 150
-_CODE_SUFFIXES = frozenset({".py", ".kt", ".kts", ".java"})
+_JVM_SUFFIXES = frozenset({".kt", ".kts", ".java"})
+_CODE_SUFFIXES = frozenset({".py", *_JVM_SUFFIXES})
 _BACKTICK_SPAN_RE = re.compile(r"`([^`\r\n]+)`")
 _FENCED_BLOCK_RE = re.compile(r"(?ms)^[ \t]*(`{3,}|~{3,}).*?^[ \t]*\1[ \t]*$")
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{2,}$")
@@ -289,6 +294,28 @@ def _collect_jvm_deps(content: str, norm_rel: str, resolved_root: Path) -> list[
     return hits
 
 
+def _is_filtered_cross_stack_file(
+    rel: str,
+    stack: StackKind | None,
+    source_set: set[str],
+    step_text: str,
+) -> bool:
+    if stack != "python":
+        return False
+    norm_rel = rel.replace("\\", "/")
+    if norm_rel in source_set or Path(norm_rel).suffix.lower() not in _JVM_SUFFIXES:
+        return False
+    if not step_text:
+        return True
+    basename = norm_rel.rsplit("/", 1)[-1]
+    if basename not in step_text:
+        return True
+    return not re.search(
+        rf"(?<![A-Za-z0-9_]){re.escape(basename)}(?![A-Za-z0-9_])",
+        step_text,
+    )
+
+
 def _append_valid_deps(
     deps: dict[str, None],
     candidates: list[str],
@@ -296,6 +323,9 @@ def _append_valid_deps(
     source_set: set[str],
     ignore_pattern: str,
     max_deps: int,
+    *,
+    stack: StackKind | None = None,
+    step_text: str = "",
 ) -> None:
     for rel in candidates:
         if len(deps) >= max_deps:
@@ -303,6 +333,8 @@ def _append_valid_deps(
         if not rel or rel in source_set or rel in deps:
             continue
         if is_ignored_repo_path(rel, ignore_pattern):
+            continue
+        if _is_filtered_cross_stack_file(rel, stack, source_set, step_text):
             continue
         res = safe_resolve_repo_path(resolved_root, rel, reject_symlinks=True)
         if res is not None and res[0].is_file():
@@ -315,9 +347,11 @@ def resolve_1hop_dependencies(
     ignore_pattern: str = "",
     *,
     max_deps: int = 8,
+    stack: StackKind | None = None,
+    step_text: str = "",
 ) -> list[str]:
     resolved_root = repo_root.resolve()
-    source_set = set(source_rels)
+    source_set = {rel.replace("\\", "/") for rel in source_rels}
     deps: dict[str, None] = {}
     py_bases = [resolved_root / "src", resolved_root]
 
@@ -335,7 +369,16 @@ def resolve_1hop_dependencies(
             found = _collect_jvm_deps(content, norm_rel, resolved_root)
         else:
             continue
-        _append_valid_deps(deps, found, resolved_root, source_set, ignore_pattern, max_deps)
+        _append_valid_deps(
+            deps,
+            found,
+            resolved_root,
+            source_set,
+            ignore_pattern,
+            max_deps,
+            stack=stack,
+            step_text=step_text,
+        )
     return list(deps)
 
 
@@ -488,18 +531,32 @@ def _order_symbol_search_files(
     source_rels: list[str],
     deps: list[str],
     ignore_pattern: str,
+    *,
+    stack: StackKind | None = None,
+    step_text: str = "",
 ) -> list[str]:
-    source_set = set(source_rels)
-    dep_set = set(deps)
+    source_set = {rel.replace("\\", "/") for rel in source_rels}
+    dep_set = {rel.replace("\\", "/") for rel in deps}
     ordered = [
-        cand for cand in deps if cand not in source_set and Path(cand).suffix.lower() in _CODE_SUFFIXES
+        cand
+        for cand in deps
+        if cand.replace("\\", "/") not in source_set
+        and Path(cand).suffix.lower() in _CODE_SUFFIXES
+        and not _is_filtered_cross_stack_file(cand, stack, source_set, step_text)
     ]
     prod_files: list[str] = []
     test_files: list[str] = []
     for rel in pool:
-        if rel in source_set or rel in dep_set or Path(rel).suffix.lower() not in _CODE_SUFFIXES:
+        norm_rel = rel.replace("\\", "/")
+        if (
+            norm_rel in source_set
+            or norm_rel in dep_set
+            or Path(norm_rel).suffix.lower() not in _CODE_SUFFIXES
+        ):
             continue
         if is_ignored_repo_path(rel, ignore_pattern):
+            continue
+        if _is_filtered_cross_stack_file(norm_rel, stack, source_set, step_text):
             continue
         target_bucket = test_files if is_test_rel_path(rel) else prod_files
         target_bucket.append(rel)
@@ -570,6 +627,7 @@ def build_step_context_block(
     git_root: Path | None = None,
     max_deps: int = 8,
     max_symbol_hits: int = 12,
+    stack: StackKind | None = None,
 ) -> str:
     resolved_root = repo_root.resolve()
     deps = resolve_1hop_dependencies(
@@ -577,6 +635,8 @@ def build_step_context_block(
         source_rels,
         ignore_pattern=ignore_pattern,
         max_deps=max_deps,
+        stack=stack,
+        step_text=step_text,
     )
     dep_sections, dep_sigs = _collect_dep_signatures(resolved_root, deps)
     remaining = _find_unresolved_identifiers(
@@ -589,7 +649,14 @@ def build_step_context_block(
     symbol_lines: list[str] = []
     if remaining:
         pool = git_ls_files(git_root) if git_root else walk_repo_files(resolved_root)
-        ordered = _order_symbol_search_files(pool, source_rels, deps, ignore_pattern)
+        ordered = _order_symbol_search_files(
+            pool,
+            source_rels,
+            deps,
+            ignore_pattern,
+            stack=stack,
+            step_text=step_text,
+        )
         hits_by_sym = _scan_symbol_hits(resolved_root, ordered, remaining, ignore_pattern)
         symbol_lines = _format_symbol_hit_lines(remaining, hits_by_sym, max_symbol_hits)
 
