@@ -32,7 +32,6 @@ _CLIP_HEAD_LINES = 4
 _CLIP_PRE_ERROR_CONTEXT = 2
 _MIN_CLIP_KEPT_LINES = 2
 _MAX_SEARCH_CANDIDATES = 12
-_SEARCH_DIFF_CONTEXT = 2
 
 _PYTEST_BANNER_MIN_BORDER = 4
 _PYTEST_ITEM_MIN_BORDER = 2
@@ -61,6 +60,8 @@ _WARNING_LINE_RE = re.compile(
     r"|[^\s].*?:\d+(?::\d+)?:\s*(?:\w*Warning|WARNING|warning)\b[:\s]?"
     r")"
 )
+_CLONE_INFO_RE = re.compile(r"\bclone of\b", re.IGNORECASE)
+_PRIORITY_ERROR_RE = re.compile(r"is too long|complexity|\bError\b", re.IGNORECASE)
 _STDLIB_PATH_RE = re.compile(
     r"(?:^|/)(?:usr/(?:local/)?lib/python\d+(?:\.\d+)?|"
     r"python\d+(?:\.\d+)?/lib|Python\d+/Lib)(?:/|$)",
@@ -403,19 +404,39 @@ def _clip_item_error_aware(item_lines: list[str], limit: int) -> tuple[list[str]
     return _render_clipped_lines(trimmed, keep)
 
 
+def _is_priority_error_line(line: str, line_no: int) -> bool:
+    if _PY_TB_FILE_RE.match(line) or _PYTEST_IN_FRAME_RE.match(line):
+        return False
+    fm = _PYTEST_FRAME_RE.match(line)
+    if fm is not None:
+        msg = line[fm.end(2) :]
+    else:
+        marker = f":{line_no}"
+        idx = line.rfind(marker)
+        msg = line[idx + len(marker) :] if idx != -1 else line
+    return bool(_PRIORITY_ERROR_RE.search(msg))
+
+
 def _find_last_repo_frame(
     block: Sequence[str],
     repo_root: Path,
 ) -> tuple[Path, PurePosixPath, int] | None:
+    last_priority: tuple[Path, PurePosixPath, int] | None = None
     last_local: tuple[Path, PurePosixPath, int] | None = None
     for line in block:
+        if _is_clone_info_line(line):
+            continue
         loc = _extract_frame_location(line)
         if loc is None:
             continue
         resolved = _resolve_repo_file(loc[0], repo_root)
-        if resolved is not None:
-            last_local = (resolved[0], resolved[1], loc[1])
-    return last_local
+        if resolved is None:
+            continue
+        candidate = (resolved[0], resolved[1], loc[1])
+        last_local = candidate
+        if _is_priority_error_line(line, loc[1]):
+            last_priority = candidate
+    return last_priority or last_local
 
 
 def _format_source_window(
@@ -543,6 +564,26 @@ def _is_preserved_failure_line(line: str, stripped: str) -> bool:
     ):
         return True
     return bool(_PYTEST_FAILED_SUMMARY_RE.match(stripped))
+
+
+def _is_clone_info_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped or _is_preserved_failure_line(line, stripped):
+        return False
+    return bool(_CLONE_INFO_RE.search(stripped))
+
+
+def _collapse_clone_lines(lines: list[str]) -> tuple[list[str], int]:
+    kept: list[str] = []
+    clone_count = 0
+    for line in lines:
+        if _is_clone_info_line(line):
+            clone_count += 1
+        else:
+            kept.append(line)
+    if clone_count:
+        kept.append(f"... ({clone_count} 'clone of ...' lines collapsed)")
+    return kept, clone_count
 
 
 def _is_noise_line(line: str, stripped: str) -> bool:
@@ -787,12 +828,13 @@ def _compact_non_pytest_output(
         return "\n".join(out)
 
     effective = cleaned or lines
-    out = list(effective[-fallback_tail:])
+    collapsed, clone_count = _collapse_clone_lines(effective)
+    out = list(collapsed[-fallback_tail:])
     snippets = _collect_source_windows([effective], repo_root)
     out = _append_snippets_and_log(
         out,
         snippets,
-        overflow=len(effective) > fallback_tail,
+        overflow=len(collapsed) > fallback_tail or clone_count > 0,
         log_rel=log_rel,
     )
     return "\n".join(out)
@@ -925,26 +967,14 @@ def format_search_miss_hint(
     w_lines = c_lines[best_start:best_end]
     start_1 = best_start + 1
     end_1 = best_end
-    diff_lines = list(
-        difflib.unified_diff(
-            s_lines,
-            w_lines,
-            fromfile="SEARCH",
-            tofile=f"{rel_path}:{start_1}-{end_1}",
-            lineterm="",
-            n=_SEARCH_DIFF_CONTEXT,
-        )
-    )
-    if not diff_lines:
-        return ""
-
-    if len(diff_lines) > max_diff_lines:
-        omitted = len(diff_lines) - max_diff_lines
-        diff_lines = [*diff_lines[:max_diff_lines], f"... (+{omitted} строк)"]
+    display_lines = list(w_lines)
+    if len(display_lines) > max_diff_lines:
+        omitted = len(display_lines) - max_diff_lines
+        display_lines = [*display_lines[:max_diff_lines], f"... (+{omitted} lines)"]
 
     header = (
-        f"   💡 Ближайший фрагмент в {rel_path} "
-        f"(строки {start_1}–{end_1}, совпадение {best_ratio:.0%}):"
+        f"   Actual lines on disk in {rel_path} "
+        f"(lines {start_1}-{end_1}, match {best_ratio:.0%}) — copy into SEARCH:"
     )
-    body = "\n".join(f"   {ln}" for ln in diff_lines)
+    body = "\n".join(f"   {ln}" for ln in display_lines)
     return f"{header}\n{body}"

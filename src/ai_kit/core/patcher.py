@@ -267,6 +267,17 @@ def _parse_directive_target(raw_path: str) -> tuple[str, str | None]:
     return path.strip("`").strip(), sha
 
 
+def _switch_to_directive(ctx: _ParseCtx, dm: re.Match[str]) -> None:
+    ctx.state = "IDLE"
+    ctx.search_lines = []
+    ctx.replace_lines = []
+    ctx.content_lines = []
+    ctx.cur_kind = dm.group(1)
+    ctx.cur_file, ctx.cur_sha = _parse_directive_target(dm.group(2))
+    ctx.pending_directive = True
+    ctx.block_start_line = ctx.cur_line_no
+
+
 def _handle_idle_line(ctx: _ParseCtx, line: str, stripped: str) -> None:
     if stripped == SEARCH_START_MARKER:
         ctx.pending_directive = False
@@ -289,10 +300,7 @@ def _handle_idle_line(ctx: _ParseCtx, line: str, stripped: str) -> None:
     if dm:
         if ctx.pending_directive:
             ctx.emit_error()
-        ctx.cur_kind = dm.group(1)
-        ctx.cur_file, ctx.cur_sha = _parse_directive_target(dm.group(2))
-        ctx.pending_directive = True
-        ctx.block_start_line = ctx.cur_line_no
+        _switch_to_directive(ctx, dm)
         return
 
     hm = HEADING_FILE_RE.match(line)
@@ -414,6 +422,12 @@ def _handle_replace_line(ctx: _ParseCtx, line: str, stripped: str) -> None:
         ctx.search_lines = []
         ctx.replace_lines = []
         ctx.state = "IDLE"
+    elif dm := DIRECTIVE_LINE_RE.match(line):
+        ctx.emit_error(
+            f"незакрытый REPLACE-блок перед {dm.group(1)}: "
+            f"(ожидался '{SEARCH_END_MARKER}')"
+        )
+        _switch_to_directive(ctx, dm)
     else:
         ctx.replace_lines.append(line)
 
@@ -461,6 +475,12 @@ def _handle_content_line(ctx: _ParseCtx, line: str, stripped: str) -> None:
         )
         ctx.content_lines = []
         ctx.state = "IDLE"
+    elif dm := DIRECTIVE_LINE_RE.match(line):
+        ctx.emit_error(
+            f"незакрытый CONTENT-блок перед {dm.group(1)}: "
+            f"(ожидался '{CONTENT_END_MARKER}')"
+        )
+        _switch_to_directive(ctx, dm)
     else:
         ctx.content_lines.append(line)
 

@@ -116,12 +116,13 @@ def test_parse_patch_ops_directives_inside_blocks_are_data():
         "FILE: fake.py\n"
         "## Heading.kt\n"
         f"{BLOCK_SEP_MARKER}\n"
-        "WRITE: fake2.py\n"
-        "NEW_FILE: fake3.py\n"
+        "  WRITE: fake2.py\n"
+        "\tNEW_FILE: fake3.py\n"
+        "## ReplaceHeading.kt\n"
         f"{SEARCH_END_MARKER}\n"
         "WRITE: doc.md\n"
         f"{CONTENT_START_MARKER}\n"
-        "FILE: inside_content.py\n"
+        "  FILE: inside_content.py\n"
         "## InsideHeading.md\n"
         f"{CONTENT_END_MARKER}\n"
     )
@@ -129,9 +130,9 @@ def test_parse_patch_ops_directives_inside_blocks_are_data():
     assert len(ops) == 2
     assert ops[0].rel_path == "outer.py"
     assert ops[0].search_block == "FILE: fake.py\n## Heading.kt"
-    assert ops[0].replace_block == "WRITE: fake2.py\nNEW_FILE: fake3.py"
+    assert ops[0].replace_block == "  WRITE: fake2.py\n\tNEW_FILE: fake3.py\n## ReplaceHeading.kt"
     assert ops[1].rel_path == "doc.md"
-    assert ops[1].replace_block == "FILE: inside_content.py\n## InsideHeading.md"
+    assert ops[1].replace_block == "  FILE: inside_content.py\n## InsideHeading.md"
 
 
 @pytest.mark.parametrize(
@@ -580,7 +581,8 @@ def test_apply_patch_text_records_non_security_out_errors(tmp_path: Path):
     assert miss_errors[0].is_security is False
     assert miss_errors[0].rel_path == "app.py"
     assert miss_errors[0].actual_sha == actual_sha
-    assert "Ближайший фрагмент" in miss_errors[0].hint
+    assert "Actual lines on disk" in miss_errors[0].hint
+    assert "copy into SEARCH:" in miss_errors[0].hint
 
     # SHA drift populates actual_sha with is_security=False
     drift_errors: list[PatchFailure] = []
@@ -973,3 +975,107 @@ def test_indented_content_end_inside_replace_is_literal(
     assert ops[0].op_type == "PATCH"
     assert ops[0].replace_block == f"  {CONTENT_END_MARKER}\n\t{CONTENT_END_MARKER}"
     assert capsys.readouterr().err == ""
+
+
+# ---------------------------------------------------------------------------
+# Recovery on column-0 directive inside unclosed IN_REPLACE / IN_CONTENT
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("next_directive", ["FILE", "WRITE", "NEW_FILE"])
+def test_unclosed_replace_switches_on_column0_directive(
+    tmp_path: Path, next_directive: str
+):
+    next_file = tmp_path / "next.py"
+    if next_directive == "FILE":
+        next_file.write_text("x = 1\n", encoding="utf-8")
+        next_block = _patch_block("next.py", "x = 1", "x = 2")
+    else:
+        next_block = _write_block("next.py", "x = 2", directive=next_directive)
+
+    payload = (
+        "FILE: broken.py\n"
+        f"{SEARCH_START_MARKER}\n"
+        "old\n"
+        f"{BLOCK_SEP_MARKER}\n"
+        "  FILE: indented_data.py\n"
+        f"{next_block}"
+    )
+    errors: list[PatchFailure] = []
+    rc = apply_patch_text(payload, tmp_path, partial=True, out_errors=errors)
+    assert rc == 1
+    assert len(errors) == 1
+    err = errors[0]
+    assert err.rel_path == "broken.py"
+    assert f"незакрытый REPLACE-блок перед {next_directive}:" in err.reason
+    assert SEARCH_END_MARKER in err.reason
+    assert "SEARCH-блок" not in err.reason
+    assert f"> 6 | {next_directive}: next.py" in err.hint
+    assert next_file.read_text(encoding="utf-8") == "x = 2\n"
+
+
+@pytest.mark.parametrize("next_directive", ["FILE", "WRITE", "NEW_FILE"])
+def test_unclosed_content_switches_on_column0_directive(
+    tmp_path: Path, next_directive: str
+):
+    next_file = tmp_path / "next.py"
+    if next_directive == "FILE":
+        next_file.write_text("x = 1\n", encoding="utf-8")
+        next_block = _patch_block("next.py", "x = 1", "x = 2")
+    else:
+        next_block = _write_block("next.py", "x = 2", directive=next_directive)
+
+    payload = (
+        "WRITE: broken.md\n"
+        f"{CONTENT_START_MARKER}\n"
+        "\tFILE: indented_data.py\n"
+        f"{next_block}"
+    )
+    errors: list[PatchFailure] = []
+    rc = apply_patch_text(payload, tmp_path, partial=True, out_errors=errors)
+    assert rc == 1
+    assert len(errors) == 1
+    err = errors[0]
+    assert err.rel_path == "broken.md"
+    assert f"незакрытый CONTENT-блок перед {next_directive}:" in err.reason
+    assert CONTENT_END_MARKER in err.reason
+    assert f"> 4 | {next_directive}: next.py" in err.hint
+    assert next_file.read_text(encoding="utf-8") == "x = 2\n"
+
+
+def test_unclosed_replace_preserves_next_directive_sha():
+    payload = (
+        "FILE: a.py\n"
+        f"{SEARCH_START_MARKER}\n"
+        "old\n"
+        f"{BLOCK_SEP_MARKER}\n"
+        "new\n"
+        + _patch_block("b.py", "x = 1", "x = 2", sha="deadbeef")
+    )
+    ops = parse_patch_ops(payload)
+    assert len(ops) == 2
+    assert ops[0].op_type == "ERROR"
+    assert ops[0].rel_path == "a.py"
+    assert ops[0].line_no == 6
+    assert "незакрытый REPLACE-блок перед FILE:" in ops[0].error
+    assert ops[1].op_type == "PATCH"
+    assert ops[1].rel_path == "b.py"
+    assert ops[1].expected_sha == "deadbeef"
+    assert ops[1].search_block == "x = 1"
+    assert ops[1].replace_block == "x = 2"
+
+
+def test_parse_error_unclosed_replace_at_eof():
+    payload = (
+        "FILE: broken.py\n"
+        f"{SEARCH_START_MARKER}\n"
+        "old\n"
+        f"{BLOCK_SEP_MARKER}\n"
+        "new\n"
+    )
+    ops = parse_patch_ops(payload)
+    assert len(ops) == 1
+    assert ops[0].op_type == "ERROR"
+    assert ops[0].rel_path == "broken.py"
+    assert ops[0].error == "незакрытый REPLACE-блок"
+    assert "SEARCH-блок" not in ops[0].error

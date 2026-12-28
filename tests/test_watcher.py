@@ -771,7 +771,8 @@ def test_watch_patch_reject_normal_copies_hint_sha_and_prevents_loop(
     assert fb.startswith(PATCH_REJECT_MARKER)
     assert f"- `app.py` `[sha:{expected_sha}]`" in fb
     assert "SEARCH-блок не найден в app.py" in fb
-    assert "Ближайший фрагмент" in fb
+    assert "Actual lines on disk" in fb
+    assert "copy into SEARCH:" in fb
     assert is_outgoing_prompt(fb)
     assert not is_patch_payload(fb)
     assert not is_request_payload(fb)
@@ -848,7 +849,8 @@ def test_watch_patch_reject_security_suppresses_content_hint_and_sha(
         assert ctx.last_hash == watcher_mod._hash_text(fb)
         assert "OUTSIDE_SECRET_DATA" not in fb
         assert "super-secret-value" not in fb
-        assert "Ближайший фрагмент" not in fb
+        assert "Actual lines on disk" not in fb
+        assert "copy into SEARCH:" not in fb
         assert "[sha:" not in fb
         assert is_outgoing_prompt(fb)
         assert not is_patch_payload(fb)

@@ -196,9 +196,26 @@ def test_format_search_miss_hint_and_strict_apply_failure(
 
     err = capsys.readouterr().err
     assert "SEARCH-блок не найден в src/calc.py" in err
-    assert "строки 4–6" in err
-    assert "-    total = alpha + gamma" in err
-    assert "+    total = alpha + beta + gamma" in err
+    assert "Actual lines on disk in src/calc.py (lines 4-6," in err
+    assert "copy into SEARCH:" in err
+    assert "   def compute(alpha, beta, gamma):" in err
+    assert "       total = alpha + beta + gamma" in err
+    assert "       return total" in err
+    assert "-    total = alpha + gamma" not in err
+    assert "+    total = alpha + beta + gamma" not in err
+    assert "--- SEARCH" not in err
+    assert "+++ " not in err
+    assert "@@ " not in err
+
+    crlf_hint = format_search_miss_hint(
+        orig.replace("\n", "\r\n"),
+        "def compute(alpha, beta, gamma):\r\n    total = alpha + gamma\r\n    return total\r\n",
+        "src/calc.py",
+    )
+    assert "\r" not in crlf_hint
+    assert "   def compute(alpha, beta, gamma):\n" in crlf_hint
+    assert "       total = alpha + beta + gamma\n" in crlf_hint
+    assert crlf_hint.endswith("       return total")
 
     unrelated_hint = format_search_miss_hint(orig, "completely unrelated xyz\nabc 123", "src/calc.py")
     assert unrelated_hint == ""
@@ -462,8 +479,17 @@ def test_format_search_miss_hint_quick_ratio_and_diff_truncation():
     hint = format_search_miss_hint(
         content, search_no_exact_line, "src/mod.py", min_ratio=0.35, max_diff_lines=6
     )
-    assert "Ближайший фрагмент в src/mod.py" in hint
-    assert "... (+" in hint
+    assert "Actual lines on disk in src/mod.py" in hint
+    assert "copy into SEARCH:" in hint
+    assert hint.endswith("   ... (+5 lines)")
+    assert "Ближайший" not in hint
+    assert "строк" not in hint
+    assert "--- SEARCH" not in hint
+    assert "+++ " not in hint
+    assert "@@ " not in hint
+    body_lines = hint.splitlines()[1:-1]
+    assert len(body_lines) == 6
+    assert all(ln.startswith("       value_") for ln in body_lines)
 
 
 def test_wrapped_title_parsing_edge_cases_and_custom_final_section(tmp_path: Path):
@@ -653,3 +679,98 @@ def test_compact_verify_error_edge_cases_gradle_tb_warnings_passes_and_all_noise
     assert "WARNING: noisy line 9" in compacted_noise
     assert "WARNING: noisy line 0" not in compacted_noise
     assert ".ai/last-test.log" in compacted_noise
+
+
+def test_compact_verify_error_pyscn_collapses_clones_and_prioritizes_errors(tmp_path: Path):
+    repo = tmp_path / "repo"
+    src = repo / "src"
+    src.mkdir(parents=True)
+    long_fn = src / "long_fn.py"
+    long_fn.write_text("\n".join(f"x_{i} = {i}" for i in range(1, 20)) + "\n", encoding="utf-8")
+    dup_py = src / "dup.py"
+    dup_py.write_text("def dup():\n    return 1\n", encoding="utf-8")
+    note_py = src / "note.py"
+    note_py.write_text("val = 42\n", encoding="utf-8")
+    outside = tmp_path / "outside.py"
+    outside.write_text("def ext():\n    return 0\n", encoding="utf-8")
+
+    # Mixed pyscn output: prioritize real error over later note and clone of lines;
+    # keep preserved failure lines containing "clone of".
+    mixed = (
+        "src/long_fn.py:5: function big is too long (120 lines)\n"
+        "src/note.py:1: style notice\n"
+        "src/dup.py:1: clone of src/note.py:1 (similarity 0.95)\n"
+        "src/dup.py:2: clone of src/long_fn.py:1 (similarity 0.91)\n"
+        "src/dup.py:1: Clone of src/other.py:3\n"
+        "FAILED tests/test_dup.py::test_clone - clone of helper"
+    )
+    out = compact_verify_error(mixed, repo_root=repo)
+    assert "src/long_fn.py:5: function big is too long (120 lines)" in out
+    assert "src/dup.py:1: clone of" not in out
+    assert "src/dup.py:2: clone of" not in out
+    assert "Clone of src/other.py:3" not in out
+    assert "... (3 'clone of ...' lines collapsed)" in out
+    assert "FAILED tests/test_dup.py::test_clone - clone of helper" in out
+    assert "--- src/long_fn.py:5" in out
+    assert "--- src/dup.py" not in out
+    assert "--- src/note.py" not in out
+    assert ".ai/last-test.log" in out
+    saved_log = (repo / ".ai" / "last-test.log").read_text(encoding="utf-8")
+    assert "src/dup.py:1: clone of" in saved_log
+
+    # Output consisting only of clone of lines stays non-empty and attaches no source window.
+    only_clones = "\n".join(f"src/dup.py:{i}: clone of src/note.py:1" for i in range(1, 6))
+    out_clones = compact_verify_error(only_clones, repo_root=repo)
+    assert out_clones.startswith("... (5 'clone of ...' lines collapsed)")
+    assert "--- " not in out_clones
+    assert ".ai/last-test.log" in out_clones
+
+    # Path outside repo root is handled safely without window attachment.
+    outside_only = "\n".join(
+        [
+            f"{outside}:1: function ext is too long (90 lines)",
+            "src/dup.py:1: clone of src/note.py:1",
+        ]
+    )
+    out_outside = compact_verify_error(outside_only, repo_root=repo)
+    assert f"{outside}:1: function ext is too long (90 lines)" in out_outside
+    assert "... (1 'clone of ...' lines collapsed)" in out_outside
+    assert "--- " not in out_outside
+
+    # Without priority matches, fallback selects the last non-clone local frame.
+    fallback_out = (
+        "src/long_fn.py:2: minor hint\n"
+        "src/note.py:1: another hint\n"
+        "src/dup.py:1: clone of src/long_fn.py:2"
+    )
+    out_fallback = compact_verify_error(fallback_out, repo_root=repo)
+    assert "--- src/note.py:1" in out_fallback
+    assert "--- src/dup.py" not in out_fallback
+
+    # complexity and Error keywords also take priority over later non-priority frames.
+    for msg in ("cyclomatic complexity is 20", "Error: bad config"):
+        prio_out = f"src/long_fn.py:3: {msg}\nsrc/note.py:1: minor hint\n"
+        compacted_prio = compact_verify_error(prio_out, repo_root=repo)
+        assert "--- src/long_fn.py:3" in compacted_prio
+        assert "--- src/note.py" not in compacted_prio
+
+    # Paths/frames containing "error" must not falsely take priority over the last local frame.
+    err_dir = src / "error"
+    err_dir.mkdir()
+    err_handler = err_dir / "handler.py"
+    err_handler.write_text("def handle():\n    return 1\n", encoding="utf-8")
+    for frame_out in (
+        "src/error/handler.py:1: in handle\nsrc/note.py:1: in caller\n",
+        "src/error/handler.py:1: minor hint\nsrc/note.py:1: another hint\n",
+        (
+            '  File "src/error/handler.py", line 1, in handle\n'
+            '  File "src/note.py", line 1, in caller\n'
+        ),
+    ):
+        compacted_frame = compact_verify_error(frame_out, repo_root=repo)
+        assert "--- src/note.py:1" in compacted_frame
+        assert "--- src/error/handler.py" not in compacted_frame
+    real_err = "src/error/handler.py:1: Error: real error\nsrc/note.py:1: minor hint\n"
+    compacted_real_err = compact_verify_error(real_err, repo_root=repo)
+    assert "--- src/error/handler.py:1" in compacted_real_err
+    assert "--- src/note.py" not in compacted_real_err
