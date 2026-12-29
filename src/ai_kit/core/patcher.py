@@ -879,12 +879,43 @@ def _try_tier3_match(
     return "MISS", None, ""
 
 
+def _build_miss_hint(
+    content: str,
+    search_block: str,
+    rel_path: str,
+    *,
+    orig_content: str | None = None,
+) -> str:
+    if orig_content is None:
+        return format_search_miss_hint(content, search_block, rel_path)
+
+    orig_hint = format_search_miss_hint(orig_content, search_block, rel_path)
+    if orig_hint:
+        note = (
+            f"   (Примечание: {rel_path} изменён предыдущим блоком патча в памяти, "
+            "но на диске остаётся исходное содержимое.)"
+        )
+        return f"{note}\n{orig_hint}"
+
+    in_mem_label = (
+        f"In-memory buffer in {rel_path} (modified by earlier patch block, NOT on disk)"
+    )
+    return format_search_miss_hint(
+        content,
+        search_block,
+        rel_path,
+        source_label=in_mem_label,
+    )
+
+
 def _match_and_replace(
     content: str,
     search_block: str,
     replace_block: str,
     rel_path: str,
     idx: int,
+    *,
+    orig_content: str | None = None,
 ) -> tuple[tuple[str, int, str] | None, str, str]:
     for matcher in (_try_tier1_match, _try_tier2_match, _try_tier3_match):
         status, result, reason = matcher(content, search_block, replace_block, rel_path, idx)
@@ -895,7 +926,12 @@ def _match_and_replace(
 
     reason = f"SEARCH-блок не найден в {rel_path}"
     print(f"❌ [{idx}] {reason}", file=sys.stderr)
-    miss_hint = format_search_miss_hint(content, search_block, rel_path)
+    miss_hint = _build_miss_hint(
+        content,
+        search_block,
+        rel_path,
+        orig_content=orig_content,
+    )
     if miss_hint:
         print(miss_hint, file=sys.stderr)
     return None, reason, miss_hint
@@ -974,8 +1010,14 @@ def _apply_patch_op(
     if st is None or not _validate_sha_and_search(ctx, idx, op, target, st):
         return False
 
+    modified_in_memory = st.orig is not None and st.content != st.orig
     matched, reason, hint = _match_and_replace(
-        st.content, op.search_block, op.replace_block, op.rel_path or "", idx
+        st.content,
+        op.search_block,
+        op.replace_block,
+        op.rel_path or "",
+        idx,
+        orig_content=st.orig if modified_in_memory else None,
     )
     if matched is None:
         actual_sha = norm_sha8(st.orig) if st.orig is not None else None

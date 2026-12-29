@@ -29,6 +29,11 @@ def test_run_config_defaults_and_slots() -> None:
     assert run_a.verify is True
     assert run_a.full_verify is False
     assert run_a.verify_cmd is None
+    assert run_a.verify_cmds == []
+
+    run_a.verify_cmds.append("pytest")
+    assert cfg_b.run.verify_cmds == []
+    run_a.verify_cmds.clear()
 
     assert cfg_a.run == run_a
     assert cfg_a.run is not cfg_b.run
@@ -169,3 +174,45 @@ def test_load_config_run_ignores_invalid_values_and_raw_keys(
     assert cfg.run == expected
     assert not hasattr(cfg.run, "api_key")
     assert not hasattr(cfg.run, "secret")
+
+
+def test_load_config_run_verify_cmds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    monkeypatch.setattr(config.Path, "home", lambda: home)
+
+    global_cfg = _write_toml(
+        home / ".config" / "ai-kit" / "config.toml",
+        "[run]\n"
+        'verify_cmds = ["  pytest -q  ", " ", 42, "  ruff check .  "]\n',
+    )
+    assert config.load_config(repo).run.verify_cmds == ["pytest -q", "ruff check ."]
+
+    repo_cfg = _write_toml(
+        repo / ".ai" / "config.toml",
+        "[run]\r\n"
+        'verify_cmds = ["  mypy src  ", "pytest tests/test_run_config.py"]\r\n',
+    )
+    assert config.load_config(repo).run.verify_cmds == [
+        "mypy src",
+        "pytest tests/test_run_config.py",
+    ]
+
+    for bad in ("[]", '["", "  \\t  "]', "[123, false]", '"pytest"', "123", "{ a = 1 }"):
+        _write_toml(repo_cfg, f"[run]\nverify_cmds = {bad}\n")
+        assert config.load_config(repo).run.verify_cmds == ["pytest -q", "ruff check ."]
+
+    _write_toml(global_cfg, "[run]\n")
+    _write_toml(repo_cfg, '[run]\nverify_cmds = ["  ", 99]\n')
+    assert config.load_config(repo).run.verify_cmds == []
+
+    _write_toml(global_cfg, '[run]\nverify_cmds = ["pytest -q", "ruff check ."]\n')
+    _write_toml(repo_cfg, '[run]\nverify_cmd = "pytest tests/unit"\n')
+    overridden = config.load_config(repo).run
+    assert overridden.verify_cmd == "pytest tests/unit"
+    assert overridden.verify_cmds == []
+
+    _write_toml(repo_cfg, '[run]\nverify_cmd = "pytest tests/unit"\nverify_cmds = ["mypy src"]\n')
+    both = config.load_config(repo).run
+    assert both.verify_cmd == "pytest tests/unit"
+    assert both.verify_cmds == ["mypy src"]

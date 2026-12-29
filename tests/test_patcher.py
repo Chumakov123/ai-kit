@@ -26,6 +26,7 @@ from ai_kit.core.patcher import (
     read_safe_repo_bytes,
     reindent_replace,
 )
+from ai_kit.core.verify_output import format_search_miss_hint
 
 
 def _patch_block(path: str, search: str, replace: str, *, sha: str | None = None) -> str:
@@ -1079,3 +1080,95 @@ def test_parse_error_unclosed_replace_at_eof():
     assert ops[0].rel_path == "broken.py"
     assert ops[0].error == "незакрытый REPLACE-блок"
     assert "SEARCH-блок" not in ops[0].error
+
+
+# ---------------------------------------------------------------------------
+# Partial in-memory miss hints (no phantom "Actual lines on disk")
+# ---------------------------------------------------------------------------
+
+
+def test_format_search_miss_hint_source_label_default_and_override():
+    default_hint = format_search_miss_hint("a = 1\nb = 2\n", "a = 1\nb = 9", "app.py")
+    assert "Actual lines on disk in app.py" in default_hint
+
+    custom_label = "Custom buffer label for app.py"
+    custom_hint = format_search_miss_hint(
+        "a = 1\nb = 2\n",
+        "a = 1\nb = 9",
+        "app.py",
+        source_label=custom_label,
+    )
+    assert custom_label in custom_hint
+    assert "Actual lines on disk" not in custom_hint
+
+
+def test_partial_in_memory_miss_hint_uses_orig_with_note(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    target = tmp_path / "app.py"
+    original = "value = 1\nkeep = 2\nother = 3\n"
+    target.write_text(original, encoding="utf-8")
+
+    payload = (
+        _patch_block("app.py", "value = 1", "value = 10")
+        + _patch_block("app.py", "value = 999\nkeep = 2\nother = 3", "done")
+    )
+    errors: list[PatchFailure] = []
+    assert apply_patch_text(payload, tmp_path, out_errors=errors) == 1
+    assert target.read_text(encoding="utf-8") == original
+    assert len(errors) == 1
+    hint = errors[0].hint
+    assert "изменён предыдущим блоком патча в памяти" in hint
+    assert "Actual lines on disk in app.py" in hint
+    assert "value = 1" in hint
+    assert "value = 10" not in hint
+    assert "In-memory buffer in" not in hint
+    assert hint in capsys.readouterr().err
+
+
+def test_partial_in_memory_miss_hint_falls_back_to_in_memory_label(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    target = tmp_path / "app.py"
+    original = "foo_bar_baz_qux\nquux_corge_grault\ngarply_waldo_fred\n"
+    target.write_text(original, encoding="utf-8")
+
+    payload = (
+        _patch_block(
+            "app.py",
+            "foo_bar_baz_qux\nquux_corge_grault\ngarply_waldo_fred",
+            "111111111111111\n22222222222222222\n33333333333333333",
+        )
+        + _patch_block(
+            "app.py",
+            "111111111111111\n22222222222222222\n33333333333333999",
+            "44444444444444444",
+        )
+    )
+    errors: list[PatchFailure] = []
+    assert apply_patch_text(payload, tmp_path, out_errors=errors) == 1
+    assert target.read_text(encoding="utf-8") == original
+    assert len(errors) == 1
+    hint = errors[0].hint
+    assert (
+        "In-memory buffer in app.py (modified by earlier patch block, NOT on disk)" in hint
+    )
+    assert "Actual lines on disk" not in hint
+    assert "33333333333333333" in hint
+    assert hint in capsys.readouterr().err
+
+
+def test_partial_in_memory_miss_hint_when_block1_empties_file(tmp_path: Path):
+    target = tmp_path / "empty.py"
+    original = "only_line = 1\n"
+    target.write_text(original, encoding="utf-8")
+
+    payload = (
+        _patch_block("empty.py", "only_line = 1", "")
+        + _patch_block("empty.py", "ZZZZZZZZZZZZZZZZ", "new")
+    )
+    errors: list[PatchFailure] = []
+    assert apply_patch_text(payload, tmp_path, out_errors=errors) == 1
+    assert target.read_text(encoding="utf-8") == original
+    assert len(errors) == 1
+    assert errors[0].hint == ""

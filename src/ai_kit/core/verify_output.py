@@ -953,6 +953,7 @@ def format_search_miss_hint(
     *,
     min_ratio: float = _DEFAULT_MIN_SEARCH_RATIO,
     max_diff_lines: int = _DEFAULT_MAX_DIFF_LINES,
+    source_label: str | None = None,
 ) -> str:
     c_lines = content.splitlines()
     s_lines = search_block.splitlines()
@@ -972,8 +973,9 @@ def format_search_miss_hint(
         omitted = len(display_lines) - max_diff_lines
         display_lines = [*display_lines[:max_diff_lines], f"... (+{omitted} lines)"]
 
+    label = source_label or f"Actual lines on disk in {rel_path}"
     header = (
-        f"   Actual lines on disk in {rel_path} "
+        f"   {label} "
         f"(lines {start_1}-{end_1}, match {best_ratio:.0%}) — copy into SEARCH:"
     )
     body = "\n".join(f"   {ln}" for ln in display_lines)

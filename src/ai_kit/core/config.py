@@ -20,6 +20,7 @@ class RunConfig:
     verify: bool = True
     full_verify: bool = False
     verify_cmd: str | None = None
+    verify_cmds: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -31,6 +32,7 @@ class AiKitConfig:
     ignore_rules: list[str] = field(default_factory=list)
     extra_excludes: list[str] = field(default_factory=list)
     verify_cmd: str | None = None
+    verify_cmds: list[str] = field(default_factory=list)
     auto_diff: str = ""
     run: RunConfig = field(default_factory=RunConfig)
 
@@ -61,6 +63,13 @@ def _parse_non_empty_str(value: object) -> str | None:
         if stripped:
             return stripped
     return None
+
+
+def _parse_str_list(value: object) -> list[str] | None:
+    if not isinstance(value, list):
+        return None
+    items = [item for raw in value if (item := _parse_non_empty_str(raw)) is not None]
+    return items or None
 
 
 def _parse_bool(value: object) -> bool | None:
@@ -106,6 +115,10 @@ def _merge_run_config(run_cfg: RunConfig, data: dict[str, object]) -> None:
         run_cfg.verify = verify
     if (full_verify := _parse_bool(data.get("full_verify"))) is not None:
         run_cfg.full_verify = full_verify
+    if (verify_cmds := _parse_str_list(data.get("verify_cmds"))) is not None:
+        run_cfg.verify_cmds = verify_cmds
+    elif _parse_non_empty_str(data.get("verify_cmd")) is not None:
+        run_cfg.verify_cmds = []
 
 
 def _merge_config_data(cfg: AiKitConfig, data: dict[str, object]) -> None:
@@ -118,9 +131,14 @@ def _merge_config_data(cfg: AiKitConfig, data: dict[str, object]) -> None:
     _extend_str_list(cfg.extra_packages, data.get("extra_packages"))
     _extend_str_list(cfg.ignore_rules, data.get("ignore_rules"))
     _extend_str_list(cfg.extra_excludes, data.get("extra_excludes"))
-    verify_cmd = data.get("verify_cmd")
-    if isinstance(verify_cmd, str) and verify_cmd.strip():
-        cfg.verify_cmd = verify_cmd.strip()
+    verify_cmd = _parse_non_empty_str(data.get("verify_cmd"))
+    verify_cmds = _parse_str_list(data.get("verify_cmds"))
+    if verify_cmd is not None:
+        cfg.verify_cmd = verify_cmd
+    if verify_cmds is not None:
+        cfg.verify_cmds = verify_cmds
+    elif verify_cmd is not None:
+        cfg.verify_cmds = []
     if (auto_diff := _parse_auto_diff(data.get("auto_diff"))) is not None:
         cfg.auto_diff = auto_diff
     run_data = data.get("run")

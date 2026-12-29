@@ -3,10 +3,12 @@ from __future__ import annotations
 import subprocess
 import sys
 import tomllib
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
 
+from ai_kit.commands import apply as apply_mod
 from ai_kit.commands import run as run_mod
 from ai_kit.core import secrets as secrets_mod
 from ai_kit.core.config import AiKitConfig, RunConfig
@@ -144,6 +146,8 @@ def test_run_full_multi_step_cycle_request_patch_verify_done(
         undo_snapshot: Path | None = None,
         full_verify: bool = False,
         verify_attempt: int = 0,
+        prev_fail_counts: dict[str, int] | None = None,
+        out_fail_sig: list[str] | None = None,
     ) -> tuple[int, bool, str]:
         assert root == tmp_path
         assert allow_autofix is True
@@ -239,6 +243,8 @@ def test_run_stops_after_two_consecutive_verify_failures(
         undo_snapshot: Path | None = None,
         full_verify: bool = False,
         verify_attempt: int = 0,
+        prev_fail_counts: dict[str, int] | None = None,
+        out_fail_sig: list[str] | None = None,
     ) -> tuple[int, bool, str]:
         attempts.append(verify_attempt)
         return 1, False, f"AssertionError attempt {verify_attempt}"
@@ -603,3 +609,305 @@ def test_run_missing_cli_runner_binary_returns_1(
     )
     monkeypatch.setattr(sys.modules["ai_kit.core.llm_client"].shutil, "which", lambda _exe: None)
     assert run_mod.main(["--dry-run"]) == 1
+
+
+@pytest.mark.parametrize(
+    ("cli_args", "cfg", "expected"),
+    [
+        (
+            ["--verify-cmd", "echo cli"],
+            AiKitConfig(
+                verify_cmd="echo global",
+                verify_cmds=["global-lint"],
+                run=RunConfig(
+                    backend="openai",
+                    model="gpt-4o-mini",
+                    verify_cmd="echo run",
+                    verify_cmds=["run-pytest", "run-ruff"],
+                ),
+            ),
+            "echo cli",
+        ),
+        (
+            [],
+            AiKitConfig(
+                verify_cmd="echo global",
+                verify_cmds=["global-lint"],
+                run=RunConfig(
+                    backend="openai",
+                    model="gpt-4o-mini",
+                    verify_cmd="echo run",
+                    verify_cmds=["run-pytest", "run-ruff"],
+                ),
+            ),
+            ["run-pytest", "run-ruff"],
+        ),
+        (
+            [],
+            AiKitConfig(
+                verify_cmd="echo global",
+                verify_cmds=["global-lint"],
+                run=RunConfig(
+                    backend="openai",
+                    model="gpt-4o-mini",
+                    verify_cmd="echo run",
+                ),
+            ),
+            "echo run",
+        ),
+        (
+            [],
+            AiKitConfig(
+                verify_cmd="echo global",
+                verify_cmds=["global-pytest", "global-ruff"],
+                run=RunConfig(backend="openai", model="gpt-4o-mini"),
+            ),
+            ["global-pytest", "global-ruff"],
+        ),
+        (
+            [],
+            AiKitConfig(
+                verify_cmd="echo global",
+                run=RunConfig(backend="openai", model="gpt-4o-mini"),
+            ),
+            "echo global",
+        ),
+        (
+            [],
+            AiKitConfig(run=RunConfig(backend="openai", model="gpt-4o-mini")),
+            None,
+        ),
+    ],
+)
+def test_run_verify_cmd_priority_forwarded_to_headless(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cli_args: list[str],
+    cfg: AiKitConfig,
+    expected: str | list[str] | None,
+) -> None:
+    _write_task(tmp_path, "# Plan\n- [ ] Step 1: edit `a.py`\n")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key-12345678901234567890")
+    monkeypatch.setattr(run_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(run_mod, "load_config", lambda _root: cfg)
+    monkeypatch.setattr(
+        run_mod,
+        "_run_ctx_command",
+        lambda _root, *, allow_secrets: (0, "safe prompt"),
+    )
+    monkeypatch.setattr(
+        run_mod,
+        "send_chat_turn",
+        lambda *_a, **_k: _patch_block("a.py", "x = 1", "x = 2"),
+    )
+
+    seen_verify_cmds: list[str | Sequence[str] | None] = []
+
+    def fake_verify(
+        root: Path,
+        verify_cmd: str | Sequence[str] | None,
+        *,
+        allow_autofix: bool = True,
+        undo_snapshot: Path | None = None,
+        full_verify: bool = False,
+        verify_attempt: int = 0,
+        prev_fail_counts: dict[str, int] | None = None,
+        out_fail_sig: list[str] | None = None,
+    ) -> tuple[int, bool, str]:
+        assert root == tmp_path
+        seen_verify_cmds.append(verify_cmd)
+        return 0, True, ""
+
+    monkeypatch.setattr(run_mod, "run_verify_headless", fake_verify)
+
+    assert run_mod.main(cli_args) == 0
+    assert seen_verify_cmds == [expected]
+
+
+def test_run_verify_different_signatures_do_not_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_task(tmp_path, "# Plan\n- [ ] Step 1: edit `a.py`\n")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key-12345678901234567890")
+    monkeypatch.setattr(run_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(run_mod, "load_config", lambda _root: _make_cfg())
+    monkeypatch.setattr(
+        run_mod,
+        "_run_ctx_command",
+        lambda _root, *, allow_secrets: (0, "step 1 prompt"),
+    )
+
+    outcomes: list[tuple[int, str]] = [
+        (1, "pytest:test_a"),
+        (1, "ruff:E501"),
+        (1, "mypy:arg-type"),
+        (0, ""),
+    ]
+    attempts: list[int] = []
+    seen_counts: list[dict[str, int]] = []
+
+    def fake_verify(
+        root: Path,
+        verify_cmd: str | Sequence[str] | None,
+        *,
+        allow_autofix: bool = True,
+        undo_snapshot: Path | None = None,
+        full_verify: bool = False,
+        verify_attempt: int = 0,
+        prev_fail_counts: dict[str, int] | None = None,
+        out_fail_sig: list[str] | None = None,
+    ) -> tuple[int, bool, str]:
+        assert prev_fail_counts is not None
+        assert out_fail_sig is not None
+        attempts.append(verify_attempt)
+        seen_counts.append(dict(prev_fail_counts))
+        rc, sig = outcomes.pop(0)
+        if sig:
+            out_fail_sig.append(sig)
+            return rc, False, f"Failure {sig}"
+        return rc, True, ""
+
+    monkeypatch.setattr(run_mod, "run_verify_headless", fake_verify)
+
+    patches = [
+        _patch_block("a.py", "x = 1", "x = 2"),
+        _patch_block("a.py", "x = 2", "x = 3"),
+        _patch_block("a.py", "x = 3", "x = 4"),
+        _patch_block("a.py", "x = 4", "x = 5"),
+    ]
+    monkeypatch.setattr(run_mod, "send_chat_turn", lambda *_a, **_k: patches.pop(0))
+
+    assert run_mod.main([]) == 0
+    assert attempts == [1, 2, 3, 4]
+    assert seen_counts == [
+        {},
+        {"pytest:test_a": 1},
+        {"pytest:test_a": 1, "ruff:E501": 1},
+        {"pytest:test_a": 1, "ruff:E501": 1, "mypy:arg-type": 1},
+    ]
+    assert patches == []
+    plan = load_task_plan(tmp_path)
+    assert plan is not None and plan.is_completed
+
+
+def test_run_verify_ping_pong_signature_stops_on_threshold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_task(tmp_path, "# Plan\n- [ ] Step 1: edit `a.py`\n")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key-12345678901234567890")
+    monkeypatch.setattr(run_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(run_mod, "load_config", lambda _root: _make_cfg())
+    monkeypatch.setattr(
+        run_mod,
+        "_run_ctx_command",
+        lambda _root, *, allow_secrets: (0, "step 1 prompt"),
+    )
+
+    sigs = ["pytest:test_a", "ruff:E501", "pytest:test_a", "ruff:E501"]
+    attempts: list[int] = []
+    seen_counts: list[dict[str, int]] = []
+
+    def fake_verify(
+        root: Path,
+        verify_cmd: str | Sequence[str] | None,
+        *,
+        allow_autofix: bool = True,
+        undo_snapshot: Path | None = None,
+        full_verify: bool = False,
+        verify_attempt: int = 0,
+        prev_fail_counts: dict[str, int] | None = None,
+        out_fail_sig: list[str] | None = None,
+    ) -> tuple[int, bool, str]:
+        assert prev_fail_counts is not None
+        assert out_fail_sig is not None
+        attempts.append(verify_attempt)
+        seen_counts.append(dict(prev_fail_counts))
+        sig = sigs.pop(0)
+        out_fail_sig.append(sig)
+        return 1, False, f"Failure {sig}"
+
+    monkeypatch.setattr(run_mod, "run_verify_headless", fake_verify)
+
+    patches = [
+        _patch_block("a.py", "x = 1", "x = 2"),
+        _patch_block("a.py", "x = 2", "x = 3"),
+        _patch_block("a.py", "x = 3", "x = 4"),
+        _patch_block("a.py", "x = 4", "x = 5"),
+    ]
+    monkeypatch.setattr(run_mod, "send_chat_turn", lambda *_a, **_k: patches.pop(0))
+
+    assert run_mod.main([]) == 1
+    assert attempts == [1, 2, 3]
+    assert seen_counts == [
+        {},
+        {"pytest:test_a": 1},
+        {"pytest:test_a": 1, "ruff:E501": 1},
+    ]
+    assert len(patches) == 1
+    assert "2 раза подряд" in capsys.readouterr().err
+    plan = load_task_plan(tmp_path)
+    assert plan is not None and not plan.is_completed
+
+
+@pytest.mark.parametrize(
+    ("cli_args", "cfg", "expected"),
+    [
+        (
+            ["--verify", "--verify-cmd", "echo cli"],
+            AiKitConfig(verify_cmd="echo global", verify_cmds=["pytest", "ruff check"]),
+            "echo cli",
+        ),
+        (
+            ["--verify"],
+            AiKitConfig(verify_cmd="echo global", verify_cmds=["pytest", "ruff check"]),
+            ["pytest", "ruff check"],
+        ),
+        (
+            ["--verify"],
+            AiKitConfig(verify_cmd="echo global"),
+            "echo global",
+        ),
+        (
+            ["--verify"],
+            AiKitConfig(),
+            None,
+        ),
+    ],
+)
+def test_apply_verify_cmd_priority(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cli_args: list[str],
+    cfg: AiKitConfig,
+    expected: str | list[str] | None,
+) -> None:
+    monkeypatch.setattr(apply_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(apply_mod, "load_config", lambda _root: cfg)
+
+    seen_verify_cmds: list[str | Sequence[str] | None] = []
+
+    def fake_run_once(
+        root: Path,
+        _args: object,
+        verify_cmd: str | Sequence[str] | None,
+        _max_req_tokens: int,
+        _auto_diff_mode: str,
+        **_kwargs: object,
+    ) -> int:
+        assert root == tmp_path
+        seen_verify_cmds.append(verify_cmd)
+        return 0
+
+    monkeypatch.setattr(apply_mod, "_run_once", fake_run_once)
+
+    assert apply_mod.main(cli_args) == 0
+    assert seen_verify_cmds == [expected]

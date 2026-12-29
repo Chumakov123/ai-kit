@@ -1372,10 +1372,25 @@ def test_watch_verify_failure_counter_stop_signal_and_resets(
     watcher_mod._handle_watch_patch(ctx, bad_patch)
     assert ctx.verify_fail_count == 1
 
-    # 2nd failure (SyntaxError): increments counter and adds stop signal
+    # 2nd failure (SyntaxError): different failure signature -> no false stop signal
     mod_file.write_text("def broken(:\n", encoding="utf-8")
     watcher_mod._handle_watch_verify(ctx, _write_block("src/mod.py", "def broken(:"), snap)
     assert ctx.verify_fail_count == 2
+    assert ctx.verify_fail_counts == {
+        "pytest:FAILED tests/test_mod.py::test_x": 1,
+        "ast.parse": 1,
+    }
+    assert "СТОП-СИГНАЛ" not in clip_state["text"]
+    assert notes[-1] == ("ai-apply ⚠️", "Патч применён, но проверка упала — лог в буфере")
+
+    # 3rd failure (pytest again): ping-pong A -> B -> A triggers stop signal at attempt 2
+    mod_file.write_text("x = 3\n", encoding="utf-8")
+    watcher_mod._handle_watch_verify(ctx, _write_block("src/mod.py", "x = 3"), snap)
+    assert ctx.verify_fail_count == 3
+    assert ctx.verify_fail_counts == {
+        "pytest:FAILED tests/test_mod.py::test_x": 2,
+        "ast.parse": 1,
+    }
     assert "СТОП-СИГНАЛ" in clip_state["text"]
     assert "попытка 2" in clip_state["text"]
     assert "REQUEST" in clip_state["text"]
@@ -1383,26 +1398,20 @@ def test_watch_verify_failure_counter_stop_signal_and_resets(
     assert not is_patch_payload(clip_state["text"])
     assert not is_request_payload(clip_state["text"])
 
-    # 3rd failure: stop signal remains with incremented attempt number
-    mod_file.write_text("x = 3\n", encoding="utf-8")
-    watcher_mod._handle_watch_verify(ctx, _write_block("src/mod.py", "x = 3"), snap)
-    assert ctx.verify_fail_count == 3
-    assert "СТОП-СИГНАЛ" in clip_state["text"]
-    assert "попытка 3" in clip_state["text"]
-    assert "попытка 3" in notes[-1][1]
-
-    # Switching active step resets failure counter
+    # Switching active step resets failure counter and per-signature counts
     _write_plan(tmp_path, "# Task\n- [x] Шаг 1\n- [ ] Шаг 2\n")
     watcher_mod._handle_watch_verify(ctx, _write_block("src/mod.py", "x = 4"), snap)
     assert ctx.verify_fail_step_key == "2:Шаг 2"
     assert ctx.verify_fail_count == 1
+    assert ctx.verify_fail_counts == {"pytest:FAILED tests/test_mod.py::test_x": 1}
     assert "СТОП-СИГНАЛ" not in clip_state["text"]
     assert notes[-1] == ("ai-apply ⚠️", "Патч применён, но проверка упала — лог в буфере")
 
-    # Passing verify resets counter back to 0
+    # Passing verify resets counter and per-signature counts back to empty
     pytest_rc["code"] = 0
     watcher_mod._handle_watch_verify(ctx, _write_block("src/mod.py", "x = 5"), snap)
     assert ctx.verify_fail_count == 0
+    assert ctx.verify_fail_counts == {}
 
     # Failure after pass starts at attempt 1 again
     pytest_rc["code"] = 1
@@ -1452,3 +1461,208 @@ def test_verify_attempt_backward_compatibility(
         verify_attempt=2,
         invoker=legacy_invoker,
     ) == (0, True)
+
+
+def test_split_chained_verify_cmd_simple_and_quoted():
+    assert watcher_mod._split_chained_verify_cmd("") == []
+    assert watcher_mod._split_chained_verify_cmd("   ") == []
+    assert watcher_mod._split_chained_verify_cmd("pytest -q") == ["pytest -q"]
+    assert watcher_mod._split_chained_verify_cmd("pytest -q && ruff check . && mypy src") == [
+        "pytest -q",
+        "ruff check .",
+        "mypy src",
+    ]
+    assert watcher_mod._split_chained_verify_cmd(
+        'pytest -k "a|b;c&&d" && python -c \'x|y;z&&w\' && ruff check .'
+    ) == ['pytest -k "a|b;c&&d"', "python -c 'x|y;z&&w'", "ruff check ."]
+    assert watcher_mod._split_chained_verify_cmd(
+        r".venv\Scripts\pytest.exe -q && .venv\Scripts\ruff.exe check ."
+    ) == [r".venv\Scripts\pytest.exe -q", r".venv\Scripts\ruff.exe check ."]
+    assert watcher_mod._split_chained_verify_cmd(r"echo a\\ && echo b") == [
+        r"echo a\\",
+        "echo b",
+    ]
+    assert watcher_mod._split_chained_verify_cmd("settings-check && ruff check .") == [
+        "settings-check",
+        "ruff check .",
+    ]
+    assert watcher_mod._split_chained_verify_cmd('python -c "print(1)" && ruff check .') == [
+        'python -c "print(1)"',
+        "ruff check .",
+    ]
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "pytest -q | tee out && ruff check .",
+        "pytest -q || true && ruff check .",
+        "pytest -q; ruff check .",
+        "pytest -q\nruff check .",
+        "pytest -q\r\nruff check .",
+        "(pytest -q && ruff check .)",
+        "pytest -q && (ruff check .)",
+        "pytest -q & ruff check .",
+        "pytest -q &&& ruff check .",
+        "echo `pwd` && ruff check .",
+        'echo "$(pwd)" && ruff check .',
+        'echo "`pwd`" && ruff check .',
+        'pytest -k "unclosed && ruff check .',
+        "pytest -q &&",
+        "&& pytest -q",
+        "pytest -q && && ruff check .",
+        r"pytest -q \&& ruff check .",
+        "cd pkg && pytest -q",
+        "CD pkg && pytest -q",
+        "pytest -q && cd pkg && ruff check .",
+        "export FOO=1 && pytest -q",
+        "source .venv/bin/activate && pytest -q",
+        ". .venv/bin/activate && pytest -q",
+        r"call .venv\Scripts\activate.bat && pytest -q",
+        "pushd pkg && pytest -q",
+        "set -e && pytest -q",
+        'eval "pytest -q" && ruff check .',
+    ],
+)
+def test_split_chained_verify_cmd_preserves_complex_shell_expressions(cmd: str):
+    assert watcher_mod._split_chained_verify_cmd(cmd) == [cmd.strip()]
+
+
+def test_build_verify_commands_wraps_each_cmd_and_ignores_extra_linters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pytest_bin, ruff_bin = _make_py_project(tmp_path)
+    bin_dir = pytest_bin.parent
+    for tool in ("mypy", "lint-imports", "deptry", "complexipy", "pyscn"):
+        (bin_dir / (f"{tool}.exe" if os.name == "nt" else tool)).write_text("", encoding="utf-8")
+
+    auto_cmds, will_pytest, detected_ruff = watcher_mod._build_verify_commands(tmp_path, None)
+    assert auto_cmds == [
+        ("pytest -q --tb=short", [str(pytest_bin), "-q", "--tb=short"]),
+        ("ruff check .", [str(ruff_bin), "check", "."]),
+    ]
+    assert will_pytest is True
+    assert detected_ruff == str(ruff_bin)
+
+    for empty_val in ([], ["", "   "], "   "):
+        fallback_cmds, _, _ = watcher_mod._build_verify_commands(tmp_path, empty_val)
+        assert fallback_cmds == auto_cmds
+
+    monkeypatch.setattr(watcher_mod, "os", SimpleNamespace(name="nt"))
+    cmds_nt, _, _ = watcher_mod._build_verify_commands(
+        tmp_path, ["pytest -q", "", "  ", "mypy src"]
+    )
+    assert cmds_nt == [
+        ("pytest -q", ["cmd", "/c", "pytest -q"]),
+        ("mypy src", ["cmd", "/c", "mypy src"]),
+    ]
+
+    monkeypatch.setattr(watcher_mod, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(watcher_mod.shutil, "which", lambda _name: None)
+    cmds_sh, _, _ = watcher_mod._build_verify_commands(tmp_path, "pytest -q && ruff check .")
+    assert cmds_sh == [
+        ("pytest -q", ["sh", "-c", "pytest -q"]),
+        ("ruff check .", ["sh", "-c", "ruff check ."]),
+    ]
+
+
+def test_run_verify_sequence_chained_missing_cli_and_complex_cmd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    captured: list[str] = []
+    recorded: list[dict[str, object]] = []
+    monkeypatch.setattr(watcher_mod, "write_clipboard", lambda text: captured.append(text) or True)
+    monkeypatch.setattr(
+        watcher_mod, "record_verify_event", lambda _root, **kw: recorded.append(kw)
+    )
+    monkeypatch.setattr(watcher_mod, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(watcher_mod.shutil, "which", lambda _name: "/bin/bash")
+
+    ran: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        ran.append(cmd)
+        cmd_str = cmd[-1]
+        if cmd_str == "pytest -q":
+            return subprocess.CompletedProcess(cmd, returncode=1, stdout="FAILED test_a.py::test_x")
+        if cmd_str == "missing-cli":
+            raise FileNotFoundError("No such file or directory: 'missing-cli'")
+        if cmd_str == "ruff check .":
+            return subprocess.CompletedProcess(cmd, returncode=1, stdout="a.py:1:1: F401 unused")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    # Sequence of independent commands runs all and aggregates all failures
+    rc = watcher_mod.run_verify(tmp_path, ["pytest -q", "missing-cli", "ruff check ."])
+    assert rc == 1
+    assert ran == [
+        ["bash", "-c", "pytest -q"],
+        ["bash", "-c", "missing-cli"],
+        ["bash", "-c", "ruff check ."],
+    ]
+    assert len(captured) == 1
+    assert "FAILED test_a.py::test_x" in captured[0]
+    assert "missing-cli" in captured[0]
+    assert "F401 unused" in captured[0]
+    assert isinstance(recorded[-1]["tool"], str)
+    assert "pytest -q, missing-cli, ruff check ." == recorded[-1]["tool"]
+
+    # Chained string splits safely into independent shell calls
+    ran.clear()
+    captured.clear()
+    rc2, is_full, feedback = watcher_mod.run_verify_headless(
+        tmp_path, "pytest -q && ruff check . && ok-cmd"
+    )
+    assert rc2 == 1
+    assert is_full is False
+    assert ran == [
+        ["bash", "-c", "pytest -q"],
+        ["bash", "-c", "ruff check ."],
+        ["bash", "-c", "ok-cmd"],
+    ]
+    assert "FAILED test_a.py::test_x" in feedback
+    assert "F401 unused" in feedback
+
+    # All commands pass -> record_verify_event receives string tool label
+    ran.clear()
+    recorded.clear()
+    assert watcher_mod.run_verify(tmp_path, ["ok-1", "ok-2"]) == 0
+    assert recorded[-1]["tool"] == "ok-1, ok-2"
+
+    # Complex chained command stays a single shell invocation
+    ran.clear()
+    assert watcher_mod.run_verify(tmp_path, "cd pkg && pytest -q && ruff check .") == 0
+    assert ran == [["bash", "-c", "cd pkg && pytest -q && ruff check ."]]
+
+
+def test_infer_full_verify_gate_and_watch_loop_accept_sequence_verify_cmd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _make_py_project(tmp_path)
+    _write_plan(tmp_path, "# Task\n- [ ] Шаг 1\n- [ ] Шаг 2\n")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_mod.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+    snap = _write_snapshot_manifest(tmp_path, "snap_seq", ["src/mod.py"])
+
+    monkeypatch.setattr(watcher_mod, "_has_pytest_testmon", lambda *_a: False)
+    assert not watcher_mod._infer_full_verify_gate(
+        tmp_path, [], undo_snapshot=snap, full_verify=False
+    )
+    assert watcher_mod._infer_full_verify_gate(
+        tmp_path, ["pytest -q"], undo_snapshot=snap, full_verify=False
+    )
+
+    reads = {"n": 0}
+
+    def fake_read() -> str:
+        reads["n"] += 1
+        if reads["n"] >= 2:
+            raise KeyboardInterrupt
+        return "initial"
+
+    monkeypatch.setattr(watcher_mod, "read_clipboard", fake_read)
+    args = apply_mod.build_parser().parse_args(["--watch", "--verify"])
+    assert watcher_mod._watch_loop(tmp_path, args, ["pytest -q", "ruff check ."], 16000) == 0

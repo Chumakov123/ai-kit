@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 from ai_kit.commands import diff as diff_mod
@@ -212,7 +213,11 @@ def _run_stats_command(repo_root: Path, args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_undo_command(repo_root: Path, args: argparse.Namespace, verify_cmd: str | None) -> int:
+def _run_undo_command(
+    repo_root: Path,
+    args: argparse.Namespace,
+    verify_cmd: str | Sequence[str] | None,
+) -> int:
     if args.watch:
         print("❌ Флаги --undo и --watch нельзя использовать вместе.", file=sys.stderr)
         return 1
@@ -267,7 +272,7 @@ def _record_once_patch_telemetry(
 def _run_once(
     repo_root: Path,
     args: argparse.Namespace,
-    verify_cmd: str | None,
+    verify_cmd: str | Sequence[str] | None,
     max_req_tokens: int,
     auto_diff_mode: str,
     *,
@@ -340,14 +345,15 @@ def _run_once(
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.verify_cmd or args.full_verify:
+    cli_verify_cmd = args.verify_cmd.strip()
+    if cli_verify_cmd or args.full_verify:
         args.verify = True
     repo_root = find_repo_root(require_git=True)
     if repo_root is None:
         print("❌ Запустите из директории git-репозитория.", file=sys.stderr)
         return 1
     cfg = load_config(repo_root)
-    verify_cmd = args.verify_cmd or cfg.verify_cmd
+    verify_cmd: str | Sequence[str] | None = cli_verify_cmd or cfg.verify_cmds or cfg.verify_cmd
     cfg_max_req = cfg.max_req_tokens if cfg.max_req_tokens is not None else cfg.max_tokens_ctx
     max_req_tokens = args.max_req_tokens if args.max_req_tokens is not None else cfg_max_req
     auto_diff_mode = _resolve_auto_diff_mode(args, cfg.auto_diff)

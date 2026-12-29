@@ -5,13 +5,14 @@ import hashlib
 import inspect
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from ai_kit.core.cli_io import estimate_tokens, should_use_stdout
@@ -95,6 +96,53 @@ _SHARED_OR_CONFIG_NAMES = frozenset(
 )
 _SHARED_OR_CONFIG_SUFFIXES = frozenset({".toml", ".ini", ".cfg", ".yaml", ".yml"})
 _SHARED_OR_CONFIG_DIR_PARTS = frozenset({"shared", "common", "config", "configs", ".github"})
+_UNSAFE_VERIFY_PREFIXES = frozenset(
+    {"cd", "export", "source", ".", "set", "eval", "call", "pushd"}
+)
+_SHELL_META_CHARS = frozenset({"|", ";", "(", ")", "`"})
+_ESCAPABLE_CHARS = frozenset({"&", "|", ";", "(", ")", '"', "'", "\\", "`", "$"})
+_DQUOTE_ESCAPABLE_CHARS = frozenset({'"', "\\", "$", "`"})
+_KNOWN_VERIFY_TOOLS = frozenset(
+    {
+        "pytest",
+        "ruff",
+        "mypy",
+        "lint-imports",
+        "deptry",
+        "complexipy",
+        "pyscn",
+        "ast.parse",
+    }
+)
+_PYTHON_BIN_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|py)$")
+_VERIFY_TOOL_RUNNERS = frozenset({"uv", "poetry", "pdm", "rye", "hatch", "pipenv"})
+_RUNNER_VALUE_FLAGS = frozenset(
+    {
+        "-C",
+        "-p",
+        "--directory",
+        "--env",
+        "--env-file",
+        "--extra",
+        "--group",
+        "--no-group",
+        "--only-group",
+        "--package",
+        "--project",
+        "--python",
+        "--with",
+        "--with-editable",
+        "--with-requirements",
+    }
+)
+_PYTHON_VALUE_FLAGS = frozenset({"-W", "-X"})
+_PYTEST_FAILED_NODE_RE = re.compile(r"(?m)^\s*(FAILED|ERROR)\s+(?:collecting\s+)?([^\s]+)")
+_RUFF_CODE_RE = re.compile(
+    r"(?m)(?:^|:\d+:\d+:\s+|^[^\n:]+:\d+:\s+)([A-Z]{1,5}\d{3,4}|invalid-syntax)\b"
+)
+_MYPY_CODE_RE = re.compile(r"(?m)(?:error|warning):\s+.*\[([a-z][a-z0-9-]*)\]\s*$")
+_DEPTRY_CODE_RE = re.compile(r"\b(DEP\d{3})\b")
+_TRAILING_LINE_COL_RE = re.compile(r":\d+(?::\d+)?$")
 
 AutoDiffRunner = Callable[[Path, str], int]
 NextStepCtxRunner = Callable[[Path], int]
@@ -102,6 +150,7 @@ NextStepCtxRunner = Callable[[Path], int]
 __all__ = [
     "AutoDiffRunner",
     "NextStepCtxRunner",
+    "_extract_verify_failure_signature",
     "_handle_request",
     "_invoke_verify",
     "_invoke_verify_with_gate",
@@ -119,7 +168,7 @@ __all__ = [
 class _WatchCtx:
     repo_root: Path
     args: argparse.Namespace
-    verify_cmd: str | None
+    verify_cmd: str | Sequence[str] | None
     max_req_tokens: int
     auto_diff_mode: str
     auto_diff_runner: AutoDiffRunner | None
@@ -128,6 +177,7 @@ class _WatchCtx:
     next_step_ctx_runner: NextStepCtxRunner | None = None
     verify_fail_step_key: str = ""
     verify_fail_count: int = 0
+    verify_fail_counts: dict[str, int] = field(default_factory=dict)
 
 
 def _hash_text(s: str) -> str:
@@ -493,22 +543,125 @@ def _build_fast_verify_commands(
     return commands, will_run_pytest, resolved_ruff or None
 
 
+def _wrap_shell_cmd(cmd_str: str) -> list[str]:
+    if os.name == "nt":
+        return ["cmd", "/c", cmd_str]
+    return ["bash" if shutil.which("bash") else "sh", "-c", cmd_str]
+
+
+def _consume_quoted_step(text: str, idx: int, quote: str) -> tuple[int, str | None, bool]:
+    ch = text[idx]
+    if quote == "'":
+        return idx + 1, (None if ch == "'" else quote), True
+    if ch == "\\" and idx + 1 < len(text) and text[idx + 1] in _DQUOTE_ESCAPABLE_CHARS:
+        return idx + 2, quote, True
+    if ch == "`" or (ch == "$" and idx + 1 < len(text) and text[idx + 1] == "("):
+        return idx, quote, False
+    return idx + 1, (None if ch == '"' else quote), True
+
+
+def _is_clean_and_split(text: str, idx: int) -> bool:
+    length = len(text)
+    if idx + 1 >= length or text[idx + 1] != "&":
+        return False
+    return not (idx + 2 < length and text[idx + 2] == "&")
+
+
+def _consume_unquoted_step(text: str, idx: int) -> tuple[int, str | None, bool, bool]:
+    ch = text[idx]
+    if ch == "\\" and idx + 1 < len(text) and text[idx + 1] in _ESCAPABLE_CHARS:
+        return idx + 2, None, True, False
+    if ch in ("'", '"'):
+        return idx + 1, ch, True, False
+    if ch in _SHELL_META_CHARS:
+        return idx, None, False, False
+    if ch == "&":
+        if _is_clean_and_split(text, idx):
+            return idx + 2, None, True, True
+        return idx, None, False, False
+    return idx + 1, None, True, False
+
+
+def _step_chain_scanner(
+    text: str, idx: int, quote: str | None
+) -> tuple[int, str | None, bool, bool]:
+    if quote is not None:
+        next_idx, next_quote, ok = _consume_quoted_step(text, idx, quote)
+        return next_idx, next_quote, ok, False
+    return _consume_unquoted_step(text, idx)
+
+
+def _validate_chained_parts(parts: list[str]) -> bool:
+    if len(parts) <= 1 or any(not part for part in parts):
+        return False
+    return all(part.split(None, 1)[0].casefold() not in _UNSAFE_VERIFY_PREFIXES for part in parts)
+
+
+def _split_chained_verify_cmd(cmd: str) -> list[str]:
+    stripped = cmd.strip()
+    if not stripped:
+        return []
+    if "\n" in stripped or "\r" in stripped:
+        return [stripped]
+    parts: list[str] = []
+    start = 0
+    quote: str | None = None
+    idx = 0
+    while idx < len(stripped):
+        next_idx, quote, ok, is_split = _step_chain_scanner(stripped, idx, quote)
+        if not ok:
+            return [stripped]
+        if is_split:
+            parts.append(stripped[start:idx].strip())
+            start = next_idx
+        idx = next_idx
+    if quote is not None:
+        return [stripped]
+    parts.append(stripped[start:].strip())
+    return parts if _validate_chained_parts(parts) else [stripped]
+
+
+def _normalize_verify_cmd_list(verify_cmd: str | Sequence[str] | None) -> list[str]:
+    if verify_cmd is None:
+        return []
+    if isinstance(verify_cmd, str):
+        return _split_chained_verify_cmd(verify_cmd)
+    if isinstance(verify_cmd, (bytes, bytearray)):
+        return []
+    result: list[str] = []
+    for item in verify_cmd:
+        if isinstance(item, str):
+            stripped = item.strip()
+            if stripped:
+                result.append(stripped)
+    return result
+
+
+def _format_verify_tool_label(verify_cmd: str | Sequence[str] | None) -> str:
+    if not verify_cmd:
+        return "verify"
+    if isinstance(verify_cmd, str):
+        return verify_cmd.strip() or "verify"
+    if isinstance(verify_cmd, (bytes, bytearray)):
+        return "verify"
+    cleaned = [item.strip() for item in verify_cmd if isinstance(item, str) and item.strip()]
+    return ", ".join(cleaned) if cleaned else "verify"
+
+
 def _build_verify_commands(
-    repo_root: Path, verify_cmd: str | None
+    repo_root: Path, verify_cmd: str | Sequence[str] | None
 ) -> tuple[list[tuple[str, list[str]]], bool, str | None]:
-    if verify_cmd:
-        shell_cmd = (
-            ["cmd", "/c", verify_cmd]
-            if os.name == "nt"
-            else ["bash" if shutil.which("bash") else "sh", "-c", verify_cmd]
-        )
-        return [(verify_cmd, shell_cmd)], "pytest" in verify_cmd.lower(), None
+    explicit_cmds = _normalize_verify_cmd_list(verify_cmd)
+    if explicit_cmds:
+        commands = [(cmd_str, _wrap_shell_cmd(cmd_str)) for cmd_str in explicit_cmds]
+        will_run_pytest = any("pytest" in cmd_str.lower() for cmd_str in explicit_cmds)
+        return commands, will_run_pytest, None
     gradle_runner = find_gradle_runner(repo_root, ["ktlintCheck", "detekt", "--continue"], use_rtk=True)
     if gradle_runner is not None:
         return [gradle_runner], False, None
     if not (repo_root / "pyproject.toml").is_file():
         return [], False, None
-    commands: list[tuple[str, list[str]]] = []
+    commands = []
     pytest_exe = resolve_venv_bin(repo_root, "pytest")
     ruff_exe = resolve_venv_bin(repo_root, "ruff")
     if pytest_exe:
@@ -531,7 +684,7 @@ class _VerifySelection:
 
 def _select_verify_commands(
     repo_root: Path,
-    verify_cmd: str | None,
+    verify_cmd: str | Sequence[str] | None,
     *,
     undo_snapshot: Path | None,
     full_verify: bool,
@@ -539,7 +692,11 @@ def _select_verify_commands(
     changed_py: list[str],
 ) -> _VerifySelection:
     full_commands, will_run_pytest, ruff_exe = _build_verify_commands(repo_root, verify_cmd)
-    if verify_cmd or not (repo_root / "pyproject.toml").is_file() or not full_commands:
+    if (
+        _normalize_verify_cmd_list(verify_cmd)
+        or not (repo_root / "pyproject.toml").is_file()
+        or not full_commands
+    ):
         return _VerifySelection(full_commands, will_run_pytest, ruff_exe, False, tier="custom")
     escalate_pre, reason_pre = _should_escalate_full_verify(
         repo_root,
@@ -609,12 +766,123 @@ def _clean_verify_output(text: str) -> str:
     return _ANSI_ESCAPE_RE.sub("", normalize_newlines(text)).strip("\n")
 
 
+def _normalize_tool_token(raw_token: str) -> str:
+    cleaned = raw_token.strip("\"'")
+    name = PurePosixPath(cleaned.replace("\\", "/")).name.casefold()
+    if name in _KNOWN_VERIFY_TOOLS:
+        return name
+    for ext in (".exe", ".cmd", ".bat"):
+        if name.endswith(ext):
+            name = name[: -len(ext)]
+            break
+    return name or "verify"
+
+
+def _skip_runner_flags(tokens: list[str], start: int) -> int:
+    idx = start
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--":
+            return idx + 1
+        if not tok.startswith("-"):
+            return idx
+        idx += 2 if tok in _RUNNER_VALUE_FLAGS else 1
+    return idx
+
+
+def _unwrap_runner_tokens(tokens: list[str]) -> list[str]:
+    if (
+        len(tokens) < 3
+        or _normalize_tool_token(tokens[0]) not in _VERIFY_TOOL_RUNNERS
+        or tokens[1].casefold() != "run"
+    ):
+        return tokens
+    idx = _skip_runner_flags(tokens, 2)
+    return tokens[idx:] if idx < len(tokens) else tokens
+
+
+def _python_module_tool(tokens: list[str]) -> str | None:
+    idx = 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "-m" and idx + 1 < len(tokens):
+            return _normalize_tool_token(tokens[idx + 1])
+        if tok in _PYTHON_VALUE_FLAGS:
+            idx += 2
+            continue
+        if tok.startswith("-") and tok not in ("-", "--", "-c"):
+            idx += 1
+            continue
+        return None
+    return None
+
+
+def _canonical_verify_tool(cmd_label: str) -> str:
+    stripped = cmd_label.strip()
+    if not stripped:
+        return "verify"
+    try:
+        tokens = shlex.split(stripped, posix=False)
+    except ValueError:
+        tokens = stripped.split()
+    if not tokens:
+        return "verify"
+    tokens = _unwrap_runner_tokens(tokens)
+    head = _normalize_tool_token(tokens[0])
+    if _PYTHON_BIN_RE.match(head):
+        mod_tool = _python_module_tool(tokens)
+        if mod_tool is not None:
+            return mod_tool
+    return head
+
+
+def _extract_tool_failure_details(tool: str, cleaned: str) -> list[str]:
+    if tool == "pytest":
+        nodes: set[str] = set()
+        for kind, raw_node in _PYTEST_FAILED_NODE_RE.findall(cleaned):
+            node = _TRAILING_LINE_COL_RE.sub("", raw_node.replace("\\", "/"))
+            if any(ch.isalnum() for ch in node):
+                nodes.add(f"{kind} {node}")
+        return sorted(nodes)
+    if tool == "ruff":
+        return sorted(set(_RUFF_CODE_RE.findall(cleaned)))
+    if tool == "mypy":
+        return [f"[{code}]" for code in sorted(set(_MYPY_CODE_RE.findall(cleaned)))]
+    if tool == "deptry":
+        return sorted(set(_DEPTRY_CODE_RE.findall(cleaned)))
+    return []
+
+
+def _extract_verify_failure_signature(failures: Sequence[_VerifyFailure]) -> str:
+    if not failures:
+        return ""
+    parts: set[str] = set()
+    for item in failures:
+        tool = _canonical_verify_tool(item.cmd_label)
+        cleaned = _clean_verify_output(item.cleaned_stdout)
+        details = _extract_tool_failure_details(tool, cleaned)
+        parts.add(f"{tool}:{','.join(details)}" if details else tool)
+    return " | ".join(sorted(parts))
+
+
+def _effective_verify_attempt(
+    fail_sig: str,
+    verify_attempt: int,
+    prev_fail_counts: dict[str, int] | None,
+) -> int:
+    if prev_fail_counts is None or not fail_sig:
+        return verify_attempt
+    return prev_fail_counts.get(fail_sig, 0) + 1
+
+
 def _check_syntax_before_pytest(
     repo_root: Path,
     changed_py: list[str],
     undo_snapshot: Path | None,
     *,
     verify_attempt: int = 0,
+    prev_fail_counts: dict[str, int] | None = None,
+    out_fail_sig: list[str] | None = None,
     send_clipboard: bool = True,
     feedback_out: list[str] | None = None,
 ) -> bool:
@@ -625,13 +893,17 @@ def _check_syntax_before_pytest(
     print("❌ SyntaxError перед запуском pytest:", file=sys.stderr)
     print(short_err, file=sys.stderr)
     write_last_test_log(repo_root, f"=== ast.parse (exit 1) ===\n{short_err}")
+    fail_sig = _extract_verify_failure_signature([_VerifyFailure("ast.parse", 1, short_err)])
+    if out_fail_sig is not None and fail_sig:
+        out_fail_sig.append(fail_sig)
+    effective_attempt = _effective_verify_attempt(fail_sig, verify_attempt, prev_fail_counts)
     feedback = _dispatch_verify_feedback(
         "ast.parse",
         1,
         short_err,
         repo_root,
         undo_snapshot,
-        verify_attempt=verify_attempt,
+        verify_attempt=effective_attempt,
         send_clipboard=send_clipboard,
     )
     if feedback_out is not None and feedback:
@@ -888,6 +1160,8 @@ def _report_verify_failures(
     *,
     undo_snapshot: Path | None,
     verify_attempt: int,
+    prev_fail_counts: dict[str, int] | None = None,
+    out_fail_sig: list[str] | None = None,
     selection: _VerifySelection,
     started: float,
     send_clipboard: bool = True,
@@ -895,6 +1169,10 @@ def _report_verify_failures(
     short_err, _ = _aggregate_verify_failures(repo_root, failures)
     first_rc = failures[0].returncode
     failed_label = ", ".join(item.cmd_label for item in failures)
+    fail_sig = _extract_verify_failure_signature(failures)
+    if out_fail_sig is not None and fail_sig:
+        out_fail_sig.append(fail_sig)
+    effective_attempt = _effective_verify_attempt(fail_sig, verify_attempt, prev_fail_counts)
     print(f"❌ Verify упал (exit {first_rc}):", file=sys.stderr)
     if short_err:
         print(short_err, file=sys.stderr)
@@ -904,7 +1182,7 @@ def _report_verify_failures(
         short_err,
         repo_root,
         undo_snapshot,
-        verify_attempt=verify_attempt,
+        verify_attempt=effective_attempt,
         send_clipboard=send_clipboard,
     )
     _record_selection_verify_outcome(
@@ -915,12 +1193,14 @@ def _report_verify_failures(
 
 def _run_verify_detail(
     repo_root: Path,
-    verify_cmd: str | None,
+    verify_cmd: str | Sequence[str] | None,
     *,
     allow_autofix: bool = True,
     undo_snapshot: Path | None = None,
     full_verify: bool = False,
     verify_attempt: int = 0,
+    prev_fail_counts: dict[str, int] | None = None,
+    out_fail_sig: list[str] | None = None,
     send_clipboard: bool = True,
 ) -> tuple[int, bool, str]:
     started = time.monotonic()
@@ -953,6 +1233,8 @@ def _run_verify_detail(
             changed_py,
             undo_snapshot,
             verify_attempt=verify_attempt,
+            prev_fail_counts=prev_fail_counts,
+            out_fail_sig=out_fail_sig,
             send_clipboard=send_clipboard,
             feedback_out=syntax_feedback,
         )
@@ -978,7 +1260,12 @@ def _run_verify_detail(
     if not failures:
         print("✅ Verify: OK")
         _record_selection_verify_outcome(
-            repo_root, selection, rc=0, tool=verify_cmd or "verify", status="ok", started=started
+            repo_root,
+            selection,
+            rc=0,
+            tool=_format_verify_tool_label(verify_cmd),
+            status="ok",
+            started=started,
         )
         return 0, not selection.is_fast, ""
     first_rc, feedback = _report_verify_failures(
@@ -986,6 +1273,8 @@ def _run_verify_detail(
         failures,
         undo_snapshot=undo_snapshot,
         verify_attempt=verify_attempt,
+        prev_fail_counts=prev_fail_counts,
+        out_fail_sig=out_fail_sig,
         selection=selection,
         started=started,
         send_clipboard=send_clipboard,
@@ -995,12 +1284,14 @@ def _run_verify_detail(
 
 def run_verify(
     repo_root: Path,
-    verify_cmd: str | None,
+    verify_cmd: str | Sequence[str] | None,
     *,
     allow_autofix: bool = True,
     undo_snapshot: Path | None = None,
     full_verify: bool = False,
     verify_attempt: int = 0,
+    prev_fail_counts: dict[str, int] | None = None,
+    out_fail_sig: list[str] | None = None,
 ) -> int:
     global _LAST_VERIFY_FULL_GATE
     rc, is_full_gate, _feedback = _run_verify_detail(
@@ -1010,6 +1301,8 @@ def run_verify(
         undo_snapshot=undo_snapshot,
         full_verify=full_verify,
         verify_attempt=verify_attempt,
+        prev_fail_counts=prev_fail_counts,
+        out_fail_sig=out_fail_sig,
         send_clipboard=True,
     )
     _LAST_VERIFY_FULL_GATE = is_full_gate
@@ -1018,12 +1311,14 @@ def run_verify(
 
 def run_verify_headless(
     repo_root: Path,
-    verify_cmd: str | None,
+    verify_cmd: str | Sequence[str] | None,
     *,
     allow_autofix: bool = True,
     undo_snapshot: Path | None = None,
     full_verify: bool = False,
     verify_attempt: int = 0,
+    prev_fail_counts: dict[str, int] | None = None,
+    out_fail_sig: list[str] | None = None,
 ) -> tuple[int, bool, str]:
     return _run_verify_detail(
         repo_root,
@@ -1032,6 +1327,8 @@ def run_verify_headless(
         undo_snapshot=undo_snapshot,
         full_verify=full_verify,
         verify_attempt=verify_attempt,
+        prev_fail_counts=prev_fail_counts,
+        out_fail_sig=out_fail_sig,
         send_clipboard=False,
     )
 
@@ -1041,12 +1338,14 @@ _REAL_RUN_VERIFY = run_verify
 
 def _invoke_verify(
     repo_root: Path,
-    verify_cmd: str | None,
+    verify_cmd: str | Sequence[str] | None,
     *,
     allow_autofix: bool = True,
     undo_snapshot: Path | None = None,
     full_verify: bool = False,
     verify_attempt: int = 0,
+    prev_fail_counts: dict[str, int] | None = None,
+    out_fail_sig: list[str] | None = None,
 ) -> int:
     if run_verify is _REAL_RUN_VERIFY:
         return run_verify(
@@ -1056,13 +1355,15 @@ def _invoke_verify(
             undo_snapshot=undo_snapshot,
             full_verify=full_verify,
             verify_attempt=verify_attempt,
+            prev_fail_counts=prev_fail_counts,
+            out_fail_sig=out_fail_sig,
         )
     return run_verify(repo_root, verify_cmd)
 
 
 def _infer_full_verify_gate(
     repo_root: Path,
-    verify_cmd: str | None,
+    verify_cmd: str | Sequence[str] | None,
     *,
     undo_snapshot: Path | None,
     full_verify: bool,
@@ -1073,7 +1374,7 @@ def _infer_full_verify_gate(
         and should_skip_verify_for_snapshot(repo_root, undo_snapshot)
     ):
         return False
-    if verify_cmd or full_verify or undo_snapshot is None:
+    if _normalize_verify_cmd_list(verify_cmd) or full_verify or undo_snapshot is None:
         return True
     if not (repo_root / "pyproject.toml").is_file():
         return True
@@ -1104,35 +1405,32 @@ def _current_verify_step_key(repo_root: Path) -> str:
 
 def _invoke_verify_with_gate(
     repo_root: Path,
-    verify_cmd: str | None,
+    verify_cmd: str | Sequence[str] | None,
     *,
     allow_autofix: bool = True,
     undo_snapshot: Path | None = None,
     full_verify: bool = False,
     verify_attempt: int = 0,
+    prev_fail_counts: dict[str, int] | None = None,
+    out_fail_sig: list[str] | None = None,
     invoker: Callable[..., int] | None = None,
 ) -> tuple[int, bool]:
     global _LAST_VERIFY_FULL_GATE
     _LAST_VERIFY_FULL_GATE = None
-    verify_fn = _invoke_verify if invoker is None else invoker
+    verify_fn: Callable[..., int] = _invoke_verify if invoker is None else invoker
+    kwargs: dict[str, object] = {
+        "allow_autofix": allow_autofix,
+        "undo_snapshot": undo_snapshot,
+        "full_verify": full_verify,
+    }
+    if _accepts_kwarg(verify_fn, "verify_attempt"):
+        kwargs["verify_attempt"] = verify_attempt
+    if _accepts_kwarg(verify_fn, "prev_fail_counts"):
+        kwargs["prev_fail_counts"] = prev_fail_counts
+    if _accepts_kwarg(verify_fn, "out_fail_sig"):
+        kwargs["out_fail_sig"] = out_fail_sig
     try:
-        if _accepts_kwarg(verify_fn, "verify_attempt"):
-            rc = verify_fn(
-                repo_root,
-                verify_cmd,
-                allow_autofix=allow_autofix,
-                undo_snapshot=undo_snapshot,
-                full_verify=full_verify,
-                verify_attempt=verify_attempt,
-            )
-        else:
-            rc = verify_fn(
-                repo_root,
-                verify_cmd,
-                allow_autofix=allow_autofix,
-                undo_snapshot=undo_snapshot,
-                full_verify=full_verify,
-            )
+        rc = verify_fn(repo_root, verify_cmd, **kwargs)
         gate = _LAST_VERIFY_FULL_GATE
     finally:
         _LAST_VERIFY_FULL_GATE = None
@@ -1389,7 +1687,9 @@ def _handle_watch_verify(
     if step_key != ctx.verify_fail_step_key:
         ctx.verify_fail_step_key = step_key
         ctx.verify_fail_count = 0
+        ctx.verify_fail_counts.clear()
     next_attempt = ctx.verify_fail_count + 1
+    out_fail_sig: list[str] = []
     effective_full = (
         ctx.full_verify or bool(getattr(ctx.args, "full_verify", False))
         if full_verify is None
@@ -1401,18 +1701,27 @@ def _handle_watch_verify(
         undo_snapshot=undo_snapshot,
         full_verify=effective_full,
         verify_attempt=next_attempt,
+        prev_fail_counts=ctx.verify_fail_counts,
+        out_fail_sig=out_fail_sig,
     )
     if verify_rc != 0:
         ctx.verify_fail_count = next_attempt
+        if out_fail_sig:
+            sig = out_fail_sig[0]
+            sig_attempt = ctx.verify_fail_counts.get(sig, 0) + 1
+            ctx.verify_fail_counts[sig] = sig_attempt
+        else:
+            sig_attempt = next_attempt
         ctx.last_hash = _hash_text(read_clipboard())
         notify_msg = (
-            f"Проверка упала (попытка {next_attempt} подряд) — стоп-сигнал и лог в буфере"
-            if next_attempt >= _MAX_VERIFY_FAILURES_STOP
+            f"Проверка упала (попытка {sig_attempt} подряд) — стоп-сигнал и лог в буфере"
+            if sig_attempt >= _MAX_VERIFY_FAILURES_STOP
             else "Патч применён, но проверка упала — лог в буфере"
         )
         notify_user("ai-apply ⚠️", notify_msg)
         return
     ctx.verify_fail_count = 0
+    ctx.verify_fail_counts.clear()
     has_next_step = bool(
         _maybe_handle_step_done(
             ctx.repo_root,
@@ -1563,7 +1872,7 @@ def _run_watch_poll_loop(ctx: _WatchCtx) -> None:
 def _watch_loop(
     repo_root: Path,
     args: argparse.Namespace,
-    verify_cmd: str | None,
+    verify_cmd: str | Sequence[str] | None,
     max_req_tokens: int,
     auto_diff_mode: str = "",
     *,

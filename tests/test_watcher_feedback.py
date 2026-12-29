@@ -215,3 +215,215 @@ def test_run_verify_headless_never_touches_clipboard_on_pass_skip_fail_and_synta
     assert gate_syn is False
     assert "ast.parse" in fb_syn
     assert "🛑 СТОП-СИГНАЛ (попытка 2 подряд без успеха)" in fb_syn
+
+
+def test_extract_verify_failure_signature_tools_codes_and_normalization() -> None:
+    sig_fn = watcher_mod._extract_verify_failure_signature
+    vf = watcher_mod._VerifyFailure
+
+    assert sig_fn([]) == ""
+
+    # pytest: normalized node-ids, strips ANSI, reason, and line/col
+    pytest_out = (
+        "\x1b[31mFAILED\x1b[0m tests\\test_mod.py::test_a - AssertionError: boom\n"
+        "FAILED tests/test_mod.py::TestCls::test_b[x-1]\n"
+        "ERROR collecting tests/test_broken.py\n"
+        "ERROR tests/test_broken.py\n"
+        "ERROR: usage: pytest [options]\n"
+    )
+    assert sig_fn([vf(r".venv\Scripts\pytest.exe -q", 1, pytest_out)]) == (
+        "pytest:ERROR tests/test_broken.py,"
+        "FAILED tests/test_mod.py::TestCls::test_b[x-1],"
+        "FAILED tests/test_mod.py::test_a"
+    )
+    assert sig_fn([vf("python -m pytest -q", 1, "no tests ran")]) == "pytest"
+    assert sig_fn([vf("python -X utf8 -m pytest -q", 1, "no tests ran")]) == "pytest"
+    assert sig_fn([vf("uv run pytest -q", 1, "FAILED tests/test_a.py::test_x")]) == (
+        "pytest:FAILED tests/test_a.py::test_x"
+    )
+    assert sig_fn([vf("uv run --frozen ruff check .", 1, "src/a.py:1:1: F401 unused")]) == (
+        "ruff:F401"
+    )
+    assert sig_fn(
+        [vf("uv run --group dev python -X utf8 -m mypy src", 1, "src/a.py:1: error: x  [assignment]")]
+    ) == "mypy:[assignment]"
+    assert sig_fn([vf("poetry run ruff check .", 1, "src/a.py:1:1: E501 long")]) == "ruff:E501"
+    assert sig_fn([vf("python -c 'print(1) -m pytest'", 1, "boom")]) == "python"
+
+    # ruff: rule codes without line/col/ANSI, supports concise and full formats
+    ruff_1 = "\x1b[1msrc/a.py\x1b[0m:10:5: \x1b[31mF401\x1b[0m [*] `os` unused"
+    ruff_2 = "src/a.py:99:1: F401 [*] `os` unused"
+    assert sig_fn([vf("ruff check src", 1, ruff_1)]) == "ruff:F401"
+    assert sig_fn([vf("ruff check .", 1, ruff_2)]) == "ruff:F401"
+    assert sig_fn([vf("ruff check .", 1, "E501 line too long\n --> src/a.py:1:1")]) == "ruff:E501"
+    assert sig_fn([vf("ruff check .", 1, "src/a.py:3:1: invalid-syntax: bad")]) == (
+        "ruff:invalid-syntax"
+    )
+    assert sig_fn([vf("ruff check .", 1, "boom")]) == "ruff"
+
+    # mypy: [code] from error/warning lines only
+    mypy_out = (
+        "src/a.py:10:5: error: Bad arg  [arg-type]\n"
+        "src/a.py:12: error: Incompatible assignment  [assignment]\n"
+        "src/a.py:12: note: Hint  [ignored-note]\n"
+    )
+    assert sig_fn([vf("python3 -m mypy src", 1, mypy_out)]) == "mypy:[arg-type],[assignment]"
+    assert sig_fn([vf("mypy src", 1, "error: untyped failure")]) == "mypy"
+
+    # deptry: DEP00x codes
+    assert sig_fn([vf("deptry .", 1, "a.py:1:1: DEP002 unused\nDEP001 missing")]) == (
+        "deptry:DEP001,DEP002"
+    )
+    assert sig_fn([vf("deptry .", 1, "unexpected error")]) == "deptry"
+
+    # fallback tool names and custom basename
+    assert sig_fn([vf("lint-imports", 1, "broken contract")]) == "lint-imports"
+    assert sig_fn([vf("complexipy src", 1, "complexity 25")]) == "complexipy"
+    assert sig_fn([vf("pyscn check .", 1, "clone found")]) == "pyscn"
+    assert sig_fn([vf("ast.parse", 1, "SyntaxError: line 4")]) == "ast.parse"
+    assert sig_fn([vf("/usr/local/bin/my-check.exe --flag", 1, "oops")]) == "my-check"
+
+    # multiple failures sorted canonically
+    combined = sig_fn(
+        [
+            vf("ruff check .", 1, "src/a.py:1:1: F401 unused"),
+            vf("pytest -q", 1, "FAILED tests/test_a.py::test_x"),
+        ]
+    )
+    assert combined == "pytest:FAILED tests/test_a.py::test_x | ruff:F401"
+
+
+def test_verify_signature_counter_prevents_waterfall_false_stop_and_catches_ping_pong(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _forbid_clipboard(monkeypatch)
+    outputs: dict[str, str] = {
+        "pytest -q": "FAILED tests/test_a.py::test_x",
+        "ruff check .": "src/a.py:1:1: F401 unused",
+        "mypy src": "src/a.py:1: error: Bad type  [assignment]",
+        "complexipy src": "src/a.py:1 complexity 20",
+    }
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        cmd_str = cmd[-1]
+        return subprocess.CompletedProcess(cmd, returncode=1, stdout=outputs[cmd_str])
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    # 1. Waterfall pytest -> ruff -> mypy -> complexipy: no false stop signal
+    counts: dict[str, int] = {}
+    for cmd_str in ("pytest -q", "ruff check .", "mypy src", "complexipy src"):
+        sig_out: list[str] = []
+        snapshot = dict(counts)
+        rc, is_full, fb = watcher_mod.run_verify_headless(
+            tmp_path,
+            cmd_str,
+            prev_fail_counts=counts,
+            out_fail_sig=sig_out,
+        )
+        assert rc == 1
+        assert is_full is False
+        assert counts == snapshot  # prev_fail_counts is not mutated
+        assert len(sig_out) == 1
+        assert "СТОП-СИГНАЛ" not in fb
+        counts[sig_out[0]] = counts.get(sig_out[0], 0) + 1
+
+    assert counts == {
+        "pytest:FAILED tests/test_a.py::test_x": 1,
+        "ruff:F401": 1,
+        "mypy:[assignment]": 1,
+        "complexipy": 1,
+    }
+
+    # 2. Incremental progress in ruff (F401 -> E501): no false stop signal
+    ruff_counts: dict[str, int] = {}
+    sig_f401: list[str] = []
+    outputs["ruff check ."] = "src/a.py:1:1: F401 unused"
+    _rc, _full, fb_f401 = watcher_mod.run_verify_headless(
+        tmp_path,
+        "ruff check .",
+        prev_fail_counts=ruff_counts,
+        out_fail_sig=sig_f401,
+    )
+    assert sig_f401 == ["ruff:F401"]
+    assert "СТОП-СИГНАЛ" not in fb_f401
+    ruff_counts[sig_f401[0]] = 1
+
+    sig_e501: list[str] = []
+    outputs["ruff check ."] = "src/a.py:10:1: E501 line too long"
+    _rc, _full, fb_e501 = watcher_mod.run_verify_headless(
+        tmp_path,
+        "ruff check .",
+        prev_fail_counts=ruff_counts,
+        out_fail_sig=sig_e501,
+    )
+    assert sig_e501 == ["ruff:E501"]
+    assert "СТОП-СИГНАЛ" not in fb_e501
+    ruff_counts[sig_e501[0]] = 1
+
+    # 3. Repeat A -> A triggers stop signal
+    repeat_counts: dict[str, int] = {}
+    outputs["ruff check ."] = "src/a.py:1:1: F401 unused"
+    sig_r1: list[str] = []
+    _rc, _full, fb_r1 = watcher_mod.run_verify_headless(
+        tmp_path,
+        "ruff check .",
+        prev_fail_counts=repeat_counts,
+        out_fail_sig=sig_r1,
+    )
+    assert "СТОП-СИГНАЛ" not in fb_r1
+    repeat_counts[sig_r1[0]] = 1
+
+    outputs["ruff check ."] = "src/a.py:42:5: F401 unused"
+    sig_r2: list[str] = []
+    _rc, _full, fb_r2 = watcher_mod.run_verify_headless(
+        tmp_path,
+        "ruff check .",
+        prev_fail_counts=repeat_counts,
+        out_fail_sig=sig_r2,
+    )
+    assert sig_r2 == ["ruff:F401"]
+    assert "🛑 СТОП-СИГНАЛ (попытка 2 подряд без успеха)" in fb_r2
+
+    # 4. Ping-pong A -> B -> A triggers stop signal on the second A
+    sig_pp: list[str] = []
+    outputs["ruff check ."] = "src/a.py:1:1: F401 unused"
+    _rc, _full, fb_pp = watcher_mod.run_verify_headless(
+        tmp_path,
+        "ruff check .",
+        prev_fail_counts=ruff_counts,
+        out_fail_sig=sig_pp,
+    )
+    assert sig_pp == ["ruff:F401"]
+    assert "🛑 СТОП-СИГНАЛ (попытка 2 подряд без успеха)" in fb_pp
+
+
+def test_run_verify_headless_syntax_error_populates_out_fail_sig(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _forbid_clipboard(monkeypatch)
+    pytest_bin, _ruff_bin = _make_py_project(tmp_path)
+    (tmp_path / "src").mkdir()
+    mod_file = tmp_path / "src" / "mod.py"
+    mod_file.write_text("def broken(:\n", encoding="utf-8")
+    snap = _write_snapshot_manifest(tmp_path, "snap_syn", ["src/mod.py"])
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if cmd == [str(pytest_bin), "--help"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="-q")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    sig_out: list[str] = []
+    rc, is_full, fb = watcher_mod.run_verify_headless(
+        tmp_path,
+        None,
+        undo_snapshot=snap,
+        prev_fail_counts={"ast.parse": 1},
+        out_fail_sig=sig_out,
+    )
+    assert rc == 1
+    assert is_full is False
+    assert sig_out == ["ast.parse"]
+    assert "🛑 СТОП-СИГНАЛ (попытка 2 подряд без успеха)" in fb

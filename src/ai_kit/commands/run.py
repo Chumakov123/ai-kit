@@ -164,9 +164,25 @@ def _resolve_verify_enabled(args: argparse.Namespace, base: RunConfig) -> bool:
     return base.verify
 
 
+def _resolve_verify_target(
+    cli_verify_cmd: str,
+    base: RunConfig,
+    cfg: AiKitConfig,
+) -> tuple[str | None, list[str]]:
+    if cli_verify_cmd:
+        return cli_verify_cmd, []
+    if base.verify_cmds:
+        return None, list(base.verify_cmds)
+    if base.verify_cmd:
+        return base.verify_cmd, []
+    if cfg.verify_cmds:
+        return None, list(cfg.verify_cmds)
+    return cfg.verify_cmd, []
+
+
 def _merge_cli_run_config(args: argparse.Namespace, cfg: AiKitConfig) -> RunConfig:
     base = cfg.run
-    verify_cmd_raw = args.verify_cmd.strip() or base.verify_cmd or cfg.verify_cmd
+    verify_cmd, verify_cmds = _resolve_verify_target(args.verify_cmd.strip(), base, cfg)
     timeout_sec = args.timeout if args.timeout is not None else base.timeout_sec
     max_turns = args.max_turns if args.max_turns is not None else base.max_turns
     return replace(
@@ -181,7 +197,8 @@ def _merge_cli_run_config(args: argparse.Namespace, cfg: AiKitConfig) -> RunConf
         cli_cmd=_pick_str(args.cli_cmd, base.cli_cmd),
         verify=_resolve_verify_enabled(args, base),
         full_verify=bool(args.full_verify or base.full_verify),
-        verify_cmd=verify_cmd_raw,
+        verify_cmd=verify_cmd,
+        verify_cmds=verify_cmds,
     )
 
 
@@ -319,6 +336,7 @@ def _handle_patch_reply(
     active: TaskStep,
     total_steps: int,
     verify_fail_count: int,
+    verify_fail_counts: dict[str, int],
 ) -> tuple[int, bool, str | None, int]:
     snap_out: list[Path] = []
     reject_errors: list[PatchFailure] = []
@@ -339,23 +357,36 @@ def _handle_patch_reply(
         return 0, False, feedback, verify_fail_count
 
     if not opts.run_cfg.verify:
+        verify_fail_counts.clear()
         return 0, True, None, 0
 
+    verify_target = opts.run_cfg.verify_cmds or opts.run_cfg.verify_cmd
     next_attempt = verify_fail_count + 1
+    out_fail_sig: list[str] = []
     verify_rc, _is_full_gate, verify_feedback = run_verify_headless(
         repo_root,
-        opts.run_cfg.verify_cmd,
+        verify_target,
         allow_autofix=True,
         undo_snapshot=snap_out[0] if snap_out else None,
         full_verify=opts.run_cfg.full_verify,
         verify_attempt=next_attempt,
+        prev_fail_counts=verify_fail_counts,
+        out_fail_sig=out_fail_sig,
     )
     if verify_rc == 0:
+        verify_fail_counts.clear()
         return 0, True, None, 0
 
-    if next_attempt >= _MAX_VERIFY_FAILURES_STOP:
+    if out_fail_sig:
+        sig = out_fail_sig[0]
+        sig_attempt = verify_fail_counts.get(sig, 0) + 1
+        verify_fail_counts[sig] = sig_attempt
+    else:
+        sig_attempt = next_attempt
+
+    if sig_attempt >= _MAX_VERIFY_FAILURES_STOP:
         print(
-            f"🛑 Проверка упала {next_attempt} раза подряд на шаге "
+            f"🛑 Проверка упала {sig_attempt} раза подряд на шаге "
             f"{active.index}/{total_steps} — останавливаю ai-run.",
             file=sys.stderr,
         )
@@ -373,6 +404,7 @@ def _process_assistant_reply(
     active: TaskStep,
     total_steps: int,
     verify_fail_count: int,
+    verify_fail_counts: dict[str, int],
 ) -> tuple[int, bool, str | None, int]:
     has_req = is_request_payload(reply)
     has_patch = is_patch_payload(reply)
@@ -400,6 +432,7 @@ def _process_assistant_reply(
             active=active,
             total_steps=total_steps,
             verify_fail_count=verify_fail_count,
+            verify_fail_counts=verify_fail_counts,
         )
 
     feedback = (
@@ -484,6 +517,7 @@ def _execute_step_turn(
     active: TaskStep,
     total_steps: int,
     verify_fail_count: int,
+    verify_fail_counts: dict[str, int],
 ) -> tuple[int, bool, int]:
     reply = _fetch_llm_reply(repo_root, opts.run_cfg, messages)
     if reply is None:
@@ -497,6 +531,7 @@ def _execute_step_turn(
         active=active,
         total_steps=total_steps,
         verify_fail_count=verify_fail_count,
+        verify_fail_counts=verify_fail_counts,
     )
     if turn_rc != 0:
         return turn_rc, False, next_verify_fails
@@ -529,6 +564,7 @@ def _run_single_step(
     messages: list[ChatMessage] = [ChatMessage(role="user", content=prompt_text)]
     step_turns = 0
     verify_fail_count = 0
+    verify_fail_counts: dict[str, int] = {}
 
     while _check_turn_limits(
         opts,
@@ -545,6 +581,7 @@ def _run_single_step(
             active=active,
             total_steps=plan.total_steps,
             verify_fail_count=verify_fail_count,
+            verify_fail_counts=verify_fail_counts,
         )
         if turn_rc != 0 or finished:
             return turn_rc, step_turns

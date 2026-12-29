@@ -492,6 +492,59 @@ def test_format_search_miss_hint_quick_ratio_and_diff_truncation():
     assert all(ln.startswith("       value_") for ln in body_lines)
 
 
+def test_format_search_miss_hint_source_label_default_empty_and_crlf():
+    content = (
+        "def compute(alpha, beta, gamma):\n"
+        "    total = alpha + beta + gamma\n"
+        "    return total\n"
+    )
+    search = (
+        "def compute(alpha, beta, gamma):\n"
+        "    total = alpha + gamma\n"
+        "    return total\n"
+    )
+
+    default_prefix = "   Actual lines on disk in src/calc.py (lines 1-3, match "
+    default_hint = format_search_miss_hint(content, search, "src/calc.py")
+    assert default_hint.startswith(default_prefix)
+    assert "— copy into SEARCH:" in default_hint
+    assert "   def compute(alpha, beta, gamma):" in default_hint
+    assert "       total = alpha + beta + gamma" in default_hint
+    assert "       return total" in default_hint
+
+    assert (
+        format_search_miss_hint(content, search, "src/calc.py", source_label=None) == default_hint
+    )
+    assert format_search_miss_hint(content, search, "src/calc.py", source_label="") == default_hint
+
+    custom_label = "Current in-memory buffer for src/calc.py"
+    custom_hint = format_search_miss_hint(
+        content,
+        search,
+        "src/calc.py",
+        source_label=custom_label,
+    )
+    assert custom_hint.startswith(f"   {custom_label} (lines 1-3, match ")
+    assert "Actual lines on disk" not in custom_hint
+    assert "— copy into SEARCH:" in custom_hint
+    assert "   def compute(alpha, beta, gamma):" in custom_hint
+    assert "       total = alpha + beta + gamma" in custom_hint
+    assert custom_hint.endswith("       return total")
+
+    crlf_hint = format_search_miss_hint(
+        content.replace("\n", "\r\n"),
+        search.replace("\n", "\r\n"),
+        "src/calc.py",
+        source_label=custom_label,
+    )
+    assert "\r" not in crlf_hint
+    assert crlf_hint == custom_hint
+
+    assert format_search_miss_hint("", search, "src/calc.py", source_label=custom_label) == ""
+    assert format_search_miss_hint(content, "", "src/calc.py", source_label=custom_label) == ""
+    assert format_search_miss_hint("", "", "src/calc.py", source_label=custom_label) == ""
+
+
 def test_wrapped_title_parsing_edge_cases_and_custom_final_section(tmp_path: Path):
     assert _extract_wrapped_title("", "=", 4) is None
     assert _extract_wrapped_title("   ", "=", 4) is None
