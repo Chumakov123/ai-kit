@@ -20,6 +20,7 @@ ai-diff = "ai_kit.commands.diff:main"
 ai-ctx = "ai_kit.commands.ctx:main"
 ai-fix = "ai_kit.commands.fix:main"
 ai-test = "ai_kit.commands.test:main"
+ai-run = "ai_kit.commands.run:main"
 # ai-lint = "ai_kit.commands.lint.cli:main"
 
 [tool.setuptools.packages.find]
@@ -65,6 +66,7 @@ modules = [
     "ai_kit.commands.diff",
     "ai_kit.commands.fix",
     "ai_kit.commands.gradle",
+    "ai_kit.commands.run",
     "ai_kit.commands.test",
 ]
 ignore_imports = [

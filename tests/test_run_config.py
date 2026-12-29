@@ -1,0 +1,171 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from ai_kit.core import config
+
+
+def _write_toml(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.encode("utf-8"))
+    return path
+
+
+def test_run_config_defaults_and_slots() -> None:
+    run_a = config.RunConfig()
+    cfg_a = config.AiKitConfig()
+    cfg_b = config.AiKitConfig()
+
+    assert run_a.backend == ""
+    assert run_a.model == ""
+    assert run_a.base_url == ""
+    assert run_a.api_key_env == ""
+    assert run_a.timeout_sec == 120
+    assert run_a.max_turns == 8
+    assert run_a.max_total_turns is None
+    assert run_a.cli_cmd == ""
+    assert run_a.verify is True
+    assert run_a.full_verify is False
+    assert run_a.verify_cmd is None
+
+    assert cfg_a.run == run_a
+    assert cfg_a.run is not cfg_b.run
+
+    with pytest.raises(AttributeError):
+        run_a.unknown = 1  # type: ignore[attr-defined]
+
+
+def test_load_config_run_missing_and_empty_configs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    monkeypatch.setattr(config.Path, "home", lambda: home)
+
+    assert config.load_config().run == config.RunConfig()
+    assert config.load_config(repo).run == config.RunConfig()
+
+    _write_toml(home / ".config" / "ai-kit" / "config.toml", "")
+    _write_toml(repo / ".ai" / "config.toml", 'max_tokens = 12000\nverify_cmd = "pytest"\n')
+
+    cfg = config.load_config(repo)
+    assert cfg.max_tokens == 12000
+    assert cfg.verify_cmd == "pytest"
+    assert cfg.run == config.RunConfig()
+
+
+def test_load_config_run_merges_global_and_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    monkeypatch.setattr(config.Path, "home", lambda: home)
+
+    _write_toml(
+        home / ".config" / "ai-kit" / "config.toml",
+        'verify_cmd = "ruff check ."\n'
+        "[run]\n"
+        'backend = "  OpenAI "\n'
+        'model = "gpt-4o-mini"\n'
+        'base_url = "https://api.openai.com/v1"\n'
+        'api_key_env = "OPENAI_API_KEY"\n'
+        "timeout_sec = 90\n"
+        "max_turns = 6\n"
+        "max_total_turns = 24\n"
+        'cli_cmd = "codex exec"\n'
+        "verify = false\n"
+        "full_verify = true\n"
+        'verify_cmd = "pytest -q"\n',
+    )
+    _write_toml(
+        repo / ".ai" / "config.toml",
+        "[run]\r\n"
+        'backend = "  ANTHROPIC  "\r\n'
+        'model = "  claude-3-7-sonnet  "\r\n'
+        "max_turns = 12\r\n"
+        "verify = true\r\n"
+        "full_verify = false\r\n"
+        'verify_cmd = "  pytest tests/test_run_config.py  "\r\n',
+    )
+
+    cfg = config.load_config(repo)
+
+    assert cfg.verify_cmd == "ruff check ."
+    assert cfg.run == config.RunConfig(
+        backend="anthropic",
+        model="claude-3-7-sonnet",
+        base_url="https://api.openai.com/v1",
+        api_key_env="OPENAI_API_KEY",
+        timeout_sec=90,
+        max_turns=12,
+        max_total_turns=24,
+        cli_cmd="codex exec",
+        verify=True,
+        full_verify=False,
+        verify_cmd="pytest tests/test_run_config.py",
+    )
+
+
+def test_load_config_run_ignores_invalid_values_and_raw_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    monkeypatch.setattr(config.Path, "home", lambda: home)
+
+    _write_toml(
+        home / ".config" / "ai-kit" / "config.toml",
+        "[run]\n"
+        'backend = "openai"\n'
+        'model = "gpt-4o"\n'
+        'base_url = "https://example.test/v1"\n'
+        'api_key_env = "LLM_API_KEY"\n'
+        "timeout_sec = 45\n"
+        "max_turns = 10\n"
+        "max_total_turns = 30\n"
+        'cli_cmd = "runner --flag"\n'
+        "verify = false\n"
+        "full_verify = true\n"
+        'verify_cmd = "pytest"\n',
+    )
+    repo_cfg = _write_toml(repo / ".ai" / "config.toml", 'run = "not-a-table"\n')
+
+    expected = config.RunConfig(
+        backend="openai",
+        model="gpt-4o",
+        base_url="https://example.test/v1",
+        api_key_env="LLM_API_KEY",
+        timeout_sec=45,
+        max_turns=10,
+        max_total_turns=30,
+        cli_cmd="runner --flag",
+        verify=False,
+        full_verify=True,
+        verify_cmd="pytest",
+    )
+    assert config.load_config(repo).run == expected
+
+    _write_toml(
+        repo_cfg,
+        "[run]\n"
+        'backend = "   "\n'
+        "model = 123\n"
+        "base_url = false\n"
+        'api_key_env = ""\n'
+        'api_key = "sk-raw-secret"\n'
+        'secret = "do-not-store"\n'
+        'cli_cmd = ["bad"]\n'
+        'verify_cmd = "  \\t  "\n'
+        "timeout_sec = 0\n"
+        "max_turns = true\n"
+        "max_total_turns = -5\n"
+        'verify = "false"\n'
+        "full_verify = 0\n",
+    )
+
+    cfg = config.load_config(repo)
+    assert cfg.run == expected
+    assert not hasattr(cfg.run, "api_key")
+    assert not hasattr(cfg.run, "secret")

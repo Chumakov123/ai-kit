@@ -1,0 +1,643 @@
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from ai_kit.core.config import AiKitConfig, RunConfig, load_config
+from ai_kit.core.contracts import is_patch_payload, is_request_payload, normalize_newlines
+from ai_kit.core.git_repo import find_repo_root
+from ai_kit.core.llm_client import (
+    ChatMessage,
+    LlmClientError,
+    send_chat_turn,
+    validate_backend_config,
+)
+from ai_kit.core.patcher import PatchFailure, apply_patch_text
+from ai_kit.core.request import execute_request_text
+from ai_kit.core.secrets import check_secrets
+from ai_kit.core.task_plan import (
+    TASK_FILE_REL,
+    TaskPlan,
+    TaskStep,
+    load_task_plan,
+    mark_plan_step_done,
+)
+from ai_kit.core.undo import create_undo_snapshot
+from ai_kit.core.watcher import (
+    _patch_touches_task_file,
+    format_patch_reject_feedback,
+    run_verify_headless,
+)
+
+_MAX_VERIFY_FAILURES_STOP = 2
+_MAX_STDERR_DETAIL = 400
+
+__all__ = ["build_parser", "main"]
+
+
+@dataclass(frozen=True, slots=True)
+class _RunOptions:
+    run_cfg: RunConfig
+    max_req_tokens: int
+    dry_run: bool
+    allow_test: bool
+    allow_secrets: bool
+    partial: bool
+    force_write: bool
+    ignore_sha: bool
+    run_diff: bool
+
+
+def _positive_int(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a positive integer") from exc
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer (> 0)")
+    return value
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="ai-run",
+        description="Headless LLM/CLI runner for executing .ai/current-task.md steps",
+    )
+    p.add_argument(
+        "-n",
+        "--dry-run",
+        action="store_true",
+        help="Validate plan, ai-ctx output, secrets, and backend config without API calls or writes",
+    )
+    p.add_argument(
+        "--backend",
+        default="",
+        help="Override [run].backend (openai|gemini|anthropic|cli)",
+    )
+    p.add_argument("--model", default="", help="Override [run].model")
+    p.add_argument("--base-url", default="", help="Override [run].base_url")
+    p.add_argument("--api-key-env", default="", help="Override [run].api_key_env")
+    p.add_argument("--cli-cmd", default="", help="Override [run].cli_cmd")
+    p.add_argument("--timeout", type=_positive_int, default=None, help="Override [run].timeout_sec")
+    p.add_argument(
+        "--max-turns",
+        type=_positive_int,
+        default=None,
+        help="Max LLM turns per step (default: 8 or [run].max_turns)",
+    )
+    p.add_argument(
+        "--max-total-turns",
+        type=_positive_int,
+        default=None,
+        help="Optional global cap on LLM turns across all steps",
+    )
+    p.add_argument(
+        "--max-req-tokens",
+        type=_positive_int,
+        default=None,
+        help="Token budget for REQUEST responses",
+    )
+    p.add_argument(
+        "--verify",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Run verification after applying patches (enabled by default)",
+    )
+    p.add_argument(
+        "--full-verify",
+        action="store_true",
+        help="Always run full verification instead of fast two-tier verify",
+    )
+    p.add_argument("--verify-cmd", default="", help="Custom shell command for verification")
+    p.add_argument(
+        "--allow-test",
+        action="store_true",
+        help="Allow TEST: directives inside REQUEST blocks",
+    )
+    p.add_argument(
+        "--allow-secrets",
+        action="store_true",
+        help="Allow sending payloads even if secret scanner flags content",
+    )
+    p.add_argument(
+        "--partial",
+        action="store_true",
+        help="Apply valid hunks even if some hunks fail",
+    )
+    p.add_argument(
+        "--force-write",
+        action="store_true",
+        help="Allow WRITE: to overwrite existing files outside .ai/",
+    )
+    p.add_argument(
+        "--ignore-sha",
+        action="store_true",
+        help="Ignore [sha:...] drift checks on FILE: headers",
+    )
+    p.add_argument(
+        "--diff",
+        action="store_true",
+        help="Run `ai-diff -N` at the end of a successful run",
+    )
+    return p
+
+
+def _pick_str(override: str, fallback: str) -> str:
+    cleaned = override.strip()
+    return cleaned if cleaned else fallback
+
+
+def _pick_opt_int(override: int | None, fallback: int | None) -> int | None:
+    return override if override is not None else fallback
+
+
+def _resolve_verify_enabled(args: argparse.Namespace, base: RunConfig) -> bool:
+    if args.verify is not None:
+        return bool(args.verify)
+    if args.verify_cmd.strip() or args.full_verify:
+        return True
+    return base.verify
+
+
+def _merge_cli_run_config(args: argparse.Namespace, cfg: AiKitConfig) -> RunConfig:
+    base = cfg.run
+    verify_cmd_raw = args.verify_cmd.strip() or base.verify_cmd or cfg.verify_cmd
+    timeout_sec = args.timeout if args.timeout is not None else base.timeout_sec
+    max_turns = args.max_turns if args.max_turns is not None else base.max_turns
+    return replace(
+        base,
+        backend=_pick_str(args.backend, base.backend),
+        model=_pick_str(args.model, base.model),
+        base_url=_pick_str(args.base_url, base.base_url),
+        api_key_env=_pick_str(args.api_key_env, base.api_key_env),
+        timeout_sec=timeout_sec,
+        max_turns=max_turns,
+        max_total_turns=_pick_opt_int(args.max_total_turns, base.max_total_turns),
+        cli_cmd=_pick_str(args.cli_cmd, base.cli_cmd),
+        verify=_resolve_verify_enabled(args, base),
+        full_verify=bool(args.full_verify or base.full_verify),
+        verify_cmd=verify_cmd_raw,
+    )
+
+
+def _build_run_options(args: argparse.Namespace, cfg: AiKitConfig) -> _RunOptions:
+    cfg_max_req = cfg.max_req_tokens if cfg.max_req_tokens is not None else cfg.max_tokens_ctx
+    max_req_tokens = args.max_req_tokens if args.max_req_tokens is not None else cfg_max_req
+    return _RunOptions(
+        run_cfg=_merge_cli_run_config(args, cfg),
+        max_req_tokens=max_req_tokens,
+        dry_run=bool(args.dry_run),
+        allow_test=bool(args.allow_test),
+        allow_secrets=bool(args.allow_secrets),
+        partial=bool(args.partial),
+        force_write=bool(args.force_write),
+        ignore_sha=bool(args.ignore_sha),
+        run_diff=bool(args.diff),
+    )
+
+
+def _guard_outgoing(text: str, *, allow_secrets: bool) -> bool:
+    if check_secrets(text, allow_secrets=allow_secrets):
+        return True
+    print("🛑 Отправка во внешний бэкенд остановлена проверкой секретов.", file=sys.stderr)
+    return False
+
+
+def _run_ctx_command(repo_root: Path, *, allow_secrets: bool) -> tuple[int, str]:
+    ai_ctx_bin = shutil.which("ai-ctx")
+    cmd = (
+        [ai_ctx_bin, "code", "--stdout"]
+        if ai_ctx_bin
+        else [sys.executable, "-m", "ai_kit.commands.ctx", "code", "--stdout"]
+    )
+    if allow_secrets:
+        cmd.append("--allow-secrets")
+
+    proc_env = dict(os.environ)
+    proc_env["AI_AGENT"] = "1"
+    try:
+        res = subprocess.run(
+            cmd,
+            cwd=repo_root,
+            env=proc_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except (subprocess.SubprocessError, OSError) as exc:
+        print(f"❌ Не удалось запустить ai-ctx code: {exc}", file=sys.stderr)
+        return 1, ""
+
+    if res.returncode != 0:
+        detail = normalize_newlines((res.stderr or res.stdout or "").strip())
+        suffix = f": {detail[:_MAX_STDERR_DETAIL]}" if detail else ""
+        print(f"❌ ai-ctx code завершился с кодом {res.returncode}{suffix}", file=sys.stderr)
+        return res.returncode, ""
+
+    prompt_text = normalize_newlines(res.stdout or "")
+    if not prompt_text.strip():
+        print("❌ ai-ctx code вернул пустой контекст.", file=sys.stderr)
+        return 1, ""
+    return 0, prompt_text
+
+
+def _run_diff_command(repo_root: Path) -> int:
+    ai_diff_bin = shutil.which("ai-diff")
+    cmd = (
+        [ai_diff_bin, "-N"]
+        if ai_diff_bin
+        else [sys.executable, "-m", "ai_kit.commands.diff", "-N"]
+    )
+    try:
+        res = subprocess.run(
+            cmd,
+            cwd=repo_root,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except (subprocess.SubprocessError, OSError) as exc:
+        print(f"❌ Не удалось запустить ai-diff -N: {exc}", file=sys.stderr)
+        return 1
+    if res.returncode != 0:
+        print(f"⚠️  ai-diff -N завершился с кодом {res.returncode}.", file=sys.stderr)
+    return res.returncode
+
+
+def _finish_run(
+    repo_root: Path,
+    opts: _RunOptions,
+    *,
+    completed_steps: int,
+    total_turns: int,
+) -> int:
+    print(f"\n🎉 Готово! Выполнено шагов: {completed_steps} (всего ходов: {total_turns}).")
+    print("👉 Для финального ревью выполните: ai-diff -N")
+    if opts.run_diff:
+        return _run_diff_command(repo_root)
+    return 0
+
+
+def _handle_request_reply(
+    repo_root: Path,
+    opts: _RunOptions,
+    *,
+    reply: str,
+) -> tuple[int, str | None]:
+    req_rc, req_response = execute_request_text(
+        reply,
+        repo_root,
+        max_tokens=opts.max_req_tokens,
+        allow_test=opts.allow_test,
+        allow_secrets=opts.allow_secrets,
+    )
+    if req_rc == 2:
+        print("🛑 REQUEST отклонён проверкой секретов.", file=sys.stderr)
+        return 2, None
+    if req_rc != 0:
+        err_msg = normalize_newlines(req_response or "Ошибка выполнения REQUEST.")
+        print(f"⚠️  {err_msg}", file=sys.stderr)
+        return 0, err_msg
+    return 0, normalize_newlines(req_response)
+
+
+def _handle_patch_reply(
+    repo_root: Path,
+    opts: _RunOptions,
+    *,
+    reply: str,
+    active: TaskStep,
+    total_steps: int,
+    verify_fail_count: int,
+) -> tuple[int, bool, str | None, int]:
+    snap_out: list[Path] = []
+    reject_errors: list[PatchFailure] = []
+    patch_rc = apply_patch_text(
+        reply,
+        repo_root,
+        dry_run=False,
+        partial=opts.partial,
+        force_write=opts.force_write,
+        ignore_sha=opts.ignore_sha,
+        mode="run",
+        out_snapshot=snap_out,
+        snapshot_writer=create_undo_snapshot,
+        out_errors=reject_errors,
+    )
+    if patch_rc != 0:
+        feedback = normalize_newlines(format_patch_reject_feedback(reject_errors))
+        return 0, False, feedback, verify_fail_count
+
+    if not opts.run_cfg.verify:
+        return 0, True, None, 0
+
+    next_attempt = verify_fail_count + 1
+    verify_rc, _is_full_gate, verify_feedback = run_verify_headless(
+        repo_root,
+        opts.run_cfg.verify_cmd,
+        allow_autofix=True,
+        undo_snapshot=snap_out[0] if snap_out else None,
+        full_verify=opts.run_cfg.full_verify,
+        verify_attempt=next_attempt,
+    )
+    if verify_rc == 0:
+        return 0, True, None, 0
+
+    if next_attempt >= _MAX_VERIFY_FAILURES_STOP:
+        print(
+            f"🛑 Проверка упала {next_attempt} раза подряд на шаге "
+            f"{active.index}/{total_steps} — останавливаю ai-run.",
+            file=sys.stderr,
+        )
+        return 1, False, None, next_attempt
+
+    feedback = normalize_newlines(verify_feedback or f"Проверка завершилась с кодом {verify_rc}.")
+    return 0, False, feedback, next_attempt
+
+
+def _process_assistant_reply(
+    repo_root: Path,
+    opts: _RunOptions,
+    *,
+    reply: str,
+    active: TaskStep,
+    total_steps: int,
+    verify_fail_count: int,
+) -> tuple[int, bool, str | None, int]:
+    has_req = is_request_payload(reply)
+    has_patch = is_patch_payload(reply)
+
+    if has_req and has_patch:
+        msg = (
+            "Смешанный ответ: одновременно найдены REQUEST и FILE:/WRITE: — "
+            "правки отклонены, чтобы не менять код на неполном контексте."
+        )
+        print(f"⚠️  {msg}", file=sys.stderr)
+        feedback = normalize_newlines(
+            format_patch_reject_feedback([PatchFailure(idx=0, rel_path="", reason=msg)])
+        )
+        return 0, False, feedback, verify_fail_count
+
+    if has_req:
+        rc, req_feedback = _handle_request_reply(repo_root, opts, reply=reply)
+        return rc, False, req_feedback, verify_fail_count
+
+    if has_patch:
+        return _handle_patch_reply(
+            repo_root,
+            opts,
+            reply=reply,
+            active=active,
+            total_steps=total_steps,
+            verify_fail_count=verify_fail_count,
+        )
+
+    feedback = (
+        "В ответе не найдены блоки REQUEST, FILE/SEARCH/REPLACE или WRITE/CONTENT.\n"
+        "Верни либо блок <<<<<<< REQUEST ... >>>>>>> END, либо правки FILE:/WRITE:."
+    )
+    return 0, False, feedback, verify_fail_count
+
+
+def _complete_step(
+    repo_root: Path,
+    *,
+    active: TaskStep,
+    total_steps: int,
+    reply: str,
+) -> int:
+    if _patch_touches_task_file(reply, repo_root):
+        updated = load_task_plan(repo_root)
+        if updated is None or updated.is_completed or updated.active_step is None:
+            print(f"✅ Шаг {active.index}/{total_steps} завершён: {active.title}")
+            return 0
+        if updated.active_step.index != active.index:
+            print(f"✅ Шаг {active.index}/{total_steps} завершён: {active.title}")
+            return 0
+
+    done_step = mark_plan_step_done(repo_root, active.index)
+    if done_step is None:
+        print(
+            f"❌ Не удалось отметить шаг {active.index}/{total_steps} выполненным "
+            f"в {TASK_FILE_REL}.",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"✅ Шаг {done_step.index}/{total_steps} отмечен выполненным: {done_step.title}")
+    return 0
+
+
+def _check_turn_limits(
+    opts: _RunOptions,
+    *,
+    active: TaskStep,
+    total_steps: int,
+    step_turns: int,
+    total_turns_so_far: int,
+) -> bool:
+    if step_turns >= opts.run_cfg.max_turns:
+        print(
+            f"❌ Достигнут лимит ходов (--max-turns={opts.run_cfg.max_turns}) "
+            f"на шаге {active.index}/{total_steps}: {active.title}.",
+            file=sys.stderr,
+        )
+        return False
+    max_total = opts.run_cfg.max_total_turns
+    if max_total is not None and (total_turns_so_far + step_turns) >= max_total:
+        print(f"❌ Достигнут общий лимит ходов (--max-total-turns={max_total}).", file=sys.stderr)
+        return False
+    return True
+
+
+def _fetch_llm_reply(
+    repo_root: Path,
+    run_cfg: RunConfig,
+    messages: list[ChatMessage],
+) -> str | None:
+    try:
+        raw_reply = send_chat_turn(run_cfg, messages, cwd=repo_root, env=os.environ)
+    except LlmClientError as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        return None
+    reply = normalize_newlines(raw_reply)
+    if not reply.strip():
+        print("❌ Получен пустой ответ от LLM.", file=sys.stderr)
+        return None
+    return reply
+
+
+def _execute_step_turn(
+    repo_root: Path,
+    opts: _RunOptions,
+    messages: list[ChatMessage],
+    *,
+    active: TaskStep,
+    total_steps: int,
+    verify_fail_count: int,
+) -> tuple[int, bool, int]:
+    reply = _fetch_llm_reply(repo_root, opts.run_cfg, messages)
+    if reply is None:
+        return 1, False, verify_fail_count
+
+    messages.append(ChatMessage(role="assistant", content=reply))
+    turn_rc, step_done, feedback, next_verify_fails = _process_assistant_reply(
+        repo_root,
+        opts,
+        reply=reply,
+        active=active,
+        total_steps=total_steps,
+        verify_fail_count=verify_fail_count,
+    )
+    if turn_rc != 0:
+        return turn_rc, False, next_verify_fails
+    if step_done:
+        done_rc = _complete_step(repo_root, active=active, total_steps=total_steps, reply=reply)
+        return done_rc, True, next_verify_fails
+    if feedback is None:
+        return 1, False, next_verify_fails
+    if not _guard_outgoing(feedback, allow_secrets=opts.allow_secrets):
+        return 2, False, next_verify_fails
+    messages.append(ChatMessage(role="user", content=feedback))
+    return 0, False, next_verify_fails
+
+
+def _run_single_step(
+    repo_root: Path,
+    opts: _RunOptions,
+    *,
+    plan: TaskPlan,
+    active: TaskStep,
+    total_turns_so_far: int,
+) -> tuple[int, int]:
+    print(f"\n🚀 Шаг {active.index}/{plan.total_steps}: {active.title}")
+    ctx_rc, prompt_text = _run_ctx_command(repo_root, allow_secrets=opts.allow_secrets)
+    if ctx_rc != 0:
+        return ctx_rc, 0
+    if not _guard_outgoing(prompt_text, allow_secrets=opts.allow_secrets):
+        return 2, 0
+
+    messages: list[ChatMessage] = [ChatMessage(role="user", content=prompt_text)]
+    step_turns = 0
+    verify_fail_count = 0
+
+    while _check_turn_limits(
+        opts,
+        active=active,
+        total_steps=plan.total_steps,
+        step_turns=step_turns,
+        total_turns_so_far=total_turns_so_far,
+    ):
+        step_turns += 1
+        turn_rc, finished, verify_fail_count = _execute_step_turn(
+            repo_root,
+            opts,
+            messages,
+            active=active,
+            total_steps=plan.total_steps,
+            verify_fail_count=verify_fail_count,
+        )
+        if turn_rc != 0 or finished:
+            return turn_rc, step_turns
+
+    return 1, step_turns
+
+
+def _run_step_loop(repo_root: Path, opts: _RunOptions) -> int:
+    completed_steps = 0
+    total_turns = 0
+
+    while True:
+        plan = load_task_plan(repo_root)
+        if plan is None or not plan.has_checklist:
+            print(
+                f"❌ Файл {TASK_FILE_REL} не найден, пуст или без шагов чеклиста.",
+                file=sys.stderr,
+            )
+            return 1
+        active = plan.active_step
+        if active is None or plan.is_completed:
+            break
+
+        step_rc, turns_used = _run_single_step(
+            repo_root,
+            opts,
+            plan=plan,
+            active=active,
+            total_turns_so_far=total_turns,
+        )
+        total_turns += turns_used
+        if step_rc != 0:
+            return step_rc
+        completed_steps += 1
+
+    return _finish_run(
+        repo_root,
+        opts,
+        completed_steps=completed_steps,
+        total_turns=total_turns,
+    )
+
+
+def _run_dry_check(repo_root: Path, opts: _RunOptions, plan: TaskPlan) -> int:
+    active = plan.active_step
+    if active is None or plan.is_completed:
+        print("✅ Все шаги в .ai/current-task.md уже выполнены (dry-run OK).")
+        return 0
+    ctx_rc, prompt_text = _run_ctx_command(repo_root, allow_secrets=opts.allow_secrets)
+    if ctx_rc != 0:
+        return ctx_rc
+    if not _guard_outgoing(prompt_text, allow_secrets=opts.allow_secrets):
+        return 2
+    print(
+        f"🔎 Dry-run OK: шаг {active.index}/{plan.total_steps} ({active.title}), "
+        f"бэкенд={opts.run_cfg.backend}, контекст={len(prompt_text)} символов."
+    )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    repo_root = find_repo_root(require_git=True)
+    if repo_root is None:
+        print("❌ Запустите из директории git-репозитория.", file=sys.stderr)
+        return 1
+
+    cfg = load_config(repo_root)
+    opts = _build_run_options(args, cfg)
+
+    plan = load_task_plan(repo_root)
+    if plan is None or not plan.has_checklist:
+        print(
+            f"❌ Файл {TASK_FILE_REL} не найден, пуст или без шагов чеклиста.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if not opts.dry_run and (plan.is_completed or plan.active_step is None):
+        print("✅ Все шаги в .ai/current-task.md уже выполнены.")
+        return _finish_run(repo_root, opts, completed_steps=0, total_turns=0)
+
+    try:
+        validate_backend_config(opts.run_cfg, env=os.environ, check_cli_binary=True)
+    except LlmClientError as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        return 1
+
+    if opts.dry_run:
+        return _run_dry_check(repo_root, opts, plan)
+
+    return _run_step_loop(repo_root, opts)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -108,7 +108,10 @@ __all__ = [
     "_maybe_handle_step_done",
     "_patch_touches_task_file",
     "_watch_loop",
+    "format_patch_reject_feedback",
+    "format_verify_feedback",
     "run_verify",
+    "run_verify_headless",
 ]
 
 
@@ -143,7 +146,7 @@ def _collect_reject_sha_lines(errors: list[PatchFailure]) -> list[str]:
     return lines
 
 
-def _format_patch_reject_feedback(errors: list[PatchFailure]) -> str:
+def format_patch_reject_feedback(errors: list[PatchFailure]) -> str:
     has_security = any(err.is_security for err in errors)
     sha_lines = _collect_reject_sha_lines(errors)
     detail_lines: list[str] = []
@@ -174,8 +177,11 @@ def _format_patch_reject_feedback(errors: list[PatchFailure]) -> str:
     )
 
 
+_format_patch_reject_feedback = format_patch_reject_feedback
+
+
 def _send_patch_reject_feedback(errors: list[PatchFailure]) -> bool:
-    feedback = _format_patch_reject_feedback(errors)
+    feedback = format_patch_reject_feedback(errors)
     if not write_clipboard(feedback):
         return False
     print(
@@ -185,7 +191,7 @@ def _send_patch_reject_feedback(errors: list[PatchFailure]) -> bool:
     return True
 
 
-def _send_verify_feedback(
+def format_verify_feedback(
     cmd_label: str,
     returncode: int,
     short_err: str,
@@ -193,7 +199,7 @@ def _send_verify_feedback(
     undo_snapshot: Path | None,
     *,
     verify_attempt: int = 0,
-) -> None:
+) -> str:
     fence = fence_for_text(short_err)
     sha_lines = _snapshot_sha_lines(repo_root, undo_snapshot)
     sha_section = (
@@ -208,7 +214,7 @@ def _send_verify_feedback(
         if verify_attempt >= _MAX_VERIFY_FAILURES_STOP
         else ""
     )
-    feedback = (
+    return (
         f"После применения патча проверка `{cmd_label}` упала (exit {returncode}).\n"
         f"{stop_section}"
         f"{sha_section}"
@@ -216,8 +222,57 @@ def _send_verify_feedback(
         "внутри блока ```text (или ````text, если внутри есть ```):\n"
         f"{fence}text\n{short_err}\n{fence}\n"
     )
+
+
+def _send_verify_feedback(
+    cmd_label: str,
+    returncode: int,
+    short_err: str,
+    repo_root: Path,
+    undo_snapshot: Path | None,
+    *,
+    verify_attempt: int = 0,
+) -> None:
+    feedback = format_verify_feedback(
+        cmd_label,
+        returncode,
+        short_err,
+        repo_root,
+        undo_snapshot,
+        verify_attempt=verify_attempt,
+    )
     write_clipboard(feedback)
     print("📋 Сжатый лог ошибки скопирован в буфер — вставьте в чат (Ctrl+V).", file=sys.stderr)
+
+
+def _dispatch_verify_feedback(
+    cmd_label: str,
+    returncode: int,
+    short_err: str,
+    repo_root: Path,
+    undo_snapshot: Path | None,
+    *,
+    verify_attempt: int = 0,
+    send_clipboard: bool = True,
+) -> str:
+    if send_clipboard:
+        _send_verify_feedback(
+            cmd_label,
+            returncode,
+            short_err,
+            repo_root,
+            undo_snapshot,
+            verify_attempt=verify_attempt,
+        )
+        return ""
+    return format_verify_feedback(
+        cmd_label,
+        returncode,
+        short_err,
+        repo_root,
+        undo_snapshot,
+        verify_attempt=verify_attempt,
+    )
 
 
 def _is_shared_or_config_path(rel_posix: str) -> bool:
@@ -560,6 +615,8 @@ def _check_syntax_before_pytest(
     undo_snapshot: Path | None,
     *,
     verify_attempt: int = 0,
+    send_clipboard: bool = True,
+    feedback_out: list[str] | None = None,
 ) -> bool:
     syntax_errors = check_python_syntax(repo_root, changed_py)
     if not syntax_errors:
@@ -568,14 +625,17 @@ def _check_syntax_before_pytest(
     print("❌ SyntaxError перед запуском pytest:", file=sys.stderr)
     print(short_err, file=sys.stderr)
     write_last_test_log(repo_root, f"=== ast.parse (exit 1) ===\n{short_err}")
-    _send_verify_feedback(
+    feedback = _dispatch_verify_feedback(
         "ast.parse",
         1,
         short_err,
         repo_root,
         undo_snapshot,
         verify_attempt=verify_attempt,
+        send_clipboard=send_clipboard,
     )
+    if feedback_out is not None and feedback:
+        feedback_out.append(feedback)
     return False
 
 
@@ -830,25 +890,27 @@ def _report_verify_failures(
     verify_attempt: int,
     selection: _VerifySelection,
     started: float,
-) -> int:
+    send_clipboard: bool = True,
+) -> tuple[int, str]:
     short_err, _ = _aggregate_verify_failures(repo_root, failures)
     first_rc = failures[0].returncode
     failed_label = ", ".join(item.cmd_label for item in failures)
     print(f"❌ Verify упал (exit {first_rc}):", file=sys.stderr)
     if short_err:
         print(short_err, file=sys.stderr)
-    _send_verify_feedback(
+    feedback = _dispatch_verify_feedback(
         failed_label,
         first_rc,
         short_err,
         repo_root,
         undo_snapshot,
         verify_attempt=verify_attempt,
+        send_clipboard=send_clipboard,
     )
     _record_selection_verify_outcome(
         repo_root, selection, rc=first_rc, tool=failed_label, status="fail", started=started
     )
-    return first_rc
+    return first_rc, feedback
 
 
 def _run_verify_detail(
@@ -859,7 +921,8 @@ def _run_verify_detail(
     undo_snapshot: Path | None = None,
     full_verify: bool = False,
     verify_attempt: int = 0,
-) -> tuple[int, bool]:
+    send_clipboard: bool = True,
+) -> tuple[int, bool, str]:
     started = time.monotonic()
     if (
         undo_snapshot is not None
@@ -870,7 +933,7 @@ def _run_verify_detail(
         _record_verify_outcome(
             repo_root, rc=0, tool="verify", status="skip", tier="skip", started=started
         )
-        return 0, False
+        return 0, False, ""
     changed_files = collect_snapshot_files(repo_root, undo_snapshot)
     changed_py = [rel for rel in changed_files if PurePosixPath(rel).suffix.casefold() == ".py"]
     selection = _select_verify_commands(
@@ -881,17 +944,23 @@ def _run_verify_detail(
         changed_files=changed_files,
         changed_py=changed_py,
     )
+    syntax_feedback: list[str] = []
     if (
         (selection.will_run_pytest or selection.is_fast)
         and changed_py
         and not _check_syntax_before_pytest(
-            repo_root, changed_py, undo_snapshot, verify_attempt=verify_attempt
+            repo_root,
+            changed_py,
+            undo_snapshot,
+            verify_attempt=verify_attempt,
+            send_clipboard=send_clipboard,
+            feedback_out=syntax_feedback,
         )
     ):
         _record_selection_verify_outcome(
             repo_root, selection, rc=1, tool="ast.parse", status="syntax_error", started=started
         )
-        return 1, False
+        return 1, False, syntax_feedback[0] if syntax_feedback else ""
     _maybe_run_ruff_autofix(
         repo_root,
         selection.ruff_exe,
@@ -904,23 +973,24 @@ def _run_verify_detail(
         _record_selection_verify_outcome(
             repo_root, selection, rc=0, tool="verify", status="no_commands", started=started
         )
-        return 0, True
+        return 0, True, ""
     failures = _execute_verify_commands(repo_root, selection.commands)
     if not failures:
         print("✅ Verify: OK")
         _record_selection_verify_outcome(
             repo_root, selection, rc=0, tool=verify_cmd or "verify", status="ok", started=started
         )
-        return 0, not selection.is_fast
-    first_rc = _report_verify_failures(
+        return 0, not selection.is_fast, ""
+    first_rc, feedback = _report_verify_failures(
         repo_root,
         failures,
         undo_snapshot=undo_snapshot,
         verify_attempt=verify_attempt,
         selection=selection,
         started=started,
+        send_clipboard=send_clipboard,
     )
-    return first_rc, False
+    return first_rc, False, feedback
 
 
 def run_verify(
@@ -933,16 +1003,37 @@ def run_verify(
     verify_attempt: int = 0,
 ) -> int:
     global _LAST_VERIFY_FULL_GATE
-    rc, is_full_gate = _run_verify_detail(
+    rc, is_full_gate, _feedback = _run_verify_detail(
         repo_root,
         verify_cmd,
         allow_autofix=allow_autofix,
         undo_snapshot=undo_snapshot,
         full_verify=full_verify,
         verify_attempt=verify_attempt,
+        send_clipboard=True,
     )
     _LAST_VERIFY_FULL_GATE = is_full_gate
     return rc
+
+
+def run_verify_headless(
+    repo_root: Path,
+    verify_cmd: str | None,
+    *,
+    allow_autofix: bool = True,
+    undo_snapshot: Path | None = None,
+    full_verify: bool = False,
+    verify_attempt: int = 0,
+) -> tuple[int, bool, str]:
+    return _run_verify_detail(
+        repo_root,
+        verify_cmd,
+        allow_autofix=allow_autofix,
+        undo_snapshot=undo_snapshot,
+        full_verify=full_verify,
+        verify_attempt=verify_attempt,
+        send_clipboard=False,
+    )
 
 
 _REAL_RUN_VERIFY = run_verify
