@@ -330,15 +330,42 @@ def _append_valid_deps(
     for rel in candidates:
         if len(deps) >= max_deps:
             return
-        if not rel or rel in source_set or rel in deps:
-            continue
-        if is_ignored_repo_path(rel, ignore_pattern):
-            continue
-        if _is_filtered_cross_stack_file(rel, stack, source_set, step_text):
-            continue
-        res = safe_resolve_repo_path(resolved_root, rel, reject_symlinks=True)
-        if res is not None and res[0].is_file():
-            deps[res[1].as_posix()] = None
+        norm_rel = _resolve_valid_dep(
+            rel,
+            resolved_root,
+            source_set,
+            deps,
+            ignore_pattern,
+            stack=stack,
+            step_text=step_text,
+        )
+        if norm_rel is not None:
+            deps[norm_rel] = None
+
+
+def _resolve_valid_dep(
+    rel: str,
+    resolved_root: Path,
+    source_set: set[str],
+    deps: dict[str, None],
+    ignore_pattern: str,
+    *,
+    stack: StackKind | None,
+    step_text: str,
+) -> str | None:
+    if not rel or rel in source_set or rel in deps:
+        return None
+    res = safe_resolve_repo_path(resolved_root, rel, reject_symlinks=True)
+    if res is None or not res[0].is_file():
+        return None
+    norm_rel = res[1].as_posix()
+    if norm_rel in source_set or norm_rel in deps:
+        return None
+    if is_ignored_repo_path(norm_rel, ignore_pattern):
+        return None
+    if _is_filtered_cross_stack_file(norm_rel, stack, source_set, step_text):
+        return None
+    return norm_rel
 
 
 def resolve_1hop_dependencies(
@@ -470,6 +497,8 @@ def sig_contains_symbol(sig_text: str, symbol: str) -> bool:
 def _collect_dep_signatures(
     resolved_root: Path,
     deps: list[str],
+    *,
+    labels: dict[str, str] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     dep_sections: list[str] = []
     dep_sigs: dict[str, str] = {}
@@ -483,8 +512,45 @@ def _collect_dep_signatures(
         if not sig:
             continue
         dep_sigs[norm_dep] = sig
-        dep_sections.append(f"#### `{norm_dep}` (1-hop)\n{code_fence(sig, lang_for_path(dep_path))}")
+        label = labels.get(norm_dep, "1-hop") if labels else "1-hop"
+        dep_sections.append(
+            f"#### `{norm_dep}` ({label})\n{code_fence(sig, lang_for_path(dep_path))}"
+        )
     return dep_sections, dep_sigs
+
+
+def _merge_fallback_deps(
+    resolved_root: Path,
+    source_rels: list[str],
+    direct_deps: list[str],
+    fallback_dep_rels: list[str] | None,
+    *,
+    ignore_pattern: str,
+    max_deps: int,
+    stack: StackKind | None,
+    step_text: str,
+) -> tuple[list[str], dict[str, str]]:
+    if not fallback_dep_rels or len(direct_deps) >= max_deps:
+        return direct_deps, {}
+    source_set: set[str] = set()
+    for rel in source_rels:
+        res = safe_resolve_repo_path(resolved_root, rel, reject_symlinks=True)
+        source_set.add(res[1].as_posix() if res is not None else rel.replace("\\", "/"))
+    merged: dict[str, None] = dict.fromkeys(direct_deps)
+    direct_count = len(merged)
+    _append_valid_deps(
+        merged,
+        fallback_dep_rels,
+        resolved_root,
+        source_set,
+        ignore_pattern,
+        max_deps,
+        stack=stack,
+        step_text=step_text,
+    )
+    all_deps = list(merged)
+    labels = dict.fromkeys(all_deps[direct_count:], "seed")
+    return all_deps, labels
 
 
 def _collect_defs_for_file(
@@ -628,6 +694,7 @@ def build_step_context_block(
     max_deps: int = 8,
     max_symbol_hits: int = 12,
     stack: StackKind | None = None,
+    fallback_dep_rels: list[str] | None = None,
 ) -> str:
     resolved_root = repo_root.resolve()
     deps = resolve_1hop_dependencies(
@@ -638,7 +705,17 @@ def build_step_context_block(
         stack=stack,
         step_text=step_text,
     )
-    dep_sections, dep_sigs = _collect_dep_signatures(resolved_root, deps)
+    deps, dep_labels = _merge_fallback_deps(
+        resolved_root,
+        source_rels,
+        deps,
+        fallback_dep_rels,
+        ignore_pattern=ignore_pattern,
+        max_deps=max_deps,
+        stack=stack,
+        step_text=step_text,
+    )
+    dep_sections, dep_sigs = _collect_dep_signatures(resolved_root, deps, labels=dep_labels)
     remaining = _find_unresolved_identifiers(
         resolved_root,
         source_rels,

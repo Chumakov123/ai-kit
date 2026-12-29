@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import os
 import re
 import subprocess
+from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 
@@ -48,8 +50,8 @@ MAX_SIG_LINES = 120
 SINGLE_LINE_BEFORE = 15
 SINGLE_LINE_AFTER = 25
 READ_EOF_EXTEND_LINES = 25
-MAX_GLOB_RESULTS = 60
-GLOB_COLLAPSE_THRESHOLD = 15
+MAX_GLOB_RESULTS = 80
+GLOB_COLLAPSE_THRESHOLD = 70
 MAX_PATH_SUGGESTIONS = 3
 MAX_GREP_RESULTS = 40
 MAX_GREP_PER_FILE = 8
@@ -915,7 +917,7 @@ def _normalize_glob_pattern(repo_root: Path, raw_arg: str) -> str | None:
     if not norm_pat:
         return "**"
     cand = repo_root / norm_pat.rstrip("/")
-    if cand.is_dir() and "*" not in norm_pat and "?" not in norm_pat:
+    if cand.is_dir() and "*" not in norm_pat and "?" not in norm_pat and "[" not in norm_pat:
         return norm_pat.rstrip("/") + "/**"
     return norm_pat
 
@@ -967,6 +969,103 @@ def _select_collapsed_glob_dirs(by_dir: dict[str, list[str]]) -> set[str]:
     return collapsed
 
 
+def _safe_glob_prefix(names: list[str]) -> str:
+    prefix = os.path.commonprefix(names)
+    for idx, ch in enumerate(prefix):
+        if ch in "*?[":
+            return prefix[:idx]
+    return prefix
+
+
+def _is_safe_hint_char(ch: str) -> bool:
+    return ch.isascii() and (ch.isalnum() or ch in "._-")
+
+
+def _is_single_ascii_span(lo: str, hi: str) -> bool:
+    return ("0" <= lo < hi <= "9") or ("A" <= lo < hi <= "Z") or ("a" <= lo < hi <= "z")
+
+
+def _format_char_group(grp: list[str]) -> str:
+    return grp[0] if len(grp) == 1 else f"{grp[0]}-{grp[-1]}"
+
+
+def _order_other_chars(chars: list[str]) -> list[str]:
+    others = [ch for ch in chars if not ch.isalnum()]
+    if "-" in others:
+        return [ch for ch in others if ch != "-"] + ["-"]
+    return others
+
+
+def _format_char_range(chars: list[str]) -> str | None:
+    if not chars or not all(_is_safe_hint_char(ch) for ch in chars):
+        return None
+    if len(chars) == 1:
+        return chars[0]
+    lo, hi = chars[0], chars[-1]
+    if _is_single_ascii_span(lo, hi):
+        return f"[{lo}-{hi}]"
+    parts: list[str] = []
+    for pred in (str.isdigit, str.isupper, str.islower):
+        grp = [ch for ch in chars if pred(ch)]
+        if grp:
+            parts.append(_format_char_group(grp))
+    parts.extend(_order_other_chars(chars))
+    return f"[{''.join(parts)}]" if parts else None
+
+
+def _split_char_halves(pivot_chars: list[str]) -> tuple[list[str], list[str]] | None:
+    unique_chars = sorted(set(pivot_chars))
+    if len(unique_chars) < 2:
+        return None
+    mid_char = pivot_chars[(len(pivot_chars) - 1) // 2]
+    left = [ch for ch in unique_chars if ch <= mid_char]
+    right = [ch for ch in unique_chars if ch > mid_char]
+    if not right:
+        left = unique_chars[:-1]
+        right = unique_chars[-1:]
+    return left, right
+
+
+def _suggest_ext_glob_hints(dir_prefix: str, names: list[str]) -> list[str]:
+    ext_counts = Counter(
+        ext
+        for name in names
+        if (ext := PurePosixPath(name).suffix) and not any(ch in ext for ch in "*?[")
+    )
+    if not ext_counts:
+        return []
+    ranked_exts = sorted(ext_counts.items(), key=lambda item: (-item[1], item[0]))
+    _, top_count = ranked_exts[0]
+    if not (0 < top_count < len(names) and top_count <= GLOB_COLLAPSE_THRESHOLD):
+        return []
+    return [
+        f"`GLOB: {dir_prefix}*{ext}`"
+        for ext, cnt in ranked_exts[:2]
+        if cnt <= GLOB_COLLAPSE_THRESHOLD
+    ]
+
+
+def _suggest_prefix_glob_hints(dir_prefix: str, names: list[str]) -> list[str]:
+    prefix = _safe_glob_prefix(names)
+    pivot_chars = sorted(name[len(prefix)] for name in names if len(name) > len(prefix))
+    halves = _split_char_halves(pivot_chars)
+    if halves is not None:
+        ranges = [rng for half in halves if (rng := _format_char_range(half)) is not None]
+        if ranges:
+            return [f"`GLOB: {dir_prefix}{prefix}{rng}*`" for rng in ranges]
+    if prefix and len(set(pivot_chars)) == 1 and _is_safe_hint_char(pivot_chars[0]):
+        return [f"`GLOB: {dir_prefix}{prefix}{pivot_chars[0]}*`"]
+    return []
+
+
+def _suggest_dir_glob_hints(dir_key: str, files: list[str]) -> list[str]:
+    names = [PurePosixPath(rel).name for rel in files]
+    dir_prefix = "" if dir_key == "." else f"{dir_key}/"
+    return _suggest_ext_glob_hints(dir_prefix, names) or _suggest_prefix_glob_hints(
+        dir_prefix, names
+    )
+
+
 def _build_glob_note(
     by_dir: dict[str, list[str]],
     collapsed: set[str],
@@ -974,24 +1073,31 @@ def _build_glob_note(
 ) -> str:
     notes: list[str] = []
     if total_entries > MAX_GLOB_RESULTS:
+        hidden_entries = total_entries - MAX_GLOB_RESULTS
+        entry_word = "entry" if hidden_entries == 1 else "entries"
         notes.append(
-            f"> Showing {MAX_GLOB_RESULTS} of {total_entries}. "
+            f"> Showing {MAX_GLOB_RESULTS} of {total_entries} "
+            f"({hidden_entries} {entry_word} hidden). "
             "Narrow the pattern: `GLOB: subdir/pattern`."
         )
     if collapsed:
         collapsed_sorted = sorted(collapsed)
         collapsed_files = sum(len(by_dir[d]) for d in collapsed_sorted)
         dir_word = "directory" if len(collapsed_sorted) == 1 else "directories"
-        hints = ", ".join(
-            "`GLOB: *.ext`" if d == "." else f"`GLOB: {d}/**`"
-            for d in collapsed_sorted[:5]
-        )
-        if len(collapsed_sorted) > 5:
-            hints += f", ... (+{len(collapsed_sorted) - 5} more)"
-        notes.append(
-            f"> Collapsed {len(collapsed_sorted)} {dir_word} ({collapsed_files} files). "
-            f"Narrow: {hints}."
-        )
+        hint_parts: list[str] = []
+        for d in collapsed_sorted[:3]:
+            hint_parts.extend(_suggest_dir_glob_hints(d, by_dir[d]))
+        if len(collapsed_sorted) > 3:
+            hint_parts.append(f"... (+{len(collapsed_sorted) - 3} more)")
+        if hint_parts:
+            notes.append(
+                f"> Collapsed {len(collapsed_sorted)} {dir_word} ({collapsed_files} files). "
+                f"Narrow: {', '.join(hint_parts)}."
+            )
+        else:
+            notes.append(
+                f"> Collapsed {len(collapsed_sorted)} {dir_word} ({collapsed_files} files)."
+            )
     return f"\n{chr(10).join(notes)}" if notes else ""
 
 

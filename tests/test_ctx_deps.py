@@ -258,3 +258,109 @@ def test_cross_stack_filtering_for_python_stack(tmp_path: Path) -> None:
     )
     assert f"#### `{repo_rel}` (1-hop)" in block_android
     assert "`py_fn` (`src/app.py:1`)" in block_android
+
+
+def test_build_step_context_block_fallback_dep_rels(tmp_path: Path) -> None:
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "dep.py").write_text("def dep_fn() -> int:\n    return 1\n", encoding="utf-8")
+    (src_dir / "target.py").write_text("import dep\n", encoding="utf-8")
+    (src_dir / "seed_a.py").write_text(
+        "def seed_fn() -> str:\n    return 'a'\n",
+        encoding="utf-8",
+    )
+    (src_dir / "seed_b.py").write_text(
+        "def seed_b_fn() -> str:\n    return 'b'\n",
+        encoding="utf-8",
+    )
+    (src_dir / "ignored.py").write_text("def ignored_fn() -> None:\n    pass\n", encoding="utf-8")
+    (src_dir / "other.py").write_text("def ext_fn() -> None:\n    pass\n", encoding="utf-8")
+
+    kt_dir = tmp_path / "app" / "src" / "main" / "kotlin" / "com" / "ex"
+    kt_dir.mkdir(parents=True)
+    kt_file = kt_dir / "Helper.kt"
+    kt_file.write_text("class Helper {\n    fun assist() {}\n}\n", encoding="utf-8")
+    kt_rel = "app/src/main/kotlin/com/ex/Helper.kt"
+
+    assert build_step_context_block(tmp_path, [], "No backticks here") == ""
+    assert (
+        build_step_context_block(tmp_path, [], "No backticks here", fallback_dep_rels=[]) == ""
+    )
+
+    fallback_candidates = [
+        "src/target.py",
+        "./src/target.py",
+        "src/dep.py",
+        "src\\dep.py",
+        "../outside.py",
+        "src/missing.py",
+        "src/ignored.py",
+        kt_rel,
+        "src/seed_a.py",
+        "./src/seed_a.py",
+        "src/seed_b.py",
+    ]
+    block = build_step_context_block(
+        tmp_path,
+        ["./src/target.py"],
+        "Use `dep_fn`, `seed_fn`, and `ext_fn`.",
+        ignore_pattern="src/ignored.py",
+        max_deps=3,
+        stack="python",
+        fallback_dep_rels=fallback_candidates,
+    )
+    assert block.index("#### `src/dep.py` (1-hop)") < block.index("#### `src/seed_a.py` (seed)")
+    assert block.count("#### `src/seed_a.py` (seed)") == 1
+    assert "#### `src/seed_b.py` (seed)" in block
+    assert "src/target.py" not in block
+    assert "src/ignored.py" not in block
+    assert kt_rel not in block
+    assert "#### Symbols from active step" in block
+    assert "`ext_fn` (`src/other.py:1`)" in block
+    assert "`seed_fn` (" not in block
+    assert "`dep_fn` (" not in block
+
+    capped = build_step_context_block(
+        tmp_path,
+        ["src/target.py"],
+        "Use `dep_fn` and `seed_fn`.",
+        max_deps=1,
+        fallback_dep_rels=["src/seed_a.py"],
+    )
+    assert "#### `src/dep.py` (1-hop)" in capped
+    assert "#### `src/seed_a.py` (seed)" not in capped
+    assert "`seed_fn` (`src/seed_a.py:1`)" in capped
+
+    block_kt_mentioned = build_step_context_block(
+        tmp_path,
+        ["src/target.py"],
+        "Check `Helper.kt` for `assist`.",
+        max_deps=2,
+        stack="python",
+        fallback_dep_rels=[kt_rel],
+    )
+    assert f"#### `{kt_rel}` (seed)" in block_kt_mentioned
+    assert "`assist` (" not in block_kt_mentioned
+
+    block_android = build_step_context_block(
+        tmp_path,
+        ["src/target.py"],
+        "Call `assist`.",
+        max_deps=2,
+        stack="android",
+        fallback_dep_rels=[kt_rel],
+    )
+    assert f"#### `{kt_rel}` (seed)" in block_android
+
+    link = src_dir / "seed_link.py"
+    try:
+        os.symlink(src_dir / "seed_a.py", link)
+    except OSError:
+        return
+    block_sym = build_step_context_block(
+        tmp_path,
+        [],
+        "Use `seed_fn`.",
+        fallback_dep_rels=["src/seed_link.py"],
+    )
+    assert "seed_link.py" not in block_sym

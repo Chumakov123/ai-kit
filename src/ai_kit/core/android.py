@@ -164,6 +164,70 @@ def _strip_leading_dotslash(value: str) -> str:
     return norm.lstrip("/")
 
 
+_SLASH_ORD = ord("/")
+
+
+def _escape_char_class_char(ch: str) -> str:
+    if ch in r"\]^&~[-":
+        return "\\" + ch
+    return ch
+
+
+def _is_glob_range_at(pat: str, k: int, last_close: int) -> bool:
+    return k + 2 <= last_close and pat[k + 1] == "-" and pat[k + 2] != "]"
+
+
+def _is_valid_glob_range(start_ch: str, end_ch: str) -> bool:
+    start_ord = ord(start_ch)
+    end_ord = ord(end_ch)
+    return end_ch != "/" and start_ord <= end_ord and not (start_ord <= _SLASH_ORD <= end_ord)
+
+
+def _parse_glob_class_body(pat: str, start: int, last_close: int) -> tuple[str, int] | None:
+    class_parts: list[str] = []
+    k = start
+    while k <= last_close:
+        ch = pat[k]
+        if ch == "]" and k > start:
+            return "".join(class_parts), k
+        if ch == "/":
+            return None
+        if not _is_glob_range_at(pat, k, last_close):
+            class_parts.append(_escape_char_class_char(ch))
+            k += 1
+            continue
+        end = pat[k + 2]
+        if not _is_valid_glob_range(ch, end):
+            return None
+        class_parts.append(f"{_escape_char_class_char(ch)}-{_escape_char_class_char(end)}")
+        k += 3
+    return None
+
+
+def _consume_glob_char_class(
+    pat: str,
+    i: int,
+    parts: list[str],
+    last_close: int,
+) -> int:
+    j = i + 1
+    negated = j < last_close and pat[j] in ("!", "^")
+    if negated:
+        j += 1
+    if j >= last_close:
+        parts.append(r"\[")
+        return i + 1
+
+    parsed = _parse_glob_class_body(pat, j, last_close)
+    if parsed is None:
+        parts.append(r"\[")
+        return i + 1
+    body, close_idx = parsed
+    prefix = "^/" if negated else ""
+    parts.append(f"[{prefix}{body}]")
+    return close_idx + 1
+
+
 def _consume_glob_star(pat: str, i: int, parts: list[str]) -> int:
     n = len(pat)
     if i + 1 >= n or pat[i + 1] != "*":
@@ -188,6 +252,7 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
         pat = pat + "**"
 
     has_prefix = "/" in pat or pat.startswith("**/")
+    last_close = pat.rfind("]")
     parts: list[str] = ["^" if has_prefix else r"^(?:.*/)?"]
     i = 0
     while i < len(pat):
@@ -197,6 +262,8 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
         elif ch == "?":
             parts.append("[^/]")
             i += 1
+        elif ch == "[":
+            i = _consume_glob_char_class(pat, i, parts, last_close)
         else:
             parts.append(re.escape(ch))
             i += 1

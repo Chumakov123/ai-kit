@@ -1296,6 +1296,35 @@ def _finalize_split_status(
     return full_status, full_files, full_status
 
 
+def _collect_write_step_seed_rels(
+    repo_root: Path,
+    task_plan: TaskPlan,
+    selection: _TargetSelection,
+    *,
+    ignore_pattern: str,
+) -> list[str]:
+    if not selection.step_new_files or len(selection.step_existing) > 1:
+        return []
+    excluded = {p.replace("\\", "/") for p in selection.stdin_files}
+    texts = [step.raw_text for step in reversed(task_plan.steps) if step.checked]
+    if task_plan.goal:
+        texts.append(task_plan.goal)
+    if task_plan.constraints:
+        texts.append(task_plan.constraints)
+    candidates: dict[str, None] = {}
+    for text in texts:
+        step_paths = extract_step_paths(text, repo_root, ignore_pattern=ignore_pattern)
+        for rel in step_paths.existing:
+            if rel not in excluded:
+                candidates[rel] = None
+    if not candidates:
+        return []
+    if all(is_test_rel_path(p) for p in selection.step_new_files):
+        return list(candidates)
+    non_test = [rel for rel in candidates if not is_test_rel_path(rel)]
+    return non_test or list(candidates)
+
+
 def _handle_code_mode(
     repo_root: Path,
     git_root: Path | None,
@@ -1311,6 +1340,14 @@ def _handle_code_mode(
     new_files_block = ""
     available_tests_block = ""
     if selection.auto_focused_step and task_plan is not None and task_plan.active_step is not None:
+        fallback_dep_rels: list[str] | None = None
+        if selection.step_new_files and len(selection.step_existing) <= 1:
+            fallback_dep_rels = _collect_write_step_seed_rels(
+                repo_root,
+                task_plan,
+                selection,
+                ignore_pattern=ignore_pattern,
+            )
         deps_block = build_step_context_block(
             repo_root,
             selection.stdin_files,
@@ -1318,6 +1355,7 @@ def _handle_code_mode(
             ignore_pattern=ignore_pattern,
             git_root=git_root,
             stack=stack,
+            fallback_dep_rels=fallback_dep_rels,
         )
         if selection.step_new_files:
             new_lines = "\n".join(f"- `{p}`" for p in selection.step_new_files)

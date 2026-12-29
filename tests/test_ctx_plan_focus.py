@@ -1044,3 +1044,178 @@ def test_ctx_code_selective_compress_autofocus_and_explicit_step_test(
     assert "return public_helper(x)" not in out_exp_all
     assert "assert run_active(1) == 2" not in out_exp_all
     assert "### Control SHAs (for ai-apply)" not in out_exp_all
+
+
+def _setup_seed_repo(tmp_path: Path) -> Path:
+    repo = _make_py_repo(tmp_path)
+    _write(repo / "src/demo/done_old_mod.py", "def done_old() -> int:\n    return 1\n")
+    _write(repo / "src/demo/done_new_mod.py", "def done_new() -> int:\n    return 2\n")
+    _write(repo / "src/demo/goal_mod.py", "def goal_fn() -> int:\n    return 3\n")
+    _write(repo / "src/demo/constraint_mod.py", "def constraint_fn() -> int:\n    return 4\n")
+    _write(repo / "src/demo/second_mod.py", "def second_fn() -> int:\n    return 5\n")
+    _write(repo / "tests/test_done_old.py", "def test_done_old() -> None:\n    assert True\n")
+    return repo
+
+
+def test_ctx_code_write_step_seeds_zero_and_one_existing_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _setup_seed_repo(tmp_path)
+    task_file = repo / ".ai/current-task.md"
+
+    # 0 existing files in active WRITE step.
+    _write(
+        task_file,
+        """\
+# Task: Seeds
+
+## Goal
+Reuse `src/demo/goal_mod.py`.
+
+## Constraints
+- Follow `src/demo/constraint_mod.py`.
+
+## Steps
+- [x] Шаг 1: Старый (`src/demo/done_old_mod.py`, `tests/test_done_old.py`)
+- [x] Шаг 2: Новый (`src/demo/done_new_mod.py`)
+- [ ] Шаг 3: Создать `src/demo/brand_new.py`
+- [ ] Шаг 4: Будущий (`src/demo/future_mod.py`)
+""",
+    )
+    rc_zero, out_zero, _ = _run_ctx(monkeypatch, capsys, repo, ["code", "--stdout"])
+    assert rc_zero == 0
+    assert "### Active step dependencies and symbols" in out_zero
+    assert "def done_new() -> int: ..." in out_zero
+    idx_done_new = out_zero.index("#### `src/demo/done_new_mod.py` (seed)")
+    idx_done_old = out_zero.index("#### `src/demo/done_old_mod.py` (seed)")
+    idx_goal = out_zero.index("#### `src/demo/goal_mod.py` (seed)")
+    idx_constraint = out_zero.index("#### `src/demo/constraint_mod.py` (seed)")
+    assert idx_done_new < idx_done_old < idx_goal < idx_constraint
+    assert "tests/test_done_old.py" not in out_zero
+    assert "future_mod.py" not in out_zero
+
+    # 1 existing file in active WRITE step: direct 1-hop dep stays ahead of seeds.
+    _write(
+        task_file,
+        """\
+# Task: Seeds
+
+## Goal
+Reuse `src/demo/goal_mod.py`.
+
+## Constraints
+- Follow `src/demo/constraint_mod.py`.
+
+## Steps
+- [x] Шаг 1: Старый (`src/demo/done_old_mod.py`, `tests/test_done_old.py`)
+- [x] Шаг 2: Новый (`src/demo/done_new_mod.py`)
+- [ ] Шаг 3: Обновить `src/demo/active_mod.py` и создать `src/demo/brand_new.py`
+- [ ] Шаг 4: Будущий (`src/demo/future_mod.py`)
+""",
+    )
+    rc_one, out_one, _ = _run_ctx(monkeypatch, capsys, repo, ["code", "--stdout"])
+    assert rc_one == 0
+    idx_direct = out_one.index("#### `src/demo/dep_mod.py` (1-hop)")
+    idx_done_new = out_one.index("#### `src/demo/done_new_mod.py` (seed)")
+    idx_done_old = out_one.index("#### `src/demo/done_old_mod.py` (seed)")
+    idx_goal = out_one.index("#### `src/demo/goal_mod.py` (seed)")
+    idx_constraint = out_one.index("#### `src/demo/constraint_mod.py` (seed)")
+    assert idx_direct < idx_done_new < idx_done_old < idx_goal < idx_constraint
+    assert "#### `src/demo/active_mod.py` (seed)" not in out_one
+    assert "tests/test_done_old.py" not in out_one
+    assert "future_mod.py" not in out_one
+
+
+def test_ctx_code_write_step_seeds_skipped_with_two_existing_sources(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _setup_seed_repo(tmp_path)
+    _write(
+        repo / ".ai/current-task.md",
+        """\
+# Task: Seeds
+
+## Goal
+Reuse `src/demo/goal_mod.py`.
+
+## Constraints
+- Follow `src/demo/constraint_mod.py`.
+
+## Steps
+- [x] Шаг 1: Старый (`src/demo/done_old_mod.py`)
+- [x] Шаг 2: Новый (`src/demo/done_new_mod.py`)
+- [ ] Шаг 3: (`src/demo/active_mod.py`, `src/demo/second_mod.py`, `src/demo/brand_new.py`)
+""",
+    )
+    rc, out, _ = _run_ctx(monkeypatch, capsys, repo, ["code", "--stdout"])
+    assert rc == 0
+    before_task = out.split("### Current task (.ai/current-task.md)", 1)[0]
+    assert "(seed)" not in out
+    assert "done_new_mod.py" not in before_task
+    assert "done_old_mod.py" not in before_task
+    assert "goal_mod.py" not in before_task
+    assert "constraint_mod.py" not in before_task
+
+
+def test_ctx_code_write_step_seeds_test_only_new_file_and_empty_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _setup_seed_repo(tmp_path)
+    task_file = repo / ".ai/current-task.md"
+
+    # Creating only a test file keeps test seed files alongside source seeds.
+    _write(
+        task_file,
+        """\
+# Task: Test Seeds
+
+## Steps
+- [x] Шаг 1: (`src/demo/done_old_mod.py`, `tests/test_done_old.py`)
+- [ ] Шаг 2: Создать `tests/test_brand_new.py`
+""",
+    )
+    rc_test, out_test, _ = _run_ctx(monkeypatch, capsys, repo, ["code", "--stdout"])
+    assert rc_test == 0
+    assert "#### `src/demo/done_old_mod.py` (seed)" in out_test
+    assert "#### `tests/test_done_old.py` (seed)" in out_test
+
+    # If only test seeds exist, keep them even for a non-test new file.
+    _write(
+        task_file,
+        """\
+# Task: Only Test Seed
+
+## Steps
+- [x] Шаг 1: (`tests/test_done_old.py`)
+- [ ] Шаг 2: Создать `src/demo/brand_new.py`
+""",
+    )
+    rc_fallback, out_fallback, _ = _run_ctx(monkeypatch, capsys, repo, ["code", "--stdout"])
+    assert rc_fallback == 0
+    assert "#### `tests/test_done_old.py` (seed)" in out_fallback
+
+    # Empty Goal/Constraints and no checked steps do not break output.
+    _write(
+        task_file,
+        """\
+# Task: Empty
+
+## Goal
+
+## Constraints
+
+## Steps
+- [ ] Шаг 1: Создать `src/demo/brand_new.py`
+""",
+    )
+    rc_empty, out_empty, _ = _run_ctx(monkeypatch, capsys, repo, ["code", "--stdout"])
+    assert rc_empty == 0
+    assert "### New files for this step (WRITE)" in out_empty
+    assert "### Active step dependencies and symbols" not in out_empty
+    assert "(seed)" not in out_empty

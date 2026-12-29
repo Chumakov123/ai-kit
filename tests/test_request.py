@@ -24,6 +24,7 @@ from ai_kit.core.request import (
     EOF_MARKER,
     GLOB_COLLAPSE_THRESHOLD,
     MAX_AUTO_SIG_LINES,
+    MAX_GLOB_RESULTS,
     MAX_GREP_LINE_LEN,
     MAX_GREP_PER_FILE,
     MAX_READ_CHARS,
@@ -39,6 +40,7 @@ from ai_kit.core.request import (
     _exec_grep,
     _format_read_range,
     _is_tests_scope,
+    _normalize_glob_pattern,
     execute_request_text,
     parse_request_ops,
 )
@@ -609,7 +611,7 @@ def test_exec_read_sig_and_glob_edge_cases(
     )
     (repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
     (repo / "many").mkdir()
-    for i in range(65):
+    for i in range(75):
         (repo / "many" / f"f_{i:02d}.py").write_text(f"v = {i}\n", encoding="utf-8")
     _commit_all(repo)
 
@@ -648,8 +650,12 @@ def test_exec_read_sig_and_glob_edge_cases(
     assert "## GLOB: src (1 found)" in resp
     assert "## GLOB: ../escape/*\nRejected: path outside repository." in resp
     assert "## GLOB: nonexistent/*.py\nNo matches found." in resp
-    assert "many/ (65 files)" in resp
-    assert "Collapsed 1 directory (65 files). Narrow: `GLOB: many/**`." in resp
+    assert "many/ (75 files)" in resp
+    assert (
+        "Collapsed 1 directory (75 files). Narrow: `GLOB: many/f_[0-3]*`, `GLOB: many/f_[4-7]*`."
+        in resp
+    )
+    assert "GLOB: many/**" not in resp
 
     monkeypatch.setattr("ai_kit.core.request.git_ls_files", lambda *_a, **_kw: [])
     rc_walk, resp_walk = execute_request_text(
@@ -659,8 +665,12 @@ def test_exec_read_sig_and_glob_edge_cases(
     )
     assert rc_walk == 0
     assert "big_plain.txt (310 lines)" in resp_walk
-    assert "many/ (65 files)" in resp_walk
-    assert "Collapsed 1 directory (65 files). Narrow: `GLOB: many/**`." in resp_walk
+    assert "many/ (75 files)" in resp_walk
+    assert (
+        "Collapsed 1 directory (75 files). Narrow: `GLOB: many/f_[0-3]*`, `GLOB: many/f_[4-7]*`."
+        in resp_walk
+    )
+    assert "GLOB: many/**" not in resp_walk
 
 
 def test_exec_grep_edge_cases_and_context_fallbacks(
@@ -1546,27 +1556,30 @@ def test_exec_glob_line_counts_binary_unreadable_and_collapse(
     (repo / "blob.bin").write_bytes(b"\x89PNG\r\n\x00\x01")
     (repo / "unreadable.txt").write_text("hidden\n", encoding="utf-8")
 
-    # Directory right at threshold (15 files -> stays expanded)
+    assert GLOB_COLLAPSE_THRESHOLD == 70
+    assert MAX_GLOB_RESULTS == 80
+
+    # Directory right at threshold (70 files -> stays expanded)
     at_limit = repo / "at_limit"
     at_limit.mkdir()
     for i in range(GLOB_COLLAPSE_THRESHOLD):
         (at_limit / f"f_{i:02d}.py").write_text("x = 1\n", encoding="utf-8")
 
-    # Directory above threshold (16 files -> collapses)
+    # Directory above threshold (71 files -> collapses)
     over_limit = repo / "over_limit"
     over_limit.mkdir()
     for i in range(GLOB_COLLAPSE_THRESHOLD + 1):
         (over_limit / f"f_{i:02d}.py").write_text("x = 1\n", encoding="utf-8")
 
-    # 7 directories x 10 files = 70 hits (> MAX_GLOB_RESULTS, each dir <= threshold)
-    for d in range(7):
+    # 9 directories x 10 files = 90 hits (> MAX_GLOB_RESULTS, each dir <= threshold)
+    for d in range(9):
         sub = repo / f"grp_{d}"
         sub.mkdir()
         for i in range(10):
             (sub / f"m_{i}.py").write_text("v = 1\n", encoding="utf-8")
 
-    # 65 single-file directories (> MAX_GLOB_RESULTS, collapsing saves 0 lines)
-    for i in range(65):
+    # 85 single-file directories (> MAX_GLOB_RESULTS, collapsing saves 0 lines)
+    for i in range(85):
         sub = repo / "singles" / f"d_{i:02d}"
         sub.mkdir(parents=True)
         (sub / "only.py").write_text("v = 1\n", encoding="utf-8")
@@ -1616,22 +1629,33 @@ def test_exec_glob_line_counts_binary_unreadable_and_collapse(
     singles_sec = next(s for s in sections if s.startswith("GLOB: singles/*/*.py"))
 
     assert "at_limit/f_00.py (1 lines)" in at_limit_sec
-    assert "at_limit/ (15 files)" not in at_limit_sec
-    assert "over_limit/ (16 files)" in over_limit_sec
-    assert "Collapsed 1 directory (16 files). Narrow: `GLOB: over_limit/**`." in over_limit_sec
+    assert f"at_limit/ ({GLOB_COLLAPSE_THRESHOLD} files)" not in at_limit_sec
+    assert f"over_limit/ ({GLOB_COLLAPSE_THRESHOLD + 1} files)" in over_limit_sec
+    assert (
+        f"Collapsed 1 directory ({GLOB_COLLAPSE_THRESHOLD + 1} files). "
+        "Narrow: `GLOB: over_limit/f_[0-3]*`, `GLOB: over_limit/f_[4-7]*`."
+        in over_limit_sec
+    )
+    assert "GLOB: over_limit/**" not in over_limit_sec
 
     assert "grp_0/ (10 files)" in grp_sec
     assert "grp_1/ (10 files)" in grp_sec
     assert "grp_2/m_0.py (1 lines)" in grp_sec
     assert (
-        "Collapsed 2 directories (20 files). Narrow: `GLOB: grp_0/**`, `GLOB: grp_1/**`."
+        "Collapsed 2 directories (20 files). "
+        "Narrow: `GLOB: grp_0/m_[0-4]*`, `GLOB: grp_0/m_[5-9]*`, "
+        "`GLOB: grp_1/m_[0-4]*`, `GLOB: grp_1/m_[5-9]*`."
         in grp_sec
     )
+    assert "GLOB: grp_0/**" not in grp_sec
 
     assert "singles/d_00/only.py (1 lines)" in singles_sec
-    assert "singles/d_59/only.py (1 lines)" in singles_sec
-    assert "singles/d_60/only.py" not in singles_sec
-    assert "Showing 60 of 65. Narrow the pattern: `GLOB: subdir/pattern`." in singles_sec
+    assert "singles/d_79/only.py (1 lines)" in singles_sec
+    assert "singles/d_80/only.py" not in singles_sec
+    assert (
+        "Showing 80 of 85 (5 entries hidden). Narrow the pattern: `GLOB: subdir/pattern`."
+        in singles_sec
+    )
     assert "### Manifest [TRUNCATED]" in resp
 
 
@@ -1641,7 +1665,7 @@ def test_exec_glob_root_collapse_hint_chunk_crlf_and_read_cap(
     repo = _init_git_repo(tmp_path)
     for i in range(GLOB_COLLAPSE_THRESHOLD + 1):
         (repo / f"root_{i:02d}.py").write_text("x = 1\n", encoding="utf-8")
-    for i in range(65):
+    for i in range(MAX_GLOB_RESULTS + 5):
         sub = repo / "cap" / f"d_{i:02d}"
         sub.mkdir(parents=True)
         (sub / "only.py").write_text("v = 1\n", encoding="utf-8")
@@ -1659,9 +1683,10 @@ def test_exec_glob_root_collapse_hint_chunk_crlf_and_read_cap(
         max_tokens=20000,
     )
     assert rc_root == 0
-    assert "./ (16 files)" in resp_root
-    assert "Narrow: `GLOB: *.ext`." in resp_root
+    assert f"./ ({GLOB_COLLAPSE_THRESHOLD + 1} files)" in resp_root
+    assert "Narrow: `GLOB: root_[0-3]*`, `GLOB: root_[4-7]*`." in resp_root
     assert "GLOB: ./**" not in resp_root
+    assert "GLOB: *.ext" not in resp_root
 
     counted: list[str] = []
     orig_count = _count_file_lines
@@ -1677,8 +1702,8 @@ def test_exec_glob_root_collapse_hint_chunk_crlf_and_read_cap(
         max_tokens=20000,
     )
     assert rc_cap == 0
-    assert len(counted) == 60
-    assert "Showing 60 of 65." in resp_cap
+    assert len(counted) == MAX_GLOB_RESULTS
+    assert f"Showing {MAX_GLOB_RESULTS} of {MAX_GLOB_RESULTS + 5} (5 entries hidden)." in resp_cap
 
 
 def test_exec_unchanged_batch_selectors_and_dedup(
@@ -2172,3 +2197,79 @@ def test_exec_grep_grammar_and_tests_scope_limits(
     assert "... (+" not in sec_t_35
 
     assert "GREP: hit41_tok | tests (41 matches in 1 file, summary)" in sec_t_41
+
+
+def test_exec_glob_char_classes_and_dynamic_narrow_hints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_git_repo(tmp_path)
+
+    # Uniform extension directory (78 files, a-z x 3) -> prefix + median half-ranges
+    uniform = repo / "uniform"
+    uniform.mkdir()
+    for ch in "abcdefghijklmnopqrstuvwxyz":
+        for n in range(3):
+            (uniform / f"test_{ch}{n}.py").write_text("x = 1\n", encoding="utf-8")
+
+    # Mixed extension directory (50 .py + 25 .md = 75 files) -> extension hints
+    mixed = repo / "mixed"
+    mixed.mkdir()
+    for i in range(50):
+        (mixed / f"mod_{i:02d}.py").write_text("x = 1\n", encoding="utf-8")
+    for i in range(25):
+        (mixed / f"doc_{i:02d}.md").write_text("# doc\n", encoding="utf-8")
+
+    # Literal directory containing '[' must not get '/**' appended by normalization
+    bracket_dir = repo / "bucket[a-l]"
+    bracket_dir.mkdir()
+    (bracket_dir / "item.py").write_text("x = 1\n", encoding="utf-8")
+    _commit_all(repo)
+
+    assert _normalize_glob_pattern(repo, "bucket[a-l]") == "bucket[a-l]"
+
+    monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
+    req = textwrap.dedent("""\
+    <<<<<<< REQUEST
+    GLOB: uniform/**
+    GLOB: uniform/test_[a-l]*
+    GLOB: uniform/test_[!a-l]*
+    GLOB: mixed/**
+    GLOB: mixed/*.py
+    GLOB: mixed/*.md
+    >>>>>>> END
+    """)
+    rc, resp = execute_request_text(req, repo, max_tokens=40000)
+    assert rc == 0
+
+    sections = resp.split("## ")
+    sec_uniform = next(s for s in sections if s.startswith("GLOB: uniform/**"))
+    sec_al = next(s for s in sections if s.startswith("GLOB: uniform/test_[a-l]*"))
+    sec_not_al = next(s for s in sections if s.startswith("GLOB: uniform/test_[!a-l]*"))
+    sec_mixed = next(s for s in sections if s.startswith("GLOB: mixed/**"))
+    sec_mixed_py = next(s for s in sections if s.startswith("GLOB: mixed/*.py"))
+    sec_mixed_md = next(s for s in sections if s.startswith("GLOB: mixed/*.md"))
+
+    assert (
+        "Collapsed 1 directory (78 files). "
+        "Narrow: `GLOB: uniform/test_[a-m]*`, `GLOB: uniform/test_[n-z]*`."
+        in sec_uniform
+    )
+    assert "GLOB: uniform/**" not in sec_uniform.split("\n", 1)[1]
+
+    assert "(36 found)" in sec_al
+    assert "uniform/test_a0.py (1 lines)" in sec_al
+    assert "uniform/test_l2.py (1 lines)" in sec_al
+    assert "uniform/test_m0.py" not in sec_al
+
+    assert "(42 found)" in sec_not_al
+    assert "uniform/test_m0.py (1 lines)" in sec_not_al
+    assert "uniform/test_z2.py (1 lines)" in sec_not_al
+    assert "uniform/test_l2.py" not in sec_not_al
+
+    assert (
+        "Collapsed 1 directory (75 files). Narrow: `GLOB: mixed/*.py`, `GLOB: mixed/*.md`."
+        in sec_mixed
+    )
+    assert "GLOB: mixed/**" not in sec_mixed.split("\n", 1)[1]
+    assert "(50 found)" in sec_mixed_py
+    assert "(25 found)" in sec_mixed_md
