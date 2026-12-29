@@ -22,8 +22,13 @@ from ai_kit.core.contracts import (
     SEARCH_END_MARKER,
     SEARCH_START_MARKER,
 )
-from ai_kit.core.llm_client import ChatMessage
+from ai_kit.core.llm_client import ChatMessage, LlmClientError, LlmTurnResult, LlmUsage
 from ai_kit.core.task_plan import TASK_FILE_REL, load_task_plan
+from ai_kit.core.telemetry import (
+    TELEMETRY_FILE_REL,
+    load_telemetry_events,
+    summarize_telemetry,
+)
 
 
 def _write_task(repo_root: Path, text: str) -> Path:
@@ -64,6 +69,29 @@ def _write_block(path: str, content: str) -> str:
 
 def _request_block(body: str) -> str:
     return f"{REQUEST_START_MARKER}\n{body}\n{REQUEST_END_MARKER}\n"
+
+
+def _turn_result(
+    text: str,
+    *,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    thought_tokens: int = 0,
+    estimated: bool = False,
+    finish_reason: str = "",
+    duration_ms: int = 0,
+) -> LlmTurnResult:
+    return LlmTurnResult(
+        text=text,
+        usage=LlmUsage(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            thought_tokens=thought_tokens,
+            estimated=estimated,
+        ),
+        finish_reason=finish_reason,
+        duration_ms=duration_ms,
+    )
 
 
 def test_pyproject_registers_ai_run_and_importlinter() -> None:
@@ -163,23 +191,35 @@ def test_run_full_multi_step_cycle_request_patch_verify_done(
         _patch_block("hello.py", "return 'hi'", "return 'hello'").replace("\n", "\r\n"),
     ]
 
-    def fake_send_chat_turn(
+    results = [
+        _turn_result(replies[0], input_tokens=100, output_tokens=20, duration_ms=400),
+        _turn_result(
+            replies[1],
+            input_tokens=150,
+            output_tokens=60,
+            thought_tokens=25,
+            duration_ms=1100,
+        ),
+        _turn_result(replies[2], input_tokens=120, output_tokens=40, duration_ms=500),
+    ]
+
+    def fake_send_chat_turn_result(
         cfg: RunConfig,
         messages: list[ChatMessage],
         *,
         cwd: Path | None = None,
         env: object = None,
-    ) -> str:
+    ) -> LlmTurnResult:
         assert cwd == tmp_path
         assert cfg.backend == "openai"
         conversations.append(list(messages))
-        return replies.pop(0)
+        return results.pop(0)
 
-    monkeypatch.setattr(run_mod, "send_chat_turn", fake_send_chat_turn)
+    monkeypatch.setattr(run_mod, "send_chat_turn_result", fake_send_chat_turn_result)
 
     rc = run_mod.main([])
     assert rc == 0
-    assert replies == []
+    assert results == []
 
     # ai-ctx called once per step with AI_AGENT=1 and --stdout
     assert ctx_calls == [
@@ -214,6 +254,14 @@ def test_run_full_multi_step_cycle_request_patch_verify_done(
 
     out = capsys.readouterr().out
     assert "ai-diff -N" in out
+    assert "[1/8]" in out
+    assert "REQUEST[SIG:hello.py]" in out
+    assert "PATCH -> verify PASS" in out
+    assert "in=150 out=60 (th=25)" in out
+    assert "1.1s" in out
+    assert "Итог шага 1/2: ходы=2, in=250 out=80 (th=25), 1.5s" in out
+    assert "Итог шага 2/2: ходы=1, in=120 out=40, 0.5s" in out
+    assert "Выполнено шагов: 2 (ходы=3, in=370 out=120 (th=25), 2.0s)" in out
 
 
 def test_run_stops_after_two_consecutive_verify_failures(
@@ -247,6 +295,8 @@ def test_run_stops_after_two_consecutive_verify_failures(
         out_fail_sig: list[str] | None = None,
     ) -> tuple[int, bool, str]:
         attempts.append(verify_attempt)
+        if out_fail_sig is not None:
+            out_fail_sig.append("pytest:test_a")
         return 1, False, f"AssertionError attempt {verify_attempt}"
 
     monkeypatch.setattr(run_mod, "run_verify_headless", fake_verify)
@@ -258,18 +308,30 @@ def test_run_stops_after_two_consecutive_verify_failures(
     ]
     seen_msgs: list[list[ChatMessage]] = []
 
-    def fake_send(_cfg: RunConfig, msgs: list[ChatMessage], **_kw: object) -> str:
+    def fake_send(_cfg: RunConfig, msgs: list[ChatMessage], **_kw: object) -> LlmTurnResult:
         seen_msgs.append(list(msgs))
-        return patches.pop(0)
+        return _turn_result(
+            patches.pop(0),
+            input_tokens=50,
+            output_tokens=15,
+            duration_ms=300,
+        )
 
-    monkeypatch.setattr(run_mod, "send_chat_turn", fake_send)
+    monkeypatch.setattr(run_mod, "send_chat_turn_result", fake_send)
 
     rc = run_mod.main([])
     assert rc == 1
     assert attempts == [1, 2]
     assert len(seen_msgs) == 2
     assert "AssertionError attempt 1" in seen_msgs[1][-1].content
-    assert "2 раза подряд" in capsys.readouterr().err
+    captured = capsys.readouterr()
+    assert "PATCH -> verify FAIL" in captured.out
+    assert "Итог шага 1/1 (остановка, rc=1): ходы=2, verify-провалов=2" in captured.out
+    assert "2 раза подряд" in captured.err
+    assert (
+        "Остановка ai-run (код 1). Выполнено шагов: 0 (ходы=2, verify-провалов=2"
+        in captured.err
+    )
 
     plan = load_task_plan(tmp_path)
     assert plan is not None and not plan.is_completed
@@ -298,12 +360,12 @@ def test_run_stops_on_secrets_and_allows_override(
     )
     llm_called = False
 
-    def fail_if_called(*_a: object, **_k: object) -> str:
+    def fail_if_called(*_a: object, **_k: object) -> LlmTurnResult:
         nonlocal llm_called
         llm_called = True
-        return ""
+        return _turn_result("")
 
-    monkeypatch.setattr(run_mod, "send_chat_turn", fail_if_called)
+    monkeypatch.setattr(run_mod, "send_chat_turn_result", fail_if_called)
     assert run_mod.main([]) == 2
     assert llm_called is False
 
@@ -320,14 +382,14 @@ def test_run_stops_on_secrets_and_allows_override(
     )
     turns = 0
 
-    def fake_send(_cfg: RunConfig, _msgs: list[ChatMessage], **_kw: object) -> str:
+    def fake_send(_cfg: RunConfig, _msgs: list[ChatMessage], **_kw: object) -> LlmTurnResult:
         nonlocal turns
         turns += 1
         if turns == 1:
-            return _request_block("READ: a.py")
-        return _patch_block("a.py", "x = 1", "x = 2")
+            return _turn_result(_request_block("READ: a.py"))
+        return _turn_result(_patch_block("a.py", "x = 1", "x = 2"))
 
-    monkeypatch.setattr(run_mod, "send_chat_turn", fake_send)
+    monkeypatch.setattr(run_mod, "send_chat_turn_result", fake_send)
     assert run_mod.main([]) == 2
     assert turns == 1
 
@@ -344,8 +406,8 @@ def test_run_stops_on_secrets_and_allows_override(
     )
     monkeypatch.setattr(
         run_mod,
-        "send_chat_turn",
-        lambda *_a, **_k: _patch_block("a.py", "x = 1", "x = 2"),
+        "send_chat_turn_result",
+        lambda *_a, **_k: _turn_result(_patch_block("a.py", "x = 1", "x = 2")),
     )
     assert run_mod.main([]) == 2
 
@@ -353,7 +415,7 @@ def test_run_stops_on_secrets_and_allows_override(
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
     monkeypatch.setattr(run_mod, "load_config", lambda _root: _make_cfg(verify=False))
     turns = 0
-    monkeypatch.setattr(run_mod, "send_chat_turn", fake_send)
+    monkeypatch.setattr(run_mod, "send_chat_turn_result", fake_send)
     assert run_mod.main(["--allow-secrets"]) == 0
     assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 2\n"
 
@@ -378,12 +440,12 @@ def test_run_stops_on_max_turns_and_max_total_turns(
 
     call_count = 0
 
-    def always_request(*_a: object, **_k: object) -> str:
+    def always_request(*_a: object, **_k: object) -> LlmTurnResult:
         nonlocal call_count
         call_count += 1
-        return _request_block("SIG: a.py")
+        return _turn_result(_request_block("SIG: a.py"))
 
-    monkeypatch.setattr(run_mod, "send_chat_turn", always_request)
+    monkeypatch.setattr(run_mod, "send_chat_turn_result", always_request)
     assert run_mod.main(["--max-turns", "2"]) == 1
     assert call_count == 2
 
@@ -392,7 +454,11 @@ def test_run_stops_on_max_turns_and_max_total_turns(
         _patch_block("a.py", "x = 1", "x = 2"),
         _request_block("SIG: b.py"),
     ]
-    monkeypatch.setattr(run_mod, "send_chat_turn", lambda *_a, **_k: replies.pop(0))
+    monkeypatch.setattr(
+        run_mod,
+        "send_chat_turn_result",
+        lambda *_a, **_k: _turn_result(replies.pop(0)),
+    )
     assert run_mod.main(["--max-total-turns", "1"]) == 1
     assert len(replies) == 1
 
@@ -440,11 +506,11 @@ def test_run_passes_allow_test_and_cli_overrides(
         _patch_block("a.py", "x = 1", "x = 2"),
     ]
 
-    def fake_send(cfg: RunConfig, _msgs: list[ChatMessage], **_kw: object) -> str:
+    def fake_send(cfg: RunConfig, _msgs: list[ChatMessage], **_kw: object) -> LlmTurnResult:
         seen_cfgs.append(cfg)
-        return replies.pop(0)
+        return _turn_result(replies.pop(0))
 
-    monkeypatch.setattr(run_mod, "send_chat_turn", fake_send)
+    monkeypatch.setattr(run_mod, "send_chat_turn_result", fake_send)
 
     rc = run_mod.main(
         [
@@ -492,8 +558,8 @@ def test_run_dry_run_is_offline_and_validates_all(
     monkeypatch.setattr(run_mod.subprocess, "run", fake_ctx_run)
     monkeypatch.setattr(
         run_mod,
-        "send_chat_turn",
-        lambda *_a, **_k: pytest.fail("send_chat_turn must not be called in --dry-run"),
+        "send_chat_turn_result",
+        lambda *_a, **_k: pytest.fail("send_chat_turn_result must not be called in --dry-run"),
     )
 
     assert run_mod.main(["--dry-run"]) == 0
@@ -533,7 +599,7 @@ def test_run_edge_cases_empty_plan_mixed_empty_llm_crlf_and_diff(
     _write_task(tmp_path, "# Plan\n- [x] Done step\n")
     monkeypatch.setattr(
         run_mod,
-        "send_chat_turn",
+        "send_chat_turn_result",
         lambda *_a, **_k: pytest.fail("should not call LLM on completed plan"),
     )
     assert run_mod.main([]) == 0
@@ -554,7 +620,11 @@ def test_run_edge_cases_empty_plan_mixed_empty_llm_crlf_and_diff(
         "_run_ctx_command",
         lambda _root, *, allow_secrets: (0, "prompt\r\n"),
     )
-    monkeypatch.setattr(run_mod, "send_chat_turn", lambda *_a, **_k: "  \r\n ")
+    monkeypatch.setattr(
+        run_mod,
+        "send_chat_turn_result",
+        lambda *_a, **_k: _turn_result("  \r\n "),
+    )
     assert run_mod.main([]) == 1
 
     # 5. Mixed LLM response (REQUEST + FILE/WRITE) is rejected, then recovers
@@ -563,12 +633,12 @@ def test_run_edge_cases_empty_plan_mixed_empty_llm_crlf_and_diff(
     seen_feedbacks: list[str] = []
     replies = [mixed, fixed]
 
-    def fake_send(_cfg: RunConfig, msgs: list[ChatMessage], **_kw: object) -> str:
+    def fake_send(_cfg: RunConfig, msgs: list[ChatMessage], **_kw: object) -> LlmTurnResult:
         if len(msgs) > 1:
             seen_feedbacks.append(msgs[-1].content)
-        return replies.pop(0)
+        return _turn_result(replies.pop(0))
 
-    monkeypatch.setattr(run_mod, "send_chat_turn", fake_send)
+    monkeypatch.setattr(run_mod, "send_chat_turn_result", fake_send)
     monkeypatch.setattr(
         run_mod,
         "execute_request_text",
@@ -699,8 +769,8 @@ def test_run_verify_cmd_priority_forwarded_to_headless(
     )
     monkeypatch.setattr(
         run_mod,
-        "send_chat_turn",
-        lambda *_a, **_k: _patch_block("a.py", "x = 1", "x = 2"),
+        "send_chat_turn_result",
+        lambda *_a, **_k: _turn_result(_patch_block("a.py", "x = 1", "x = 2")),
     )
 
     seen_verify_cmds: list[str | Sequence[str] | None] = []
@@ -780,7 +850,11 @@ def test_run_verify_different_signatures_do_not_stop(
         _patch_block("a.py", "x = 3", "x = 4"),
         _patch_block("a.py", "x = 4", "x = 5"),
     ]
-    monkeypatch.setattr(run_mod, "send_chat_turn", lambda *_a, **_k: patches.pop(0))
+    monkeypatch.setattr(
+        run_mod,
+        "send_chat_turn_result",
+        lambda *_a, **_k: _turn_result(patches.pop(0)),
+    )
 
     assert run_mod.main([]) == 0
     assert attempts == [1, 2, 3, 4]
@@ -843,7 +917,11 @@ def test_run_verify_ping_pong_signature_stops_on_threshold(
         _patch_block("a.py", "x = 3", "x = 4"),
         _patch_block("a.py", "x = 4", "x = 5"),
     ]
-    monkeypatch.setattr(run_mod, "send_chat_turn", lambda *_a, **_k: patches.pop(0))
+    monkeypatch.setattr(
+        run_mod,
+        "send_chat_turn_result",
+        lambda *_a, **_k: _turn_result(patches.pop(0)),
+    )
 
     assert run_mod.main([]) == 1
     assert attempts == [1, 2, 3]
@@ -911,3 +989,653 @@ def test_apply_verify_cmd_priority(
 
     assert apply_mod.main(cli_args) == 0
     assert seen_verify_cmds == [expected]
+
+
+def test_run_live_status_labels_estimated_tokens_and_finish_warnings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_task(tmp_path, "# Plan\n- [ ] Step 1: edit `a.py`\n")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key-12345678901234567890")
+    monkeypatch.setattr(run_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(run_mod, "load_config", lambda _root: _make_cfg(verify=False))
+    monkeypatch.setattr(
+        run_mod,
+        "_run_ctx_command",
+        lambda _root, *, allow_secrets: (0, "123456789"),
+    )
+    monkeypatch.setattr(run_mod, "execute_request_text", lambda *_a, **_k: (0, "ctx"))
+
+    many_ops_req = _request_block(
+        "READ: a.py\nSIG: b.py\nGLOB: *.py\nGREP: foo | src\nREAD: c.py\nSIG: d.py"
+    )
+    results = [
+        _turn_result(
+            many_ops_req,
+            input_tokens=10,
+            output_tokens=20,
+            thought_tokens=5,
+            estimated=True,
+            finish_reason="MAX_TOKENS",
+            duration_ms=200,
+        ),
+        _turn_result(
+            "just prose without payload",
+            input_tokens=30,
+            output_tokens=10,
+            finish_reason="refusal",
+            duration_ms=100,
+        ),
+        _turn_result(
+            _patch_block("a.py", "missing = 999", "x = 2"),
+            input_tokens=40,
+            output_tokens=15,
+            finish_reason="length",
+            duration_ms=200,
+        ),
+        _turn_result(
+            _request_block("SIG: a.py") + "\n" + _patch_block("a.py", "x = 1", "x = 2"),
+            input_tokens=50,
+            output_tokens=15,
+            duration_ms=200,
+        ),
+        _turn_result(
+            _patch_block("a.py", "x = 1", "x = 2"),
+            input_tokens=60,
+            output_tokens=20,
+            duration_ms=300,
+        ),
+    ]
+    monkeypatch.setattr(
+        run_mod,
+        "send_chat_turn_result",
+        lambda *_a, **_k: results.pop(0),
+    )
+
+    rc = run_mod.main([])
+    assert rc == 0
+    assert results == []
+
+    out = capsys.readouterr().out
+    assert (
+        "[1/8] ctx=~3 (1 msg) | REQUEST[READ:a.py, SIG:b.py, GLOB:*.py, GREP:foo +2] "
+        "| in=~10 out=~20 (th=~5) | [TRUNCATED:MAX_TOKENS] | 0.2s"
+    ) in out
+    assert "[2/8]" in out and "| NO_PAYLOAD | in=30 out=10 | [REFUSAL] | 0.1s" in out
+    assert "[3/8]" in out and "| REJECT | in=40 out=15 | [TRUNCATED:length] | 0.2s" in out
+    assert "[4/8]" in out and "| MIXED | in=50 out=15 | 0.2s" in out
+    assert "[5/8]" in out and "| PATCH | in=60 out=20 | 0.3s" in out
+    assert "Итог шага 1/1: ходы=5, in=~190 out=~80 (th=~5), 1.0s" in out
+    assert "Выполнено шагов: 1 (ходы=5, in=~190 out=~80 (th=~5), 1.0s)" in out
+
+
+def test_run_live_status_on_llm_error_prints_step_and_session_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_task(tmp_path, "# Plan\n- [ ] Step 1: edit `a.py`\n")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key-12345678901234567890")
+    monkeypatch.setattr(run_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(run_mod, "load_config", lambda _root: _make_cfg(verify=False))
+    monkeypatch.setattr(
+        run_mod,
+        "_run_ctx_command",
+        lambda _root, *, allow_secrets: (0, "123456"),
+    )
+
+    def boom(*_a: object, **_k: object) -> LlmTurnResult:
+        raise LlmClientError("network timeout")
+
+    monkeypatch.setattr(run_mod, "send_chat_turn_result", boom)
+
+    assert run_mod.main([]) == 1
+    captured = capsys.readouterr()
+    assert "[1/8] ctx=~2 (1 msg) | ERROR" in captured.out
+    assert "Итог шага 1/1 (остановка, rc=1): ходы=1, in=0 out=0, 0.0s" in captured.out
+    assert "network timeout" in captured.err
+    assert (
+        "Остановка ai-run (код 1). Выполнено шагов: 0 (ходы=1, in=0 out=0, 0.0s)."
+        in captured.err
+    )
+
+
+def test_run_writes_last_run_log_overwrites_and_records_telemetry_event(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_task(tmp_path, "# Plan\n- [ ] Step 1: edit `a.py`\n")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    log_path = tmp_path / run_mod.LAST_RUN_LOG_REL
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text("STALE PREVIOUS SESSION\n", encoding="utf-8")
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key-12345678901234567890")
+    monkeypatch.setattr(run_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(run_mod, "load_config", lambda _root: _make_cfg(verify=True))
+    monkeypatch.setattr(
+        run_mod,
+        "_run_ctx_command",
+        lambda _root, *, allow_secrets: (0, "INITIAL CONTEXT LINE\r\nSECRET_FREE_MARKER"),
+    )
+    monkeypatch.setattr(
+        run_mod,
+        "execute_request_text",
+        lambda *_a, **_k: (0, "REQUEST RESPONSE BODY\r\n"),
+    )
+
+    verify_outcomes = [(1, False, "pytest failure details"), (0, True, "")]
+    monkeypatch.setattr(
+        run_mod,
+        "run_verify_headless",
+        lambda *_a, **_k: verify_outcomes.pop(0),
+    )
+
+    results = [
+        _turn_result(
+            _request_block("SIG: a.py"),
+            input_tokens=100,
+            output_tokens=20,
+            duration_ms=250,
+        ),
+        _turn_result(
+            _patch_block("a.py", "x = 1", "x = 2"),
+            input_tokens=120,
+            output_tokens=30,
+            thought_tokens=10,
+            estimated=True,
+            duration_ms=500,
+        ),
+        _turn_result(
+            _patch_block("a.py", "x = 2", "x = 3"),
+            input_tokens=140,
+            output_tokens=40,
+            duration_ms=250,
+        ),
+    ]
+    monkeypatch.setattr(
+        run_mod,
+        "send_chat_turn_result",
+        lambda *_a, **_k: results.pop(0),
+    )
+
+    assert run_mod.main([]) == 0
+
+    out = capsys.readouterr().out
+    assert "INITIAL CONTEXT LINE" not in out
+    assert "REQUEST RESPONSE BODY" not in out
+
+    raw_bytes = log_path.read_bytes()
+    assert b"\r" not in raw_bytes
+    log_text = raw_bytes.decode("utf-8")
+    assert "STALE PREVIOUS SESSION" not in log_text
+    assert "=== ai-run session " in log_text
+    assert "=== Step 1/1: Step 1: edit `a.py` ===" in log_text
+    assert "INITIAL CONTEXT LINE\nSECRET_FREE_MARKER" in log_text
+    assert "REQUEST RESPONSE BODY" in log_text
+    assert "pytest failure details" in log_text
+    assert "OUTCOME: REQUEST[SIG:a.py]" in log_text
+    assert "OUTCOME: PATCH -> verify FAIL" in log_text
+    assert "OUTCOME: PATCH -> verify PASS" in log_text
+    assert "stop_reason=completed" in log_text
+
+    events, corrupt = load_telemetry_events(tmp_path)
+    assert corrupt == 0
+    assert len(events) == 1
+    ev = events[0]
+    assert ev["event"] == "run"
+    assert ev["rc"] == 0
+    assert ev["status"] == "ok"
+    assert ev["backend"] == "openai"
+    assert ev["model"] == "gpt-4o-mini"
+    assert ev["steps_completed"] == 1
+    assert ev["turns"] == 3
+    assert ev["verify_fails"] == 1
+    assert ev["input_tokens"] == 360
+    assert ev["output_tokens"] == 90
+    assert ev["thought_tokens"] == 10
+    assert ev["tokens_estimated"] is True
+    assert ev["duration_ms"] == 1000
+    assert ev["stop_reason"] == "completed"
+
+    raw_telemetry = (tmp_path / TELEMETRY_FILE_REL).read_text(encoding="utf-8")
+    assert "INITIAL CONTEXT LINE" not in raw_telemetry
+    assert "REQUEST RESPONSE BODY" not in raw_telemetry
+    assert "pytest failure details" not in raw_telemetry
+
+    summary = summarize_telemetry(events, corrupt_lines=corrupt)
+    assert summary.run_count == 1
+    assert summary.run_ok == 1
+    assert summary.run_failed == 0
+    assert summary.corrupt_lines == 0
+
+
+def test_run_verbose_echoes_full_dialog_to_stdout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_task(tmp_path, "# Plan\n- [ ] Step 1: edit `a.py`\n")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key-12345678901234567890")
+    monkeypatch.setattr(run_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(run_mod, "load_config", lambda _root: _make_cfg(verify=False))
+    monkeypatch.setattr(
+        run_mod,
+        "_run_ctx_command",
+        lambda _root, *, allow_secrets: (0, "VERBOSE_PROMPT_TEXT"),
+    )
+    monkeypatch.setattr(
+        run_mod,
+        "execute_request_text",
+        lambda *_a, **_k: (0, "VERBOSE_REQUEST_REPLY"),
+    )
+
+    results = [
+        _turn_result(_request_block("READ: a.py"), input_tokens=10, output_tokens=5),
+        _turn_result(_patch_block("a.py", "x = 1", "x = 2"), input_tokens=20, output_tokens=10),
+    ]
+    monkeypatch.setattr(
+        run_mod,
+        "send_chat_turn_result",
+        lambda *_a, **_k: results.pop(0),
+    )
+
+    assert run_mod.main(["-v"]) == 0
+    out = capsys.readouterr().out
+    assert "=== ai-run session " in out
+    assert "VERBOSE_PROMPT_TEXT" in out
+    assert "VERBOSE_REQUEST_REPLY" in out
+    assert "READ: a.py" in out
+    assert "x = 2" in out
+    assert "REQUEST[READ:a.py]" in out
+    assert "PATCH" in out
+
+
+def test_run_last_run_log_best_effort_on_symlink_outside_and_oserror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside.log"
+    outside.write_text("KEEP ME\n", encoding="utf-8")
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key-12345678901234567890")
+    monkeypatch.setattr(run_mod, "find_repo_root", lambda require_git=True: repo)
+    monkeypatch.setattr(run_mod, "load_config", lambda _root: _make_cfg(verify=False))
+    monkeypatch.setattr(
+        run_mod,
+        "_run_ctx_command",
+        lambda _root, *, allow_secrets: (0, "safe prompt"),
+    )
+
+    # 1. Symlink .ai/last-run.log pointing outside repo must not be written to
+    _write_task(repo, "# Plan\n- [ ] Step 1: edit `a.py`\n")
+    (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+    link_path = repo / run_mod.LAST_RUN_LOG_REL
+    try:
+        link_path.symlink_to(outside)
+    except OSError:
+        symlink_supported = False
+    else:
+        symlink_supported = True
+
+    monkeypatch.setattr(
+        run_mod,
+        "send_chat_turn_result",
+        lambda *_a, **_k: _turn_result(_patch_block("a.py", "x = 1", "x = 2")),
+    )
+    if symlink_supported:
+        assert run_mod.main([]) == 0
+        assert outside.read_text(encoding="utf-8") == "KEEP ME\n"
+        assert "запись лога отключена" in capsys.readouterr().err
+        link_path.unlink()
+
+    # 2. safe_resolve_repo_path returning None (outside path) disables log without crashing
+    _write_task(repo, "# Plan\n- [ ] Step 1: edit `a.py`\n")
+    (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setattr(run_mod, "safe_resolve_repo_path", lambda *_a, **_k: None)
+    assert run_mod.main([]) == 0
+    assert "запись лога отключена" in capsys.readouterr().err
+
+    # 3. Directory at .ai/last-run.log triggers best-effort warning without crashing
+    monkeypatch.undo()
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key-12345678901234567890")
+    monkeypatch.setattr(run_mod, "find_repo_root", lambda require_git=True: repo)
+    monkeypatch.setattr(run_mod, "load_config", lambda _root: _make_cfg(verify=False))
+    monkeypatch.setattr(
+        run_mod,
+        "_run_ctx_command",
+        lambda _root, *, allow_secrets: (0, "safe prompt"),
+    )
+    monkeypatch.setattr(
+        run_mod,
+        "send_chat_turn_result",
+        lambda *_a, **_k: _turn_result(_patch_block("a.py", "x = 1", "x = 2")),
+    )
+    _write_task(repo, "# Plan\n- [ ] Step 1: edit `a.py`\n")
+    (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+    link_path.mkdir(parents=True, exist_ok=True)
+    assert run_mod.main([]) == 0
+    assert "директорией" in capsys.readouterr().err
+
+
+def test_run_dry_run_skips_log_and_telemetry_and_abort_records_stop_reason(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_task(tmp_path, "# Plan\n- [ ] Step 1: edit `a.py`\n")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key-12345678901234567890")
+    monkeypatch.setattr(run_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(run_mod, "load_config", lambda _root: _make_cfg(verify=False))
+    monkeypatch.setattr(
+        run_mod,
+        "_run_ctx_command",
+        lambda _root, *, allow_secrets: (0, "clean context"),
+    )
+
+    assert run_mod.main(["--dry-run"]) == 0
+    assert not (tmp_path / run_mod.LAST_RUN_LOG_REL).exists()
+    assert not (tmp_path / TELEMETRY_FILE_REL).exists()
+
+    def boom(*_a: object, **_k: object) -> LlmTurnResult:
+        raise LlmClientError("timeout")
+
+    monkeypatch.setattr(run_mod, "send_chat_turn_result", boom)
+    assert run_mod.main([]) == 1
+
+    log_text = (tmp_path / run_mod.LAST_RUN_LOG_REL).read_text(encoding="utf-8")
+    assert "ERROR: llm_error" in log_text
+    assert "stop_reason=llm_error" in log_text
+
+    events, corrupt = load_telemetry_events(tmp_path)
+    assert corrupt == 0
+    assert len(events) == 1
+    assert events[0]["event"] == "run"
+    assert events[0]["rc"] == 1
+    assert events[0]["status"] == "fail"
+    assert events[0]["stop_reason"] == "llm_error"
+    assert events[0]["turns"] == 1
+    assert events[0]["steps_completed"] == 0
+
+
+def test_run_verify_fallback_keys_distinguish_different_errors_and_stop_on_repeat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_task(tmp_path, "# Plan\n- [ ] Step 1: edit `a.py`\n")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key-12345678901234567890")
+    monkeypatch.setattr(run_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(run_mod, "load_config", lambda _root: _make_cfg())
+    monkeypatch.setattr(
+        run_mod,
+        "_run_ctx_command",
+        lambda _root, *, allow_secrets: (0, "step 1 prompt"),
+    )
+
+    outcomes = [
+        (1, "\n---\nError A: foo\nmore details"),
+        (1, "Error B: bar"),
+        (1, "   \n==="),
+        (2, ""),
+        (0, ""),
+    ]
+    attempts: list[int] = []
+
+    def fake_verify(
+        root: Path,
+        verify_cmd: str | Sequence[str] | None,
+        *,
+        allow_autofix: bool = True,
+        undo_snapshot: Path | None = None,
+        full_verify: bool = False,
+        verify_attempt: int = 0,
+        prev_fail_counts: dict[str, int] | None = None,
+        out_fail_sig: list[str] | None = None,
+    ) -> tuple[int, bool, str]:
+        attempts.append(verify_attempt)
+        rc, fb = outcomes.pop(0)
+        return rc, rc == 0, fb
+
+    monkeypatch.setattr(run_mod, "run_verify_headless", fake_verify)
+    patches = [_patch_block("a.py", f"x = {i}", f"x = {i + 1}") for i in range(1, 6)]
+    monkeypatch.setattr(
+        run_mod,
+        "send_chat_turn_result",
+        lambda *_a, **_k: _turn_result(patches.pop(0)),
+    )
+
+    assert run_mod.main([]) == 0
+    assert attempts == [1, 2, 3, 4, 5]
+    assert outcomes == []
+
+    # Repeated unrecognized error without out_fail_sig still stops at attempt 2
+    _write_task(tmp_path, "# Plan\n- [ ] Step 1: edit `a.py`\n")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    repeat_outcomes = [
+        (1, "  Unrecognized   boom  \nline 2"),
+        (1, "Unrecognized boom\nline 9"),
+    ]
+    monkeypatch.setattr(
+        run_mod,
+        "run_verify_headless",
+        lambda *_a, **_k: (repeat_outcomes.pop(0)[0], False, "  Unrecognized   boom  "),
+    )
+    repeat_patches = [
+        _patch_block("a.py", "x = 1", "x = 2"),
+        _patch_block("a.py", "x = 2", "x = 3"),
+    ]
+    monkeypatch.setattr(
+        run_mod,
+        "send_chat_turn_result",
+        lambda *_a, **_k: _turn_result(repeat_patches.pop(0)),
+    )
+
+    capsys.readouterr()
+    assert run_mod.main([]) == 1
+    err = capsys.readouterr().err
+    assert "fallback:Unrecognized boom" in err
+    assert "2/2" in err
+    events, _ = load_telemetry_events(tmp_path)
+    assert events[-1]["stop_reason"] == "verify_failed"
+
+
+def test_run_verify_max_attempts_cli_validation_and_total_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as exc_zero:
+        run_mod.build_parser().parse_args(["--max-verify-attempts", "0"])
+    assert exc_zero.value.code == 2
+
+    with pytest.raises(SystemExit) as exc_neg:
+        run_mod.build_parser().parse_args(["--max-verify-attempts", "-2"])
+    assert exc_neg.value.code == 2
+
+    _write_task(tmp_path, "# Plan\n- [ ] Step 1: edit `a.py`\n")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key-12345678901234567890")
+    monkeypatch.setattr(run_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(run_mod, "load_config", lambda _root: _make_cfg())
+    monkeypatch.setattr(
+        run_mod,
+        "_run_ctx_command",
+        lambda _root, *, allow_secrets: (0, "step 1 prompt"),
+    )
+    monkeypatch.setattr(run_mod, "run_git", lambda _root, _args: "M a.py")
+
+    sigs = ["sig1", "sig2", "sig3", "sig4"]
+    attempts: list[int] = []
+
+    def fake_verify(
+        root: Path,
+        verify_cmd: str | Sequence[str] | None,
+        *,
+        allow_autofix: bool = True,
+        undo_snapshot: Path | None = None,
+        full_verify: bool = False,
+        verify_attempt: int = 0,
+        prev_fail_counts: dict[str, int] | None = None,
+        out_fail_sig: list[str] | None = None,
+    ) -> tuple[int, bool, str]:
+        attempts.append(verify_attempt)
+        if out_fail_sig is not None:
+            out_fail_sig.append(sigs.pop(0))
+        return 1, False, f"fail #{verify_attempt}"
+
+    monkeypatch.setattr(run_mod, "run_verify_headless", fake_verify)
+    patches = [_patch_block("a.py", f"x = {i}", f"x = {i + 1}") for i in range(1, 5)]
+    monkeypatch.setattr(
+        run_mod,
+        "send_chat_turn_result",
+        lambda *_a, **_k: _turn_result(patches.pop(0)),
+    )
+
+    assert run_mod.main(["--max-verify-attempts", "3"]) == 1
+    assert attempts == [1, 2, 3]
+    assert len(patches) == 1
+    err = capsys.readouterr().err
+    assert "--max-verify-attempts=3" in err
+    assert "Диагностика остановки:" in err
+    assert "verify_max_attempts" in err
+    assert "sig3" in err
+    assert "Undo-снапшот:" in err
+
+    events, _ = load_telemetry_events(tmp_path)
+    assert events[-1]["stop_reason"] == "verify_max_attempts"
+
+    # Default cap (_MAX_VERIFY_TOTAL_FAILURES_STOP == 5)
+    _write_task(tmp_path, "# Plan\n- [ ] Step 1: edit `a.py`\n")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    sigs[:] = ["s1", "s2", "s3", "s4", "s5", "s6"]
+    attempts.clear()
+    patches[:] = [_patch_block("a.py", f"x = {i}", f"x = {i + 1}") for i in range(1, 7)]
+    assert run_mod.main([]) == 1
+    assert attempts == [1, 2, 3, 4, 5]
+
+
+def test_run_abort_diagnostics_git_status_cap_last_test_log_and_missing_git(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_task(tmp_path, "# Plan\n- [ ] Step 1: edit `a.py`\n- [ ] Step 2: edit `b.py`\n")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key-12345678901234567890")
+    monkeypatch.setattr(run_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(run_mod, "load_config", lambda _root: _make_cfg(verify=False))
+    monkeypatch.setattr(
+        run_mod,
+        "_run_ctx_command",
+        lambda _root, *, allow_secrets: (0, "safe prompt"),
+    )
+    monkeypatch.setattr(run_mod, "execute_request_text", lambda *_a, **_k: (0, "ctx"))
+
+    # 1. With .ai/last-test.log and 12 modified files -> capped to 10 entries
+    last_test_log = tmp_path / ".ai" / "last-test.log"
+    last_test_log.parent.mkdir(parents=True, exist_ok=True)
+    last_test_log.write_text("prev test failure\n", encoding="utf-8")
+
+    many_files = "\n".join(f" M file_{i}.py" for i in range(1, 13))
+    monkeypatch.setattr(run_mod, "run_git", lambda _root, _args: many_files)
+    monkeypatch.setattr(
+        run_mod,
+        "send_chat_turn_result",
+        lambda *_a, **_k: _turn_result(_request_block("SIG: a.py")),
+    )
+
+    assert run_mod.main(["--max-turns", "1"]) == 1
+    err = capsys.readouterr().err
+    assert "Диагностика остановки:" in err
+    assert "Причина: max_turns:" in err
+    assert "git status (12):" in err
+    assert "M file_10.py" in err
+    assert "M file_11.py" not in err
+    assert "... и ещё 2" in err
+    assert ".ai/last-run.log" in err
+    assert ".ai/last-test.log" in err
+    assert ".ai/telemetry.jsonl" in err
+    assert ".ai/current-task.md" in err
+
+    log_text = (tmp_path / run_mod.LAST_RUN_LOG_REL).read_text(encoding="utf-8")
+    assert "Диагностика остановки:" in log_text
+
+    # 2. Without .ai/last-test.log and missing git binary (OSError in real run_git)
+    last_test_log.unlink()
+    monkeypatch.undo()
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key-12345678901234567890")
+    monkeypatch.setattr(run_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(run_mod, "load_config", lambda _root: _make_cfg(verify=False))
+    monkeypatch.setattr(
+        run_mod,
+        "_run_ctx_command",
+        lambda _root, *, allow_secrets: (0, "safe prompt"),
+    )
+
+    def missing_git(*_a: object, **_k: object) -> subprocess.CompletedProcess[str]:
+        raise FileNotFoundError("git not found")
+
+    monkeypatch.setattr(sys.modules["ai_kit.core.git_repo"].subprocess, "run", missing_git)
+
+    def boom_llm(*_a: object, **_k: object) -> LlmTurnResult:
+        raise LlmClientError("network down")
+
+    monkeypatch.setattr(run_mod, "send_chat_turn_result", boom_llm)
+
+    assert run_mod.main([]) == 1
+    err = capsys.readouterr().err
+    assert "Диагностика остановки:" in err
+    assert "Причина: llm_error:" in err
+    assert "чисто или недоступно" in err
+    assert ".ai/last-test.log" not in err
+    assert ".ai/last-run.log" in err
+    assert ".ai/telemetry.jsonl" in err
+    assert ".ai/current-task.md" in err
+
+    # 3. Stop on secrets_blocked also prints diagnostic block
+    monkeypatch.setattr(secrets_mod.shutil, "which", lambda _exe: None)
+    aws_secret = "AKIA" + "0123456789ABCDEF"
+    monkeypatch.setattr(
+        run_mod,
+        "_run_ctx_command",
+        lambda _root, *, allow_secrets: (0, aws_secret),
+    )
+    assert run_mod.main([]) == 2
+    err = capsys.readouterr().err
+    assert "Причина: secrets_blocked:" in err
+    assert "Диагностика остановки:" in err
+
+    # 4. Stop on --max-total-turns prints diagnostic block
+    monkeypatch.setattr(
+        run_mod,
+        "_run_ctx_command",
+        lambda _root, *, allow_secrets: (0, "safe prompt"),
+    )
+    replies = [
+        _patch_block("a.py", "x = 1", "x = 2"),
+    ]
+    monkeypatch.setattr(
+        run_mod,
+        "send_chat_turn_result",
+        lambda *_a, **_k: _turn_result(replies.pop(0)),
+    )
+    assert run_mod.main(["--max-total-turns", "1"]) == 1
+    err = capsys.readouterr().err
+    assert "Причина: max_total_turns:" in err
+    assert "Undo-снапшот:" in err

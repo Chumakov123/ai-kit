@@ -12,11 +12,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import TracebackType
 from typing import Protocol, Self
 
+from ai_kit.core.cli_io import estimate_tokens
 from ai_kit.core.config import RunConfig
 from ai_kit.core.contracts import normalize_newlines
 
@@ -50,6 +51,22 @@ _MAX_RETRY_DELAY_SEC = 30.0
 class ChatMessage:
     role: str
     content: str
+
+
+@dataclass(frozen=True, slots=True)
+class LlmUsage:
+    input_tokens: int = 0
+    output_tokens: int = 0
+    thought_tokens: int = 0
+    estimated: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class LlmTurnResult:
+    text: str
+    usage: LlmUsage
+    finish_reason: str = ""
+    duration_ms: int = 0
 
 
 class LlmClientError(RuntimeError):
@@ -259,7 +276,149 @@ def _extract_text_parts(raw: object) -> str:
     return "".join(chunks)
 
 
-def _parse_openai_response(data: dict[str, object]) -> str:
+def _non_negative_int(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _extract_nested_int(mapping: object, key: str) -> int | None:
+    if not isinstance(mapping, dict):
+        return None
+    return _non_negative_int(mapping.get(key))
+
+
+def _extract_finish_reason(raw: object) -> str:
+    if not isinstance(raw, str):
+        return ""
+    return raw.strip()
+
+
+def _estimate_messages_tokens(messages: Sequence[ChatMessage]) -> int:
+    return sum(estimate_tokens(normalize_newlines(msg.content)) for msg in messages)
+
+
+def _finalize_usage(
+    *,
+    raw_input: int | None,
+    raw_output: int | None,
+    raw_thought: int | None,
+    messages: Sequence[ChatMessage],
+    output_text: str,
+) -> LlmUsage:
+    estimated = False
+    if raw_input is None:
+        input_tokens = _estimate_messages_tokens(messages)
+        estimated = True
+    else:
+        input_tokens = raw_input
+
+    thought_tokens = raw_thought if raw_thought is not None else 0
+    if raw_output is None:
+        output_tokens = estimate_tokens(output_text) + thought_tokens
+        estimated = True
+    else:
+        output_tokens = raw_output
+
+    return LlmUsage(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        thought_tokens=thought_tokens,
+        estimated=estimated,
+    )
+
+
+def _parse_openai_usage(
+    data: dict[str, object],
+    messages: Sequence[ChatMessage],
+    output_text: str,
+) -> LlmUsage:
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        return _finalize_usage(
+            raw_input=None,
+            raw_output=None,
+            raw_thought=None,
+            messages=messages,
+            output_text=output_text,
+        )
+    raw_input = _non_negative_int(usage.get("prompt_tokens"))
+    raw_output = _non_negative_int(usage.get("completion_tokens"))
+    raw_thought = _extract_nested_int(usage.get("completion_tokens_details"), "reasoning_tokens")
+    if raw_thought is None:
+        raw_thought = _extract_nested_int(usage.get("output_tokens_details"), "reasoning_tokens")
+    return _finalize_usage(
+        raw_input=raw_input,
+        raw_output=raw_output,
+        raw_thought=raw_thought,
+        messages=messages,
+        output_text=output_text,
+    )
+
+
+def _parse_gemini_usage(
+    data: dict[str, object],
+    messages: Sequence[ChatMessage],
+    output_text: str,
+) -> LlmUsage:
+    usage = data.get("usageMetadata")
+    if not isinstance(usage, dict):
+        return _finalize_usage(
+            raw_input=None,
+            raw_output=None,
+            raw_thought=None,
+            messages=messages,
+            output_text=output_text,
+        )
+    raw_input = _non_negative_int(usage.get("promptTokenCount"))
+    candidates_tokens = _non_negative_int(usage.get("candidatesTokenCount"))
+    raw_thought = _non_negative_int(usage.get("thoughtsTokenCount"))
+    raw_output = None if candidates_tokens is None else candidates_tokens + (raw_thought or 0)
+    return _finalize_usage(
+        raw_input=raw_input,
+        raw_output=raw_output,
+        raw_thought=raw_thought,
+        messages=messages,
+        output_text=output_text,
+    )
+
+
+def _parse_anthropic_usage(
+    data: dict[str, object],
+    messages: Sequence[ChatMessage],
+    output_text: str,
+) -> LlmUsage:
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        return _finalize_usage(
+            raw_input=None,
+            raw_output=None,
+            raw_thought=None,
+            messages=messages,
+            output_text=output_text,
+        )
+    base_input = _non_negative_int(usage.get("input_tokens"))
+    if base_input is None:
+        raw_input: int | None = None
+    else:
+        cache_create = _non_negative_int(usage.get("cache_creation_input_tokens")) or 0
+        cache_read = _non_negative_int(usage.get("cache_read_input_tokens")) or 0
+        raw_input = base_input + cache_create + cache_read
+    raw_output = _non_negative_int(usage.get("output_tokens"))
+    raw_thought = _extract_nested_int(usage.get("output_tokens_details"), "thinking_tokens")
+    return _finalize_usage(
+        raw_input=raw_input,
+        raw_output=raw_output,
+        raw_thought=raw_thought,
+        messages=messages,
+        output_text=output_text,
+    )
+
+
+def _parse_openai_response(
+    data: dict[str, object],
+    messages: Sequence[ChatMessage] = (),
+) -> LlmTurnResult:
     choices = data.get("choices")
     if not isinstance(choices, list) or not choices:
         raise LlmClientError("Пустой ответ от OpenAI API (отсутствуют choices)")
@@ -272,10 +431,16 @@ def _parse_openai_response(data: dict[str, object]) -> str:
     text = _extract_text_parts(message.get("content"))
     if not text.strip():
         raise LlmClientError("Пустой текст ответа от OpenAI API")
-    return normalize_newlines(text)
+    normalized_text = normalize_newlines(text)
+    finish_reason = _extract_finish_reason(first.get("finish_reason"))
+    usage = _parse_openai_usage(data, messages, normalized_text)
+    return LlmTurnResult(text=normalized_text, usage=usage, finish_reason=finish_reason)
 
 
-def _parse_gemini_response(data: dict[str, object]) -> str:
+def _parse_gemini_response(
+    data: dict[str, object],
+    messages: Sequence[ChatMessage] = (),
+) -> LlmTurnResult:
     candidates = data.get("candidates")
     if not isinstance(candidates, list) or not candidates:
         raise LlmClientError("Пустой ответ от Gemini API (отсутствуют candidates)")
@@ -288,10 +453,16 @@ def _parse_gemini_response(data: dict[str, object]) -> str:
     text = _extract_text_parts(content.get("parts"))
     if not text.strip():
         raise LlmClientError("Пустой текст ответа от Gemini API")
-    return normalize_newlines(text)
+    normalized_text = normalize_newlines(text)
+    finish_reason = _extract_finish_reason(first.get("finishReason"))
+    usage = _parse_gemini_usage(data, messages, normalized_text)
+    return LlmTurnResult(text=normalized_text, usage=usage, finish_reason=finish_reason)
 
 
-def _parse_anthropic_response(data: dict[str, object]) -> str:
+def _parse_anthropic_response(
+    data: dict[str, object],
+    messages: Sequence[ChatMessage] = (),
+) -> LlmTurnResult:
     content = data.get("content")
     if not isinstance(content, list) or not content:
         raise LlmClientError("Пустой ответ от Anthropic API (отсутствует content)")
@@ -308,7 +479,10 @@ def _parse_anthropic_response(data: dict[str, object]) -> str:
     combined = "\n".join(chunks) if len(chunks) > 1 else "".join(chunks)
     if not combined.strip():
         raise LlmClientError("Пустой текст ответа от Anthropic API")
-    return normalize_newlines(combined)
+    normalized_text = normalize_newlines(combined)
+    finish_reason = _extract_finish_reason(data.get("stop_reason"))
+    usage = _parse_anthropic_usage(data, messages, normalized_text)
+    return LlmTurnResult(text=normalized_text, usage=usage, finish_reason=finish_reason)
 
 
 def _close_http_error(exc: urllib.error.HTTPError) -> None:
@@ -443,7 +617,7 @@ def _send_http_turn(
     *,
     max_retries: int = _DEFAULT_HTTP_RETRIES,
     sleep_fn: Callable[[float], None] = time.sleep,
-) -> str:
+) -> LlmTurnResult:
     model = cfg.model.strip()
     url = _build_http_url(backend, cfg.base_url, model)
     api_key = _resolve_api_key(backend, cfg.api_key_env, env)
@@ -459,7 +633,7 @@ def _send_http_turn(
             max_retries=max_retries,
             sleep_fn=sleep_fn,
         )
-        return _parse_openai_response(data)
+        return _parse_openai_response(data, messages)
     if backend == "gemini":
         headers, payload = _build_gemini_request(api_key, messages)
         data = _perform_http_post(
@@ -471,7 +645,7 @@ def _send_http_turn(
             max_retries=max_retries,
             sleep_fn=sleep_fn,
         )
-        return _parse_gemini_response(data)
+        return _parse_gemini_response(data, messages)
 
     headers, payload = _build_anthropic_request(model, api_key, messages)
     data = _perform_http_post(
@@ -483,7 +657,7 @@ def _send_http_turn(
         max_retries=max_retries,
         sleep_fn=sleep_fn,
     )
-    return _parse_anthropic_response(data)
+    return _parse_anthropic_response(data, messages)
 
 
 def _format_cli_prompt(messages: list[ChatMessage]) -> str:
@@ -503,7 +677,7 @@ def _send_cli_turn(
     cwd: Path | None,
     run_fn: Callable[..., subprocess.CompletedProcess[str]],
     which_fn: Callable[[str], str | None] = shutil.which,
-) -> str:
+) -> LlmTurnResult:
     parts = _parse_cli_command(cfg.cli_cmd)
     resolved_exe = which_fn(parts[0])
     if resolved_exe:
@@ -554,7 +728,51 @@ def _send_cli_turn(
     output = normalize_newlines(res.stdout or "")
     if not output.strip():
         raise LlmClientError("Пустой вывод от CLI-раннера")
-    return output
+    usage = LlmUsage(
+        input_tokens=estimate_tokens(prompt),
+        output_tokens=estimate_tokens(output),
+        thought_tokens=0,
+        estimated=True,
+    )
+    return LlmTurnResult(text=output, usage=usage, finish_reason="")
+
+
+def _elapsed_ms(started: float) -> int:
+    return max(0, int((time.monotonic() - started) * 1000))
+
+
+def send_chat_turn_result(
+    cfg: RunConfig,
+    messages: Sequence[ChatMessage],
+    *,
+    cwd: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    urlopen_fn: Callable[..., _HttpResponse] = urllib.request.urlopen,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    which_fn: Callable[[str], str | None] = shutil.which,
+    max_retries: int = _DEFAULT_HTTP_RETRIES,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> LlmTurnResult:
+    active_env = os.environ if env is None else env
+    validate_backend_config(cfg, env=active_env, check_cli_binary=False)
+    normalized = _normalize_messages(messages)
+    backend = _normalize_backend(cfg.backend)
+    started = time.monotonic()
+    if backend == "cli":
+        result = _send_cli_turn(cfg, normalized, cwd=cwd, run_fn=run_fn, which_fn=which_fn)
+    elif backend in _HTTP_BACKENDS:
+        result = _send_http_turn(
+            backend,
+            cfg,
+            normalized,
+            active_env,
+            urlopen_fn,
+            max_retries=max_retries,
+            sleep_fn=sleep_fn,
+        )
+    else:
+        raise LlmClientError(f"Неподдерживаемый бэкенд: {cfg.backend!r}")
+    return replace(result, duration_ms=_elapsed_ms(started))
 
 
 def send_chat_turn(
@@ -569,20 +787,14 @@ def send_chat_turn(
     max_retries: int = _DEFAULT_HTTP_RETRIES,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> str:
-    active_env = os.environ if env is None else env
-    validate_backend_config(cfg, env=active_env, check_cli_binary=False)
-    normalized = _normalize_messages(messages)
-    backend = _normalize_backend(cfg.backend)
-    if backend == "cli":
-        return _send_cli_turn(cfg, normalized, cwd=cwd, run_fn=run_fn, which_fn=which_fn)
-    if backend in _HTTP_BACKENDS:
-        return _send_http_turn(
-            backend,
-            cfg,
-            normalized,
-            active_env,
-            urlopen_fn,
-            max_retries=max_retries,
-            sleep_fn=sleep_fn,
-        )
-    raise LlmClientError(f"Неподдерживаемый бэкенд: {cfg.backend!r}")
+    return send_chat_turn_result(
+        cfg,
+        messages,
+        cwd=cwd,
+        env=env,
+        urlopen_fn=urlopen_fn,
+        run_fn=run_fn,
+        which_fn=which_fn,
+        max_retries=max_retries,
+        sleep_fn=sleep_fn,
+    ).text

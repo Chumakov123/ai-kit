@@ -20,6 +20,7 @@ from ai_kit.core.telemetry import (
     record_ctx_event,
     record_patch_event,
     record_request_event,
+    record_run_event,
     record_verify_event,
     summarize_telemetry,
 )
@@ -122,6 +123,76 @@ def test_record_all_event_types(tmp_path: Path) -> None:
     assert verify_ev["tool"] == "pytest+ruff"
     assert verify_ev["status"] == "ok"
     assert verify_ev["duration_ms"] == 310
+
+
+def test_record_run_event(tmp_path: Path) -> None:
+    assert record_run_event(
+        tmp_path,
+        rc=0,
+        backend="openai",
+        model="gpt-5",
+        steps_completed=2,
+        turns=5,
+        verify_fails=1,
+        input_tokens=12000,
+        output_tokens=1500,
+        thought_tokens=300,
+        tokens_estimated=False,
+        duration_ms=4200,
+        stop_reason="completed",
+        extra={"ts": "bad", "event": "spoof", "tag": "ok"},
+    )
+    assert record_run_event(tmp_path, rc=1, stop_reason="verify_limit")
+
+    events, corrupt = load_telemetry_events(tmp_path)
+    assert corrupt == 0
+    assert [ev["event"] for ev in events] == ["run", "run"]
+
+    first, second = events
+    assert first["rc"] == 0
+    assert first["status"] == "ok"
+    assert first["backend"] == "openai"
+    assert first["model"] == "gpt-5"
+    assert first["steps_completed"] == 2
+    assert first["turns"] == 5
+    assert first["verify_fails"] == 1
+    assert first["input_tokens"] == 12000
+    assert first["output_tokens"] == 1500
+    assert first["thought_tokens"] == 300
+    assert first["tokens_estimated"] is False
+    assert first["duration_ms"] == 4200
+    assert first["stop_reason"] == "completed"
+    assert first["tag"] == "ok"
+
+    assert second["rc"] == 1
+    assert second["status"] == "fail"
+    assert second["stop_reason"] == "verify_limit"
+    assert "duration_ms" not in second
+
+
+def test_load_telemetry_events_validates_run_schema(tmp_path: Path) -> None:
+    tel_path = tmp_path / TELEMETRY_FILE_REL
+    tel_path.parent.mkdir(parents=True)
+    lines = [
+        (
+            '{"ts":"2026-01-01T00:00:00Z","event":"run","rc":0,"status":"ok",'
+            '"backend":"anthropic","model":"claude","steps_completed":1,"turns":2,'
+            '"verify_fails":0,"input_tokens":100,"output_tokens":50,"thought_tokens":10,'
+            '"tokens_estimated":true,"duration_ms":900,"stop_reason":"done"}'
+        ),
+        '{"ts":"2026-01-01T00:00:01Z","event":"run","rc":true}',
+        '{"ts":"2026-01-01T00:00:02Z","event":"run","rc":0,"steps_completed":-1}',
+        '{"ts":"2026-01-01T00:00:03Z","event":"run","rc":0,"input_tokens":"bad"}',
+        '{"ts":"2026-01-01T00:00:04Z","event":"run","rc":0,"tokens_estimated":"yes"}',
+        '{"ts":"2026-01-01T00:00:05Z","event":"run","rc":0,"duration_ms":-5}',
+        '{"ts":"2026-01-01T00:00:06Z","event":"run","rc":0,"stop_reason":123}',
+    ]
+    tel_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    events, corrupt = load_telemetry_events(tmp_path)
+    assert len(events) == 1
+    assert events[0]["event"] == "run"
+    assert corrupt == 6
 
 
 def test_rotation_keeps_single_archive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -425,6 +496,67 @@ def test_summarize_and_format_telemetry_full() -> None:
     assert "причины отказа: search_miss=2, security=2" in rendered
     assert "tier1: 2 (66.7%) | tier2: 1 (33.3%) | skip: 1 | custom: 1 | эскалаций: 1" in rendered
     assert "duration_ms (avg): tier1=150 ms, tier2=1000 ms, custom=400 ms" in rendered
+    assert "- RUN:" not in rendered
+
+
+def test_summarize_and_format_telemetry_with_run_events() -> None:
+    events: list[dict[str, object]] = [
+        {
+            "ts": "2026-01-01T00:00:00Z",
+            "event": "run",
+            "rc": 0,
+            "steps_completed": 2,
+            "turns": 4,
+            "verify_fails": 1,
+            "input_tokens": 1000,
+            "output_tokens": 200,
+            "thought_tokens": 50,
+            "tokens_estimated": False,
+            "duration_ms": 1000,
+        },
+        {
+            "ts": "2026-01-01T00:05:00Z",
+            "event": "run",
+            "rc": 1,
+            "steps_completed": 1,
+            "turns": 3,
+            "verify_fails": 2,
+            "input_tokens": 500,
+            "output_tokens": 100,
+            "thought_tokens": 0,
+            "tokens_estimated": True,
+            "duration_ms": 3000,
+        },
+        # Invalid field types passed directly must be ignored safely
+        {
+            "ts": "2026-01-01T00:10:00Z",
+            "event": "run",
+            "rc": True,
+            "steps_completed": -1,
+            "input_tokens": "oops",
+            "tokens_estimated": "yes",
+            "duration_ms": -10,
+        },
+    ]
+
+    summary = summarize_telemetry(events)
+    assert summary.total_events == 3
+    assert summary.corrupt_lines == 0
+    assert summary.run_count == 3
+    assert summary.run_ok == 1
+    assert summary.run_failed == 1
+    assert summary.run_steps_completed == 3
+    assert summary.run_turns == 7
+    assert summary.run_verify_fails == 3
+    assert summary.run_input_tokens == 1500
+    assert summary.run_output_tokens == 300
+    assert summary.run_thought_tokens == 50
+    assert summary.run_tokens_estimated == 1
+    assert summary.run_avg_duration_ms == 2000.0
+
+    rendered = format_telemetry_stats(summary)
+    assert "- RUN: 3 | ok: 1 | failed: 1 | steps: 3 | turns: 7 | verify_fails: 3" in rendered
+    assert "tokens: in=1500, out=300, thought=50, est=1 | duration_ms (avg): 2000 ms" in rendered
 
 
 def test_apply_stats_missing_file_returns_zero(

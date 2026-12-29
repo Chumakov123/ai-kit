@@ -12,11 +12,15 @@ from typing import Self
 
 import pytest
 
+from ai_kit.core.cli_io import estimate_tokens
 from ai_kit.core.config import RunConfig
 from ai_kit.core.llm_client import (
     ChatMessage,
     LlmClientError,
+    LlmTurnResult,
+    LlmUsage,
     send_chat_turn,
+    send_chat_turn_result,
     validate_backend_config,
 )
 
@@ -525,3 +529,323 @@ def test_send_chat_turn_http_retry_after_and_non_retryable() -> None:
         )
     assert calls_403 == 1
     assert sleeps == []
+
+
+def test_send_chat_turn_result_openai_usage_and_finish_reason() -> None:
+    def fake_primary(_req: urllib.request.Request, *, timeout: float) -> _FakeHttpResponse:
+        payload = {
+            "choices": [
+                {
+                    "message": {"content": "line1\r\nline2"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 120,
+                "completion_tokens": 80,
+                "completion_tokens_details": {"reasoning_tokens": 30},
+            },
+        }
+        return _FakeHttpResponse(json.dumps(payload).encode("utf-8"))
+
+    cfg = RunConfig(backend="openai", model="o3-mini")
+    result = send_chat_turn_result(
+        cfg,
+        [ChatMessage(role="user", content="solve\r\nthis")],
+        env={"OPENAI_API_KEY": "sk"},
+        urlopen_fn=fake_primary,
+    )
+    assert isinstance(result, LlmTurnResult)
+    assert result.text == "line1\nline2"
+    assert result.finish_reason == "stop"
+    assert result.duration_ms >= 0
+    assert result.usage == LlmUsage(
+        input_tokens=120,
+        output_tokens=80,
+        thought_tokens=30,
+        estimated=False,
+    )
+
+    def fake_fallback(_req: urllib.request.Request, *, timeout: float) -> _FakeHttpResponse:
+        payload = {
+            "choices": [
+                {
+                    "message": {"content": "partial"},
+                    "finish_reason": "length",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 50,
+                "completion_tokens": 40,
+                "completion_tokens_details": {"reasoning_tokens": True},
+                "output_tokens_details": {"reasoning_tokens": 12},
+            },
+        }
+        return _FakeHttpResponse(json.dumps(payload).encode("utf-8"))
+
+    fallback_result = send_chat_turn_result(
+        cfg,
+        [ChatMessage(role="user", content="go")],
+        env={"OPENAI_API_KEY": "sk"},
+        urlopen_fn=fake_fallback,
+    )
+    assert fallback_result.finish_reason == "length"
+    assert fallback_result.usage == LlmUsage(
+        input_tokens=50,
+        output_tokens=40,
+        thought_tokens=12,
+        estimated=False,
+    )
+
+
+def test_send_chat_turn_result_gemini_usage_and_finish_reason() -> None:
+    def fake_with_thoughts(_req: urllib.request.Request, *, timeout: float) -> _FakeHttpResponse:
+        payload = {
+            "candidates": [
+                {
+                    "content": {"parts": [{"text": "answer\r\nhere"}]},
+                    "finishReason": "MAX_TOKENS",
+                }
+            ],
+            "usageMetadata": {
+                "promptTokenCount": 90,
+                "candidatesTokenCount": 40,
+                "thoughtsTokenCount": 60,
+            },
+        }
+        return _FakeHttpResponse(json.dumps(payload).encode("utf-8"))
+
+    cfg = RunConfig(backend="gemini", model="gemini-2.5-flash")
+    result = send_chat_turn_result(
+        cfg,
+        [ChatMessage(role="user", content="hi")],
+        env={"GEMINI_API_KEY": "gem"},
+        urlopen_fn=fake_with_thoughts,
+    )
+    assert result.text == "answer\nhere"
+    assert result.finish_reason == "MAX_TOKENS"
+    assert result.duration_ms >= 0
+    assert result.usage == LlmUsage(
+        input_tokens=90,
+        output_tokens=100,
+        thought_tokens=60,
+        estimated=False,
+    )
+
+    def fake_bad_thoughts(_req: urllib.request.Request, *, timeout: float) -> _FakeHttpResponse:
+        payload = {
+            "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {
+                "promptTokenCount": 20,
+                "candidatesTokenCount": 10,
+                "thoughtsTokenCount": -5,
+            },
+        }
+        return _FakeHttpResponse(json.dumps(payload).encode("utf-8"))
+
+    bad_thoughts = send_chat_turn_result(
+        cfg,
+        [ChatMessage(role="user", content="hi")],
+        env={"GEMINI_API_KEY": "gem"},
+        urlopen_fn=fake_bad_thoughts,
+    )
+    assert bad_thoughts.usage == LlmUsage(
+        input_tokens=20,
+        output_tokens=10,
+        thought_tokens=0,
+        estimated=False,
+    )
+
+
+def test_send_chat_turn_result_anthropic_usage_cache_and_finish_reason() -> None:
+    def fake_cached(_req: urllib.request.Request, *, timeout: float) -> _FakeHttpResponse:
+        payload = {
+            "content": [{"type": "text", "text": "done\r\nnow"}],
+            "stop_reason": "max_tokens",
+            "usage": {
+                "input_tokens": 100,
+                "cache_creation_input_tokens": 200,
+                "cache_read_input_tokens": 300,
+                "output_tokens": 50,
+                "output_tokens_details": {"thinking_tokens": 15},
+            },
+        }
+        return _FakeHttpResponse(json.dumps(payload).encode("utf-8"))
+
+    cfg = RunConfig(backend="anthropic", model="claude-3-7-sonnet")
+    result = send_chat_turn_result(
+        cfg,
+        [ChatMessage(role="user", content="hi")],
+        env={"ANTHROPIC_API_KEY": "ant"},
+        urlopen_fn=fake_cached,
+    )
+    assert result.text == "done\nnow"
+    assert result.finish_reason == "max_tokens"
+    assert result.duration_ms >= 0
+    assert result.usage == LlmUsage(
+        input_tokens=600,
+        output_tokens=50,
+        thought_tokens=15,
+        estimated=False,
+    )
+
+    def fake_zero_base_and_bad_cache(
+        _req: urllib.request.Request, *, timeout: float
+    ) -> _FakeHttpResponse:
+        payload = {
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 0,
+                "cache_creation_input_tokens": True,
+                "cache_read_input_tokens": 250,
+                "output_tokens": 10,
+                "output_tokens_details": {"thinking_tokens": -3},
+            },
+        }
+        return _FakeHttpResponse(json.dumps(payload).encode("utf-8"))
+
+    zero_base = send_chat_turn_result(
+        cfg,
+        [ChatMessage(role="user", content="hi")],
+        env={"ANTHROPIC_API_KEY": "ant"},
+        urlopen_fn=fake_zero_base_and_bad_cache,
+    )
+    assert zero_base.finish_reason == "end_turn"
+    assert zero_base.usage == LlmUsage(
+        input_tokens=250,
+        output_tokens=10,
+        thought_tokens=0,
+        estimated=False,
+    )
+
+
+def test_send_chat_turn_result_partial_and_invalid_usage_fallback() -> None:
+    prompt_text = "123456\r\n789"
+    expected_in = estimate_tokens("123456\n789")
+    reply_text = "abcdef\r\nghi"
+    expected_out = estimate_tokens("abcdef\nghi")
+
+    def fake_missing_usage(_req: urllib.request.Request, *, timeout: float) -> _FakeHttpResponse:
+        payload = {
+            "choices": [{"message": {"content": reply_text}, "finish_reason": None}],
+        }
+        return _FakeHttpResponse(json.dumps(payload).encode("utf-8"))
+
+    cfg = RunConfig(backend="openai", model="gpt-4o")
+    res_missing = send_chat_turn_result(
+        cfg,
+        [ChatMessage(role="user", content=prompt_text)],
+        env={"OPENAI_API_KEY": "sk"},
+        urlopen_fn=fake_missing_usage,
+    )
+    assert res_missing.finish_reason == ""
+    assert res_missing.usage == LlmUsage(
+        input_tokens=expected_in,
+        output_tokens=expected_out,
+        thought_tokens=0,
+        estimated=True,
+    )
+
+    def fake_partial_bad(_req: urllib.request.Request, *, timeout: float) -> _FakeHttpResponse:
+        payload = {
+            "choices": [{"message": {"content": reply_text}, "finish_reason": "refusal"}],
+            "usage": {
+                "prompt_tokens": 77,
+                "completion_tokens": False,
+            },
+        }
+        return _FakeHttpResponse(json.dumps(payload).encode("utf-8"))
+
+    res_partial = send_chat_turn_result(
+        cfg,
+        [ChatMessage(role="user", content=prompt_text)],
+        env={"OPENAI_API_KEY": "sk"},
+        urlopen_fn=fake_partial_bad,
+    )
+    assert res_partial.finish_reason == "refusal"
+    assert res_partial.usage == LlmUsage(
+        input_tokens=77,
+        output_tokens=expected_out,
+        thought_tokens=0,
+        estimated=True,
+    )
+
+    def fake_bad_input(_req: urllib.request.Request, *, timeout: float) -> _FakeHttpResponse:
+        payload = {
+            "content": [{"type": "text", "text": "ok"}],
+            "usage": {
+                "input_tokens": -10,
+                "cache_read_input_tokens": 100,
+                "output_tokens": 22,
+            },
+        }
+        return _FakeHttpResponse(json.dumps(payload).encode("utf-8"))
+
+    res_bad_in = send_chat_turn_result(
+        RunConfig(backend="anthropic", model="claude"),
+        [
+            ChatMessage(role="system", content=""),
+            ChatMessage(role="user", content=""),
+        ],
+        env={"ANTHROPIC_API_KEY": "ant"},
+        urlopen_fn=fake_bad_input,
+    )
+    assert res_bad_in.usage == LlmUsage(
+        input_tokens=0,
+        output_tokens=22,
+        thought_tokens=0,
+        estimated=True,
+    )
+
+    def fake_gemini_missing_candidates(
+        _req: urllib.request.Request, *, timeout: float
+    ) -> _FakeHttpResponse:
+        payload = {
+            "candidates": [{"content": {"parts": [{"text": reply_text}]}}],
+            "usageMetadata": {
+                "promptTokenCount": "invalid",
+                "candidatesTokenCount": 12.5,
+                "thoughtsTokenCount": 20,
+            },
+        }
+        return _FakeHttpResponse(json.dumps(payload).encode("utf-8"))
+
+    res_gem = send_chat_turn_result(
+        RunConfig(backend="gemini", model="gemini-2.5-flash"),
+        [ChatMessage(role="user", content=prompt_text)],
+        env={"GEMINI_API_KEY": "gem"},
+        urlopen_fn=fake_gemini_missing_candidates,
+    )
+    assert res_gem.finish_reason == ""
+    assert res_gem.usage == LlmUsage(
+        input_tokens=expected_in,
+        output_tokens=expected_out + 20,
+        thought_tokens=20,
+        estimated=True,
+    )
+
+
+def test_send_chat_turn_result_cli_usage_fallback_and_wrapper() -> None:
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, stdout="output\r\ntext\r", stderr="")
+
+    cfg = RunConfig(backend="cli", cli_cmd="runner")
+    messages = [
+        ChatMessage(role="system", content="rules\r\n1"),
+        ChatMessage(role="user", content="task\r\n2"),
+    ]
+    result = send_chat_turn_result(cfg, messages, run_fn=fake_run)
+    expected_prompt = "### SYSTEM\nrules\n1\n\n### USER\ntask\n2"
+    expected_output = "output\ntext\n"
+
+    assert result.text == expected_output
+    assert result.finish_reason == ""
+    assert result.duration_ms >= 0
+    assert result.usage == LlmUsage(
+        input_tokens=estimate_tokens(expected_prompt),
+        output_tokens=estimate_tokens(expected_output),
+        thought_tokens=0,
+        estimated=True,
+    )
+    assert send_chat_turn(cfg, messages, run_fn=fake_run) == result.text

@@ -5,20 +5,24 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 
+from ai_kit.core.cli_io import estimate_tokens
 from ai_kit.core.config import AiKitConfig, RunConfig, load_config
 from ai_kit.core.contracts import is_patch_payload, is_request_payload, normalize_newlines
-from ai_kit.core.git_repo import find_repo_root
+from ai_kit.core.git_repo import find_repo_root, run_git, safe_resolve_repo_path
 from ai_kit.core.llm_client import (
     ChatMessage,
     LlmClientError,
-    send_chat_turn,
+    LlmTurnResult,
+    send_chat_turn_result,
     validate_backend_config,
 )
 from ai_kit.core.patcher import PatchFailure, apply_patch_text
-from ai_kit.core.request import execute_request_text
+from ai_kit.core.request import RequestOp, execute_request_text, parse_request_ops
 from ai_kit.core.secrets import check_secrets
 from ai_kit.core.task_plan import (
     TASK_FILE_REL,
@@ -27,17 +31,27 @@ from ai_kit.core.task_plan import (
     load_task_plan,
     mark_plan_step_done,
 )
+from ai_kit.core.telemetry import TELEMETRY_FILE_REL, record_run_event
 from ai_kit.core.undo import create_undo_snapshot
+from ai_kit.core.verify_output import LAST_TEST_LOG_REL
 from ai_kit.core.watcher import (
     _patch_touches_task_file,
     format_patch_reject_feedback,
     run_verify_headless,
 )
 
+LAST_RUN_LOG_REL = Path(".ai") / "last-run.log"
 _MAX_VERIFY_FAILURES_STOP = 2
+_MAX_VERIFY_TOTAL_FAILURES_STOP = 5
+_MAX_STATUS_FILES = 10
+_MAX_FALLBACK_SIG_LEN = 120
 _MAX_STDERR_DETAIL = 400
+_MAX_REQUEST_OPS_DISPLAY = 4
+_MAX_OP_ARG_LEN = 32
+_TRUNCATED_FINISH_REASONS = frozenset({"length", "max_tokens"})
+_REFUSAL_FINISH_REASONS = frozenset({"refusal"})
 
-__all__ = ["build_parser", "main"]
+__all__ = ["LAST_RUN_LOG_REL", "build_parser", "main"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +65,115 @@ class _RunOptions:
     force_write: bool
     ignore_sha: bool
     run_diff: bool
+    verbose: bool = False
+    max_verify_attempts: int = _MAX_VERIFY_TOTAL_FAILURES_STOP
+
+
+@dataclass(slots=True)
+class _RunStats:
+    turns: int = 0
+    verify_failures: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    thought_tokens: int = 0
+    has_estimated: bool = False
+    duration_ms: int = 0
+
+    def add_usage(self, result: LlmTurnResult) -> None:
+        self.input_tokens += result.usage.input_tokens
+        self.output_tokens += result.usage.output_tokens
+        self.thought_tokens += result.usage.thought_tokens
+        if result.usage.estimated:
+            self.has_estimated = True
+        self.duration_ms += max(0, result.duration_ms)
+
+    def add_stats(self, other: _RunStats) -> None:
+        self.turns += other.turns
+        self.verify_failures += other.verify_failures
+        self.input_tokens += other.input_tokens
+        self.output_tokens += other.output_tokens
+        self.thought_tokens += other.thought_tokens
+        if other.has_estimated:
+            self.has_estimated = True
+        self.duration_ms += other.duration_ms
+
+
+@dataclass(slots=True)
+class _AbortDiag:
+    reason: str = ""
+    detail: str = ""
+    last_undo_snapshot: Path | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _TurnOutcome:
+    rc: int
+    step_done: bool
+    feedback: str | None
+    verify_fail_count: int
+    label: str
+    verify_failed: bool = False
+    stop_reason: str = ""
+    stop_detail: str = ""
+    undo_snapshot: Path | None = None
+
+
+class _RunLog:
+    def __init__(self, repo_root: Path, *, verbose: bool = False) -> None:
+        self._repo_root = repo_root
+        self._verbose = verbose
+        self._path: Path | None = None
+        self._disabled = False
+        self._warned = False
+
+    def _warn_once(self, message: str) -> None:
+        if not self._warned:
+            self._warned = True
+            print(f"⚠️  {message}", file=sys.stderr)
+
+    def _ensure_trailing_lf(self, text: str) -> str:
+        normalized = normalize_newlines(text)
+        return normalized if normalized.endswith("\n") else f"{normalized}\n"
+
+    def open(self, header: str) -> None:
+        content = self._ensure_trailing_lf(header)
+        if self._verbose:
+            print(content, end="")
+        rel_posix = LAST_RUN_LOG_REL.as_posix()
+        resolved = safe_resolve_repo_path(self._repo_root, rel_posix, reject_symlinks=True)
+        if resolved is None:
+            self._disabled = True
+            self._warn_once(
+                f"Не удалось безопасно открыть {rel_posix} "
+                "(симлинк или путь вне репозитория) — запись лога отключена."
+            )
+            return
+        path, _ = resolved
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.is_dir():
+                self._disabled = True
+                self._warn_once(f"Путь {rel_posix} является директорией — запись лога отключена.")
+                return
+            with path.open("w", encoding="utf-8", newline="\n") as fh:
+                fh.write(content)
+            self._path = path
+        except OSError as exc:
+            self._disabled = True
+            self._warn_once(f"Не удалось записать {rel_posix}: {exc}")
+
+    def write(self, text: str, *, echo: bool = True) -> None:
+        content = self._ensure_trailing_lf(text)
+        if self._verbose and echo:
+            print(content, end="")
+        if self._disabled or self._path is None:
+            return
+        try:
+            with self._path.open("a", encoding="utf-8", newline="\n") as fh:
+                fh.write(content)
+        except OSError as exc:
+            self._disabled = True
+            self._warn_once(f"Не удалось дописать {LAST_RUN_LOG_REL.as_posix()}: {exc}")
 
 
 def _positive_int(raw: str) -> int:
@@ -103,6 +226,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Token budget for REQUEST responses",
     )
     p.add_argument(
+        "--max-verify-attempts",
+        type=_positive_int,
+        default=_MAX_VERIFY_TOTAL_FAILURES_STOP,
+        help=(
+            "Max total verification failures allowed per step before stopping "
+            f"(default: {_MAX_VERIFY_TOTAL_FAILURES_STOP})"
+        ),
+    )
+    p.add_argument(
         "--verify",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -143,6 +275,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--diff",
         action="store_true",
         help="Run `ai-diff -N` at the end of a successful run",
+    )
+    p.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Print detailed dialog transcript to stdout (also saved to .ai/last-run.log)",
     )
     return p
 
@@ -215,6 +353,8 @@ def _build_run_options(args: argparse.Namespace, cfg: AiKitConfig) -> _RunOption
         force_write=bool(args.force_write),
         ignore_sha=bool(args.ignore_sha),
         run_diff=bool(args.diff),
+        verbose=bool(args.verbose),
+        max_verify_attempts=args.max_verify_attempts,
     )
 
 
@@ -291,15 +431,263 @@ def _run_diff_command(repo_root: Path) -> int:
     return res.returncode
 
 
+def _format_duration(duration_ms: int) -> str:
+    return f"{max(0, duration_ms) / 1000.0:.1f}s"
+
+
+def _format_tokens(
+    input_tokens: int,
+    output_tokens: int,
+    thought_tokens: int,
+    *,
+    estimated: bool,
+) -> str:
+    prefix = "~" if estimated else ""
+    parts = f"in={prefix}{input_tokens} out={prefix}{output_tokens}"
+    if thought_tokens > 0:
+        parts += f" (th={prefix}{thought_tokens})"
+    return parts
+
+
+def _estimate_messages_tokens(messages: Sequence[ChatMessage]) -> int:
+    return sum(estimate_tokens(msg.content) for msg in messages)
+
+
+def _format_finish_reason_flag(finish_reason: str) -> str:
+    cleaned = finish_reason.strip()
+    if not cleaned:
+        return ""
+    lowered = cleaned.lower()
+    if lowered in _TRUNCATED_FINISH_REASONS:
+        return f"[TRUNCATED:{cleaned}]"
+    if lowered in _REFUSAL_FINISH_REASONS:
+        return "[REFUSAL]"
+    return ""
+
+
+def _format_request_op(op: RequestOp) -> str:
+    if op.kind == "ERROR":
+        return "ERROR"
+    if not op.arg:
+        return op.kind
+    arg = op.arg if len(op.arg) <= _MAX_OP_ARG_LEN else f"{op.arg[: _MAX_OP_ARG_LEN - 3]}..."
+    return f"{op.kind}:{arg}"
+
+
+def _format_request_label(reply: str) -> str:
+    ops = parse_request_ops(reply)
+    if not ops:
+        return "REQUEST"
+    shown = ", ".join(_format_request_op(op) for op in ops[:_MAX_REQUEST_OPS_DISPLAY])
+    extra = len(ops) - _MAX_REQUEST_OPS_DISPLAY
+    if extra > 0:
+        return f"REQUEST[{shown} +{extra}]"
+    return f"REQUEST[{shown}]"
+
+
+def _format_turn_status(
+    *,
+    turn: int,
+    max_turns: int,
+    ctx_tokens: int,
+    msg_count: int,
+    label: str,
+    result: LlmTurnResult | None = None,
+) -> str:
+    parts = [f"  [{turn}/{max_turns}] ctx=~{ctx_tokens} ({msg_count} msg)", label]
+    if result is not None:
+        parts.append(
+            _format_tokens(
+                result.usage.input_tokens,
+                result.usage.output_tokens,
+                result.usage.thought_tokens,
+                estimated=result.usage.estimated,
+            )
+        )
+        flag = _format_finish_reason_flag(result.finish_reason)
+        if flag:
+            parts.append(flag)
+        parts.append(_format_duration(result.duration_ms))
+    return " | ".join(parts)
+
+
+def _format_stats_summary(stats: _RunStats) -> str:
+    tokens = _format_tokens(
+        stats.input_tokens,
+        stats.output_tokens,
+        stats.thought_tokens,
+        estimated=stats.has_estimated,
+    )
+    parts = [f"ходы={stats.turns}"]
+    if stats.verify_failures > 0:
+        parts.append(f"verify-провалов={stats.verify_failures}")
+    parts.append(tokens)
+    parts.append(_format_duration(stats.duration_ms))
+    return ", ".join(parts)
+
+
+def _print_step_summary(
+    active: TaskStep,
+    total_steps: int,
+    stats: _RunStats,
+    *,
+    rc: int,
+) -> None:
+    suffix = "" if rc == 0 else f" (остановка, rc={rc})"
+    print(f"📊 Итог шага {active.index}/{total_steps}{suffix}: {_format_stats_summary(stats)}")
+
+
+def _print_session_abort_summary(completed_steps: int, stats: _RunStats, *, rc: int) -> None:
+    print(
+        f"\n🛑 Остановка ai-run (код {rc}). Выполнено шагов: {completed_steps} "
+        f"({_format_stats_summary(stats)}).",
+        file=sys.stderr,
+    )
+
+
+def _fallback_verify_sig(verify_rc: int, verify_feedback: str) -> str:
+    for raw_line in normalize_newlines(verify_feedback).splitlines():
+        cleaned = " ".join(raw_line.split())
+        if cleaned and any(ch.isalnum() for ch in cleaned):
+            snippet = (
+                cleaned
+                if len(cleaned) <= _MAX_FALLBACK_SIG_LEN
+                else f"{cleaned[: _MAX_FALLBACK_SIG_LEN - 3]}..."
+            )
+            return f"fallback:{snippet}"
+    return f"exit:{verify_rc}"
+
+
+def _format_snapshot_path(repo_root: Path, snapshot: Path) -> str:
+    try:
+        return snapshot.resolve().relative_to(repo_root.resolve()).as_posix()
+    except (OSError, ValueError):
+        return str(snapshot)
+
+
+def _format_git_status_lines(repo_root: Path) -> list[str]:
+    raw = normalize_newlines(run_git(repo_root, ["status", "--short"]))
+    entries = [line.strip() for line in raw.splitlines() if line.strip()]
+    if not entries:
+        return ["  git status: чисто или недоступно (нет изменений / git недоступен)"]
+    shown = entries[:_MAX_STATUS_FILES]
+    lines = [f"  git status ({len(entries)}):"]
+    lines.extend(f"    {entry}" for entry in shown)
+    extra = len(entries) - len(shown)
+    if extra > 0:
+        lines.append(f"    ... и ещё {extra}")
+    return lines
+
+
+def _print_abort_diagnostics(
+    repo_root: Path,
+    *,
+    diag: _AbortDiag,
+    run_log: _RunLog,
+) -> None:
+    reason = diag.reason or "error"
+    reason_line = f"{reason}: {diag.detail}" if diag.detail else reason
+    lines = [
+        "🧭 Диагностика остановки:",
+        f"  Причина: {reason_line}",
+        *_format_git_status_lines(repo_root),
+    ]
+    if diag.last_undo_snapshot is not None:
+        lines.append(f"  Undo-снапшот: {_format_snapshot_path(repo_root, diag.last_undo_snapshot)}")
+    log_paths = [
+        LAST_RUN_LOG_REL.as_posix(),
+        TELEMETRY_FILE_REL.as_posix(),
+        Path(TASK_FILE_REL).as_posix(),
+    ]
+    if (repo_root / LAST_TEST_LOG_REL).is_file():
+        log_paths.insert(1, LAST_TEST_LOG_REL)
+    lines.append(f"  Файлы: {', '.join(log_paths)}")
+    block = "\n".join(lines)
+    print(block, file=sys.stderr)
+    run_log.write(block, echo=False)
+
+
+def _format_run_header(opts: _RunOptions) -> str:
+    ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    cfg = opts.run_cfg
+    return (
+        f"=== ai-run session {ts} ===\n"
+        f"backend={cfg.backend} model={cfg.model or '-'} "
+        f"max_turns={cfg.max_turns} max_total_turns={cfg.max_total_turns or '-'} "
+        f"max_verify_attempts={opts.max_verify_attempts} "
+        f"verify={cfg.verify} full_verify={cfg.full_verify} "
+        f"allow_test={opts.allow_test} allow_secrets={opts.allow_secrets}"
+    )
+
+
+def _format_assistant_meta(result: LlmTurnResult) -> str:
+    parts = [
+        _format_tokens(
+            result.usage.input_tokens,
+            result.usage.output_tokens,
+            result.usage.thought_tokens,
+            estimated=result.usage.estimated,
+        )
+    ]
+    flag = _format_finish_reason_flag(result.finish_reason)
+    if flag:
+        parts.append(flag)
+    parts.append(_format_duration(result.duration_ms))
+    return " | ".join(parts)
+
+
+def _record_run_summary(
+    repo_root: Path,
+    opts: _RunOptions,
+    *,
+    rc: int,
+    completed_steps: int,
+    stats: _RunStats,
+    stop_reason: str,
+) -> None:
+    record_run_event(
+        repo_root,
+        rc=rc,
+        status="ok" if rc == 0 else "fail",
+        backend=opts.run_cfg.backend,
+        model=opts.run_cfg.model,
+        steps_completed=completed_steps,
+        turns=stats.turns,
+        verify_fails=stats.verify_failures,
+        input_tokens=stats.input_tokens,
+        output_tokens=stats.output_tokens,
+        thought_tokens=stats.thought_tokens,
+        tokens_estimated=stats.has_estimated,
+        duration_ms=stats.duration_ms,
+        stop_reason=stop_reason,
+    )
+
+
 def _finish_run(
     repo_root: Path,
     opts: _RunOptions,
     *,
     completed_steps: int,
-    total_turns: int,
+    stats: _RunStats,
+    run_log: _RunLog | None = None,
+    stop_reason: str = "completed",
 ) -> int:
-    print(f"\n🎉 Готово! Выполнено шагов: {completed_steps} (всего ходов: {total_turns}).")
+    print(f"\n🎉 Готово! Выполнено шагов: {completed_steps} ({_format_stats_summary(stats)}).")
     print("👉 Для финального ревью выполните: ai-diff -N")
+    if run_log is not None:
+        run_log.write(
+            f"\n=== Finish: status=ok, rc=0, completed_steps={completed_steps}, "
+            f"stop_reason={stop_reason}, {_format_stats_summary(stats)} ===",
+            echo=False,
+        )
+    _record_run_summary(
+        repo_root,
+        opts,
+        rc=0,
+        completed_steps=completed_steps,
+        stats=stats,
+        stop_reason=stop_reason,
+    )
     if opts.run_diff:
         return _run_diff_command(repo_root)
     return 0
@@ -310,7 +698,9 @@ def _handle_request_reply(
     opts: _RunOptions,
     *,
     reply: str,
-) -> tuple[int, str | None]:
+    verify_fail_count: int,
+) -> _TurnOutcome:
+    req_label = _format_request_label(reply)
     req_rc, req_response = execute_request_text(
         reply,
         repo_root,
@@ -320,12 +710,26 @@ def _handle_request_reply(
     )
     if req_rc == 2:
         print("🛑 REQUEST отклонён проверкой секретов.", file=sys.stderr)
-        return 2, None
+        return _TurnOutcome(
+            2,
+            False,
+            None,
+            verify_fail_count,
+            label=f"{req_label} -> REJECT",
+            stop_reason="secrets_blocked",
+            stop_detail="секреты в ответе REQUEST",
+        )
     if req_rc != 0:
         err_msg = normalize_newlines(req_response or "Ошибка выполнения REQUEST.")
         print(f"⚠️  {err_msg}", file=sys.stderr)
-        return 0, err_msg
-    return 0, normalize_newlines(req_response)
+        return _TurnOutcome(0, False, err_msg, verify_fail_count, label=f"{req_label} -> ERROR")
+    return _TurnOutcome(
+        0,
+        False,
+        normalize_newlines(req_response),
+        verify_fail_count,
+        label=req_label,
+    )
 
 
 def _handle_patch_reply(
@@ -337,7 +741,7 @@ def _handle_patch_reply(
     total_steps: int,
     verify_fail_count: int,
     verify_fail_counts: dict[str, int],
-) -> tuple[int, bool, str | None, int]:
+) -> _TurnOutcome:
     snap_out: list[Path] = []
     reject_errors: list[PatchFailure] = []
     patch_rc = apply_patch_text(
@@ -354,11 +758,12 @@ def _handle_patch_reply(
     )
     if patch_rc != 0:
         feedback = normalize_newlines(format_patch_reject_feedback(reject_errors))
-        return 0, False, feedback, verify_fail_count
+        return _TurnOutcome(0, False, feedback, verify_fail_count, label="REJECT")
 
+    undo_snapshot = snap_out[0] if snap_out else None
     if not opts.run_cfg.verify:
         verify_fail_counts.clear()
-        return 0, True, None, 0
+        return _TurnOutcome(0, True, None, 0, label="PATCH", undo_snapshot=undo_snapshot)
 
     verify_target = opts.run_cfg.verify_cmds or opts.run_cfg.verify_cmd
     next_attempt = verify_fail_count + 1
@@ -367,7 +772,7 @@ def _handle_patch_reply(
         repo_root,
         verify_target,
         allow_autofix=True,
-        undo_snapshot=snap_out[0] if snap_out else None,
+        undo_snapshot=undo_snapshot,
         full_verify=opts.run_cfg.full_verify,
         verify_attempt=next_attempt,
         prev_fail_counts=verify_fail_counts,
@@ -375,25 +780,92 @@ def _handle_patch_reply(
     )
     if verify_rc == 0:
         verify_fail_counts.clear()
-        return 0, True, None, 0
+        return _TurnOutcome(
+            0, True, None, 0, label="PATCH -> verify PASS", undo_snapshot=undo_snapshot
+        )
 
-    if out_fail_sig:
-        sig = out_fail_sig[0]
-        sig_attempt = verify_fail_counts.get(sig, 0) + 1
-        verify_fail_counts[sig] = sig_attempt
-    else:
-        sig_attempt = next_attempt
+    return _evaluate_verify_failure(
+        opts,
+        verify_rc=verify_rc,
+        verify_feedback=verify_feedback,
+        out_fail_sig=out_fail_sig,
+        verify_fail_counts=verify_fail_counts,
+        next_attempt=next_attempt,
+        active=active,
+        total_steps=total_steps,
+        undo_snapshot=undo_snapshot,
+    )
+
+
+def _evaluate_verify_failure(
+    opts: _RunOptions,
+    *,
+    verify_rc: int,
+    verify_feedback: str,
+    out_fail_sig: list[str],
+    verify_fail_counts: dict[str, int],
+    next_attempt: int,
+    active: TaskStep,
+    total_steps: int,
+    undo_snapshot: Path | None,
+) -> _TurnOutcome:
+    sig = out_fail_sig[0] if out_fail_sig else _fallback_verify_sig(verify_rc, verify_feedback)
+    sig_attempt = verify_fail_counts.get(sig, 0) + 1
+    verify_fail_counts[sig] = sig_attempt
 
     if sig_attempt >= _MAX_VERIFY_FAILURES_STOP:
         print(
-            f"🛑 Проверка упала {sig_attempt} раза подряд на шаге "
+            f"🛑 Проверка упала {sig_attempt} раза подряд с одной сигнатурой [{sig}] на шаге "
             f"{active.index}/{total_steps} — останавливаю ai-run.",
             file=sys.stderr,
         )
-        return 1, False, None, next_attempt
+        return _TurnOutcome(
+            1,
+            False,
+            None,
+            next_attempt,
+            label="PATCH -> verify FAIL",
+            verify_failed=True,
+            stop_reason="verify_failed",
+            stop_detail=(
+                f"повтор сигнатуры '{sig}' ({sig_attempt}/{_MAX_VERIFY_FAILURES_STOP}), "
+                f"всего провалов verify: {next_attempt}/{opts.max_verify_attempts}"
+            ),
+            undo_snapshot=undo_snapshot,
+        )
+
+    if next_attempt >= opts.max_verify_attempts:
+        print(
+            f"🛑 Достигнут общий лимит провалов проверки "
+            f"(--max-verify-attempts={opts.max_verify_attempts}) на шаге "
+            f"{active.index}/{total_steps} (последняя сигнатура: {sig}) — останавливаю ai-run.",
+            file=sys.stderr,
+        )
+        return _TurnOutcome(
+            1,
+            False,
+            None,
+            next_attempt,
+            label="PATCH -> verify FAIL",
+            verify_failed=True,
+            stop_reason="verify_max_attempts",
+            stop_detail=(
+                f"общий лимит провалов --verify ({next_attempt}/{opts.max_verify_attempts}), "
+                f"последняя сигнатура: '{sig}'"
+            ),
+            undo_snapshot=undo_snapshot,
+        )
 
     feedback = normalize_newlines(verify_feedback or f"Проверка завершилась с кодом {verify_rc}.")
-    return 0, False, feedback, next_attempt
+    return _TurnOutcome(
+        0,
+        False,
+        feedback,
+        next_attempt,
+        label="PATCH -> verify FAIL",
+        verify_failed=True,
+        undo_snapshot=undo_snapshot,
+    )
 
 
 def _process_assistant_reply(
@@ -405,7 +877,7 @@ def _process_assistant_reply(
     total_steps: int,
     verify_fail_count: int,
     verify_fail_counts: dict[str, int],
-) -> tuple[int, bool, str | None, int]:
+) -> _TurnOutcome:
     has_req = is_request_payload(reply)
     has_patch = is_patch_payload(reply)
 
@@ -418,11 +890,15 @@ def _process_assistant_reply(
         feedback = normalize_newlines(
             format_patch_reject_feedback([PatchFailure(idx=0, rel_path="", reason=msg)])
         )
-        return 0, False, feedback, verify_fail_count
+        return _TurnOutcome(0, False, feedback, verify_fail_count, label="MIXED")
 
     if has_req:
-        rc, req_feedback = _handle_request_reply(repo_root, opts, reply=reply)
-        return rc, False, req_feedback, verify_fail_count
+        return _handle_request_reply(
+            repo_root,
+            opts,
+            reply=reply,
+            verify_fail_count=verify_fail_count,
+        )
 
     if has_patch:
         return _handle_patch_reply(
@@ -439,7 +915,7 @@ def _process_assistant_reply(
         "В ответе не найдены блоки REQUEST, FILE/SEARCH/REPLACE или WRITE/CONTENT.\n"
         "Верни либо блок <<<<<<< REQUEST ... >>>>>>> END, либо правки FILE:/WRITE:."
     )
-    return 0, False, feedback, verify_fail_count
+    return _TurnOutcome(0, False, feedback, verify_fail_count, label="NO_PAYLOAD")
 
 
 def _complete_step(
@@ -477,36 +953,38 @@ def _check_turn_limits(
     total_steps: int,
     step_turns: int,
     total_turns_so_far: int,
-) -> bool:
+) -> tuple[str, str] | None:
     if step_turns >= opts.run_cfg.max_turns:
         print(
             f"❌ Достигнут лимит ходов (--max-turns={opts.run_cfg.max_turns}) "
             f"на шаге {active.index}/{total_steps}: {active.title}.",
             file=sys.stderr,
         )
-        return False
+        return (
+            "max_turns",
+            f"шаг {active.index}/{total_steps}, ходы={step_turns}/{opts.run_cfg.max_turns}",
+        )
     max_total = opts.run_cfg.max_total_turns
     if max_total is not None and (total_turns_so_far + step_turns) >= max_total:
         print(f"❌ Достигнут общий лимит ходов (--max-total-turns={max_total}).", file=sys.stderr)
-        return False
-    return True
+        return (
+            "max_total_turns",
+            f"всего ходов={total_turns_so_far + step_turns}/{max_total}",
+        )
+    return None
 
 
 def _fetch_llm_reply(
     repo_root: Path,
     run_cfg: RunConfig,
     messages: list[ChatMessage],
-) -> str | None:
+) -> LlmTurnResult | None:
     try:
-        raw_reply = send_chat_turn(run_cfg, messages, cwd=repo_root, env=os.environ)
+        result = send_chat_turn_result(run_cfg, messages, cwd=repo_root, env=os.environ)
     except LlmClientError as exc:
         print(f"❌ {exc}", file=sys.stderr)
         return None
-    reply = normalize_newlines(raw_reply)
-    if not reply.strip():
-        print("❌ Получен пустой ответ от LLM.", file=sys.stderr)
-        return None
-    return reply
+    return replace(result, text=normalize_newlines(result.text))
 
 
 def _execute_step_turn(
@@ -516,15 +994,61 @@ def _execute_step_turn(
     *,
     active: TaskStep,
     total_steps: int,
+    turn: int,
     verify_fail_count: int,
     verify_fail_counts: dict[str, int],
+    step_stats: _RunStats,
+    run_log: _RunLog,
+    diag: _AbortDiag,
 ) -> tuple[int, bool, int]:
-    reply = _fetch_llm_reply(repo_root, opts.run_cfg, messages)
-    if reply is None:
+    ctx_tokens = _estimate_messages_tokens(messages)
+    msg_count = len(messages)
+    max_turns = opts.run_cfg.max_turns
+    step_stats.turns += 1
+
+    result = _fetch_llm_reply(repo_root, opts.run_cfg, messages)
+    if result is None:
+        run_log.write(f"\n--- [Turn {turn}/{max_turns}] ERROR: llm_error ---", echo=False)
+        print(
+            _format_turn_status(
+                turn=turn,
+                max_turns=max_turns,
+                ctx_tokens=ctx_tokens,
+                msg_count=msg_count,
+                label="ERROR",
+            )
+        )
+        diag.reason = "llm_error"
+        diag.detail = f"ошибка бэкенда {opts.run_cfg.backend} (ход {turn}/{max_turns})"
         return 1, False, verify_fail_count
 
+    step_stats.add_usage(result)
+    reply = result.text
+    if not reply.strip():
+        run_log.write(
+            f"\n--- [Turn {turn}/{max_turns}] ASSISTANT (empty) | ERROR: empty_reply ---",
+            echo=False,
+        )
+        print(
+            _format_turn_status(
+                turn=turn,
+                max_turns=max_turns,
+                ctx_tokens=ctx_tokens,
+                msg_count=msg_count,
+                label="ERROR",
+                result=result,
+            )
+        )
+        print("❌ Получен пустой ответ от LLM.", file=sys.stderr)
+        diag.reason = "empty_reply"
+        diag.detail = f"пустой ответ от бэкенда {opts.run_cfg.backend} (ход {turn}/{max_turns})"
+        return 1, False, verify_fail_count
+
+    run_log.write(
+        f"\n--- [Turn {turn}/{max_turns}] ASSISTANT ({_format_assistant_meta(result)}) ---\n{reply}"
+    )
     messages.append(ChatMessage(role="assistant", content=reply))
-    turn_rc, step_done, feedback, next_verify_fails = _process_assistant_reply(
+    outcome = _process_assistant_reply(
         repo_root,
         opts,
         reply=reply,
@@ -533,17 +1057,77 @@ def _execute_step_turn(
         verify_fail_count=verify_fail_count,
         verify_fail_counts=verify_fail_counts,
     )
-    if turn_rc != 0:
-        return turn_rc, False, next_verify_fails
-    if step_done:
+    if outcome.undo_snapshot is not None:
+        diag.last_undo_snapshot = outcome.undo_snapshot
+    if outcome.verify_failed:
+        step_stats.verify_failures += 1
+    run_log.write(f"--- [Turn {turn}/{max_turns}] OUTCOME: {outcome.label} ---", echo=False)
+    print(
+        _format_turn_status(
+            turn=turn,
+            max_turns=max_turns,
+            ctx_tokens=ctx_tokens,
+            msg_count=msg_count,
+            label=outcome.label,
+            result=result,
+        )
+    )
+    return _apply_turn_outcome(
+        repo_root,
+        opts,
+        messages,
+        outcome=outcome,
+        reply=reply,
+        active=active,
+        total_steps=total_steps,
+        turn=turn,
+        run_log=run_log,
+        diag=diag,
+    )
+
+
+def _apply_turn_outcome(
+    repo_root: Path,
+    opts: _RunOptions,
+    messages: list[ChatMessage],
+    *,
+    outcome: _TurnOutcome,
+    reply: str,
+    active: TaskStep,
+    total_steps: int,
+    turn: int,
+    run_log: _RunLog,
+    diag: _AbortDiag,
+) -> tuple[int, bool, int]:
+    max_turns = opts.run_cfg.max_turns
+    if outcome.rc != 0:
+        diag.reason = outcome.stop_reason or "error"
+        diag.detail = outcome.stop_detail
+        return outcome.rc, False, outcome.verify_fail_count
+    if outcome.step_done:
         done_rc = _complete_step(repo_root, active=active, total_steps=total_steps, reply=reply)
-        return done_rc, True, next_verify_fails
-    if feedback is None:
-        return 1, False, next_verify_fails
-    if not _guard_outgoing(feedback, allow_secrets=opts.allow_secrets):
-        return 2, False, next_verify_fails
-    messages.append(ChatMessage(role="user", content=feedback))
-    return 0, False, next_verify_fails
+        if done_rc != 0:
+            diag.reason = "step_complete_failed"
+            diag.detail = f"шаг {active.index}/{total_steps} в {Path(TASK_FILE_REL).as_posix()}"
+        return done_rc, True, outcome.verify_fail_count
+    if outcome.feedback is None:
+        diag.reason = outcome.stop_reason or "error"
+        diag.detail = outcome.stop_detail
+        return 1, False, outcome.verify_fail_count
+    if not _guard_outgoing(outcome.feedback, allow_secrets=opts.allow_secrets):
+        run_log.write(
+            f"\n--- USER (blocked by secret scanner, after turn {turn}/{max_turns}) ---",
+            echo=False,
+        )
+        diag.reason = "secrets_blocked"
+        diag.detail = f"секреты в исходящем сообщении (ход {turn}/{max_turns})"
+        return 2, False, outcome.verify_fail_count
+    fb_kind = "REQUEST response" if outcome.label.startswith("REQUEST") else "feedback"
+    run_log.write(
+        f"\n--- USER ({fb_kind}, after turn {turn}/{max_turns}) ---\n{outcome.feedback}"
+    )
+    messages.append(ChatMessage(role="user", content=outcome.feedback))
+    return 0, False, outcome.verify_fail_count
 
 
 def _run_single_step(
@@ -553,26 +1137,48 @@ def _run_single_step(
     plan: TaskPlan,
     active: TaskStep,
     total_turns_so_far: int,
-) -> tuple[int, int]:
+    run_log: _RunLog,
+    diag: _AbortDiag,
+) -> tuple[int, _RunStats]:
     print(f"\n🚀 Шаг {active.index}/{plan.total_steps}: {active.title}")
+    run_log.write(f"\n=== Step {active.index}/{plan.total_steps}: {active.title} ===", echo=False)
+    step_stats = _RunStats()
+    diag.reason = ""
+    diag.detail = ""
     ctx_rc, prompt_text = _run_ctx_command(repo_root, allow_secrets=opts.allow_secrets)
     if ctx_rc != 0:
-        return ctx_rc, 0
+        run_log.write("--- ERROR: ctx_error ---", echo=False)
+        diag.reason = "ctx_error"
+        diag.detail = f"ошибка ai-ctx code (rc={ctx_rc})"
+        _print_step_summary(active, plan.total_steps, step_stats, rc=ctx_rc)
+        return ctx_rc, step_stats
     if not _guard_outgoing(prompt_text, allow_secrets=opts.allow_secrets):
-        return 2, 0
+        run_log.write("--- USER (initial context blocked by secret scanner) ---", echo=False)
+        diag.reason = "secrets_blocked"
+        diag.detail = "секреты в исходном контексте ai-ctx"
+        _print_step_summary(active, plan.total_steps, step_stats, rc=2)
+        return 2, step_stats
 
+    run_log.write(
+        f"\n--- [Turn 1/{opts.run_cfg.max_turns}] USER (initial context) ---\n{prompt_text}"
+    )
     messages: list[ChatMessage] = [ChatMessage(role="user", content=prompt_text)]
     step_turns = 0
     verify_fail_count = 0
     verify_fail_counts: dict[str, int] = {}
 
-    while _check_turn_limits(
-        opts,
-        active=active,
-        total_steps=plan.total_steps,
-        step_turns=step_turns,
-        total_turns_so_far=total_turns_so_far,
-    ):
+    while True:
+        limit = _check_turn_limits(
+            opts,
+            active=active,
+            total_steps=plan.total_steps,
+            step_turns=step_turns,
+            total_turns_so_far=total_turns_so_far,
+        )
+        if limit is not None:
+            diag.reason, diag.detail = limit
+            _print_step_summary(active, plan.total_steps, step_stats, rc=1)
+            return 1, step_stats
         step_turns += 1
         turn_rc, finished, verify_fail_count = _execute_step_turn(
             repo_root,
@@ -580,18 +1186,24 @@ def _run_single_step(
             messages,
             active=active,
             total_steps=plan.total_steps,
+            turn=step_turns,
             verify_fail_count=verify_fail_count,
             verify_fail_counts=verify_fail_counts,
+            step_stats=step_stats,
+            run_log=run_log,
+            diag=diag,
         )
         if turn_rc != 0 or finished:
-            return turn_rc, step_turns
-
-    return 1, step_turns
+            _print_step_summary(active, plan.total_steps, step_stats, rc=turn_rc)
+            return turn_rc, step_stats
 
 
 def _run_step_loop(repo_root: Path, opts: _RunOptions) -> int:
     completed_steps = 0
-    total_turns = 0
+    session_stats = _RunStats()
+    run_log = _RunLog(repo_root, verbose=opts.verbose)
+    run_log.open(_format_run_header(opts))
+    diag = _AbortDiag()
 
     while True:
         plan = load_task_plan(repo_root)
@@ -600,20 +1212,57 @@ def _run_step_loop(repo_root: Path, opts: _RunOptions) -> int:
                 f"❌ Файл {TASK_FILE_REL} не найден, пуст или без шагов чеклиста.",
                 file=sys.stderr,
             )
+            diag.reason = "plan_missing"
+            diag.detail = f"файл {Path(TASK_FILE_REL).as_posix()} отсутствует или без чеклиста"
+            run_log.write(
+                f"\n=== Abort: status=fail, rc=1, completed_steps={completed_steps}, "
+                f"stop_reason=plan_missing, {_format_stats_summary(session_stats)} ===",
+                echo=False,
+            )
+            if session_stats.turns > 0 or completed_steps > 0:
+                _print_session_abort_summary(completed_steps, session_stats, rc=1)
+            _print_abort_diagnostics(repo_root, diag=diag, run_log=run_log)
+            _record_run_summary(
+                repo_root,
+                opts,
+                rc=1,
+                completed_steps=completed_steps,
+                stats=session_stats,
+                stop_reason="plan_missing",
+            )
             return 1
         active = plan.active_step
         if active is None or plan.is_completed:
             break
 
-        step_rc, turns_used = _run_single_step(
+        step_rc, step_stats = _run_single_step(
             repo_root,
             opts,
             plan=plan,
             active=active,
-            total_turns_so_far=total_turns,
+            total_turns_so_far=session_stats.turns,
+            run_log=run_log,
+            diag=diag,
         )
-        total_turns += turns_used
+        session_stats.add_stats(step_stats)
         if step_rc != 0:
+            reason = diag.reason or "error"
+            diag.reason = reason
+            run_log.write(
+                f"\n=== Abort: status=fail, rc={step_rc}, completed_steps={completed_steps}, "
+                f"stop_reason={reason}, {_format_stats_summary(session_stats)} ===",
+                echo=False,
+            )
+            _print_session_abort_summary(completed_steps, session_stats, rc=step_rc)
+            _print_abort_diagnostics(repo_root, diag=diag, run_log=run_log)
+            _record_run_summary(
+                repo_root,
+                opts,
+                rc=step_rc,
+                completed_steps=completed_steps,
+                stats=session_stats,
+                stop_reason=reason,
+            )
             return step_rc
         completed_steps += 1
 
@@ -621,7 +1270,9 @@ def _run_step_loop(repo_root: Path, opts: _RunOptions) -> int:
         repo_root,
         opts,
         completed_steps=completed_steps,
-        total_turns=total_turns,
+        stats=session_stats,
+        run_log=run_log,
+        stop_reason="completed",
     )
 
 
@@ -662,7 +1313,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if not opts.dry_run and (plan.is_completed or plan.active_step is None):
         print("✅ Все шаги в .ai/current-task.md уже выполнены.")
-        return _finish_run(repo_root, opts, completed_steps=0, total_turns=0)
+        return _finish_run(
+            repo_root,
+            opts,
+            completed_steps=0,
+            stats=_RunStats(),
+            stop_reason="already_completed",
+        )
 
     try:
         validate_backend_config(opts.run_cfg, env=os.environ, check_cli_binary=True)

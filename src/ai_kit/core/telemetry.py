@@ -63,6 +63,7 @@ __all__ = [
     "record_ctx_event",
     "record_patch_event",
     "record_request_event",
+    "record_run_event",
     "record_verify_event",
     "summarize_telemetry",
 ]
@@ -99,6 +100,17 @@ class TelemetrySummary:
     verify_tier1_share: float | None
     verify_tier2_share: float | None
     verify_avg_duration_ms: dict[str, float]
+    run_count: int = 0
+    run_ok: int = 0
+    run_failed: int = 0
+    run_steps_completed: int = 0
+    run_turns: int = 0
+    run_verify_fails: int = 0
+    run_input_tokens: int = 0
+    run_output_tokens: int = 0
+    run_thought_tokens: int = 0
+    run_tokens_estimated: int = 0
+    run_avg_duration_ms: float | None = None
 
 
 def _as_int(value: object) -> int | None:
@@ -169,6 +181,21 @@ _FIELD_SCHEMAS: dict[str, dict[str, str]] = {
         "duration_ms": "non_neg_int",
         "tier": "str",
         "escalated": "bool",
+    },
+    "run": {
+        "rc": "int",
+        "status": "str",
+        "backend": "str",
+        "model": "str",
+        "steps_completed": "non_neg_int",
+        "turns": "non_neg_int",
+        "verify_fails": "non_neg_int",
+        "input_tokens": "non_neg_int",
+        "output_tokens": "non_neg_int",
+        "thought_tokens": "non_neg_int",
+        "tokens_estimated": "bool",
+        "duration_ms": "non_neg_int",
+        "stop_reason": "str",
     },
 }
 
@@ -356,6 +383,44 @@ def record_verify_event(
         payload["duration_ms"] = duration_ms
     _merge_extra(payload, extra)
     return _append_event(repo_root, "verify", payload)
+
+
+def record_run_event(
+    repo_root: Path,
+    *,
+    rc: int,
+    status: str = "",
+    backend: str = "",
+    model: str = "",
+    steps_completed: int = 0,
+    turns: int = 0,
+    verify_fails: int = 0,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    thought_tokens: int = 0,
+    tokens_estimated: bool = False,
+    duration_ms: int | None = None,
+    stop_reason: str = "",
+    extra: dict[str, object] | None = None,
+) -> bool:
+    payload: dict[str, object] = {
+        "rc": rc,
+        "status": status or ("ok" if rc == 0 else "fail"),
+        "backend": backend,
+        "model": model,
+        "steps_completed": steps_completed,
+        "turns": turns,
+        "verify_fails": verify_fails,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "thought_tokens": thought_tokens,
+        "tokens_estimated": tokens_estimated,
+        "stop_reason": stop_reason,
+    }
+    if duration_ms is not None:
+        payload["duration_ms"] = duration_ms
+    _merge_extra(payload, extra)
+    return _append_event(repo_root, "run", payload)
 
 
 def classify_patch_failure(reason: str, *, is_security: bool = False) -> str:
@@ -553,6 +618,48 @@ def _agg_verify_events(
     return len(events), tier_counts, escalations, avg_durations
 
 
+def _agg_run_events(
+    events: list[dict[str, object]],
+) -> tuple[dict[str, int], float | None]:
+    counts: dict[str, int] = {
+        "ok": 0,
+        "failed": 0,
+        "steps_completed": 0,
+        "turns": 0,
+        "verify_fails": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "thought_tokens": 0,
+        "tokens_estimated": 0,
+    }
+    durations: list[int] = []
+    sum_fields = (
+        "steps_completed",
+        "turns",
+        "verify_fails",
+        "input_tokens",
+        "output_tokens",
+        "thought_tokens",
+    )
+    for ev in events:
+        rc = _as_int(ev.get("rc"))
+        if rc == 0:
+            counts["ok"] += 1
+        elif rc is not None:
+            counts["failed"] += 1
+        for field in sum_fields:
+            val = _as_non_neg_int(ev.get(field))
+            if val is not None:
+                counts[field] += val
+        if _as_bool(ev.get("tokens_estimated")) is True:
+            counts["tokens_estimated"] += 1
+        dur = _as_non_neg_int(ev.get("duration_ms"))
+        if dur is not None:
+            durations.append(dur)
+    avg_duration = (sum(durations) / len(durations)) if durations else None
+    return counts, avg_duration
+
+
 def summarize_telemetry(
     events: list[dict[str, object]],
     *,
@@ -563,6 +670,7 @@ def summarize_telemetry(
         "request": [],
         "patch": [],
         "verify": [],
+        "run": [],
     }
     for ev in events:
         event_name = ev.get("event")
@@ -577,6 +685,7 @@ def summarize_telemetry(
     verify_count, tier_counts, verify_escalations, avg_durations = _agg_verify_events(
         grouped["verify"]
     )
+    run_counts, run_avg_duration = _agg_run_events(grouped["run"])
 
     tier1 = tier_counts["tier1"]
     tier2 = tier_counts["tier2"]
@@ -611,6 +720,17 @@ def summarize_telemetry(
         verify_tier1_share=tier1_share,
         verify_tier2_share=tier2_share,
         verify_avg_duration_ms=avg_durations,
+        run_count=len(grouped["run"]),
+        run_ok=run_counts["ok"],
+        run_failed=run_counts["failed"],
+        run_steps_completed=run_counts["steps_completed"],
+        run_turns=run_counts["turns"],
+        run_verify_fails=run_counts["verify_fails"],
+        run_input_tokens=run_counts["input_tokens"],
+        run_output_tokens=run_counts["output_tokens"],
+        run_thought_tokens=run_counts["thought_tokens"],
+        run_tokens_estimated=run_counts["tokens_estimated"],
+        run_avg_duration_ms=run_avg_duration,
     )
 
 
@@ -682,5 +802,26 @@ def format_telemetry_stats(summary: TelemetrySummary) -> str:
         ]
         if dur_parts:
             lines.append(f"  duration_ms (avg): {', '.join(dur_parts)}")
+
+    if summary.run_count > 0:
+        lines.append(
+            f"- RUN: {summary.run_count} | "
+            f"ok: {summary.run_ok} | "
+            f"failed: {summary.run_failed} | "
+            f"steps: {summary.run_steps_completed} | "
+            f"turns: {summary.run_turns} | "
+            f"verify_fails: {summary.run_verify_fails}"
+        )
+        token_parts = [
+            f"in={summary.run_input_tokens}",
+            f"out={summary.run_output_tokens}",
+            f"thought={summary.run_thought_tokens}",
+        ]
+        if summary.run_tokens_estimated > 0:
+            token_parts.append(f"est={summary.run_tokens_estimated}")
+        detail = f"  tokens: {', '.join(token_parts)}"
+        if summary.run_avg_duration_ms is not None:
+            detail += f" | duration_ms (avg): {summary.run_avg_duration_ms:.0f} ms"
+        lines.append(detail)
 
     return "\n".join(lines)
