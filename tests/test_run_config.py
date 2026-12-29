@@ -31,6 +31,11 @@ def test_run_config_defaults_and_slots() -> None:
     assert run_a.verify_two_tier is True
     assert run_a.verify_cmd is None
     assert run_a.verify_cmds == []
+    assert run_a.context_gc is True
+    assert run_a.context_keep_turns == 3
+    assert run_a.context_gc_trigger_tokens is None
+    assert run_a.context_gc_min_saved_tokens == 1000
+    assert run_a.context_rebuild_turns is None
 
     run_a.verify_cmds.append("pytest")
     assert cfg_b.run.verify_cmds == []
@@ -246,3 +251,64 @@ def test_load_config_run_verify_two_tier(tmp_path: Path, monkeypatch: pytest.Mon
         cfg = config.load_config(repo)
         assert cfg.verify_two_tier is True
         assert cfg.run.verify_two_tier is False
+
+
+def test_load_config_run_context_gc_and_rebuild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    monkeypatch.setattr(config.Path, "home", lambda: home)
+
+    _write_toml(
+        home / ".config" / "ai-kit" / "config.toml",
+        "[run]\n"
+        "context_gc = false\n"
+        "context_keep_turns = 5\n"
+        "context_gc_trigger_tokens = 16000\n"
+        "context_gc_min_saved_tokens = 2500\n"
+        "context_rebuild_turns = 6\n",
+    )
+    cfg = config.load_config(repo)
+    assert cfg.run.context_gc is False
+    assert cfg.run.context_keep_turns == 5
+    assert cfg.run.context_gc_trigger_tokens == 16000
+    assert cfg.run.context_gc_min_saved_tokens == 2500
+    assert cfg.run.context_rebuild_turns == 6
+
+    repo_cfg = _write_toml(
+        repo / ".ai" / "config.toml",
+        "[run]\r\n"
+        "context_gc = true\r\n"
+        "context_keep_turns = 2\r\n"
+        "context_rebuild_turns = 10\r\n",
+    )
+    cfg = config.load_config(repo)
+    assert cfg.run.context_gc is True
+    assert cfg.run.context_keep_turns == 2
+    assert cfg.run.context_gc_trigger_tokens == 16000
+    assert cfg.run.context_gc_min_saved_tokens == 2500
+    assert cfg.run.context_rebuild_turns == 10
+
+    bad_types = (
+        'context_gc = "false"\n'
+        "context_keep_turns = 0\n"
+        "context_gc_trigger_tokens = true\n"
+        "context_gc_min_saved_tokens = -100\n"
+        'context_rebuild_turns = "4"\n'
+    )
+    bad_zero_and_bool = (
+        "context_gc = 0\n"
+        "context_keep_turns = false\n"
+        "context_gc_trigger_tokens = -1\n"
+        "context_gc_min_saved_tokens = 0\n"
+        "context_rebuild_turns = false\n"
+    )
+    for invalid_block in (bad_types, bad_zero_and_bool):
+        _write_toml(repo_cfg, f"[run]\n{invalid_block}")
+        cfg = config.load_config(repo)
+        assert cfg.run.context_gc is False
+        assert cfg.run.context_keep_turns == 5
+        assert cfg.run.context_gc_trigger_tokens == 16000
+        assert cfg.run.context_gc_min_saved_tokens == 2500
+        assert cfg.run.context_rebuild_turns == 6

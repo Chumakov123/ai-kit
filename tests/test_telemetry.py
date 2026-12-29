@@ -140,6 +140,9 @@ def test_record_run_event(tmp_path: Path) -> None:
         tokens_estimated=False,
         duration_ms=4200,
         stop_reason="completed",
+        gc_masked_msgs=4,
+        gc_saved_tokens=1500,
+        ctx_rebuilds=1,
         extra={"ts": "bad", "event": "spoof", "tag": "ok"},
     )
     assert record_run_event(tmp_path, rc=1, stop_reason="verify_limit")
@@ -162,11 +165,17 @@ def test_record_run_event(tmp_path: Path) -> None:
     assert first["tokens_estimated"] is False
     assert first["duration_ms"] == 4200
     assert first["stop_reason"] == "completed"
+    assert first["gc_masked_msgs"] == 4
+    assert first["gc_saved_tokens"] == 1500
+    assert first["ctx_rebuilds"] == 1
     assert first["tag"] == "ok"
 
     assert second["rc"] == 1
     assert second["status"] == "fail"
     assert second["stop_reason"] == "verify_limit"
+    assert second["gc_masked_msgs"] == 0
+    assert second["gc_saved_tokens"] == 0
+    assert second["ctx_rebuilds"] == 0
     assert "duration_ms" not in second
 
 
@@ -180,19 +189,26 @@ def test_load_telemetry_events_validates_run_schema(tmp_path: Path) -> None:
             '"verify_fails":0,"input_tokens":100,"output_tokens":50,"thought_tokens":10,'
             '"tokens_estimated":true,"duration_ms":900,"stop_reason":"done"}'
         ),
+        (
+            '{"ts":"2026-01-01T00:00:00Z","event":"run","rc":0,'
+            '"gc_masked_msgs":2,"gc_saved_tokens":800,"ctx_rebuilds":1}'
+        ),
         '{"ts":"2026-01-01T00:00:01Z","event":"run","rc":true}',
         '{"ts":"2026-01-01T00:00:02Z","event":"run","rc":0,"steps_completed":-1}',
         '{"ts":"2026-01-01T00:00:03Z","event":"run","rc":0,"input_tokens":"bad"}',
         '{"ts":"2026-01-01T00:00:04Z","event":"run","rc":0,"tokens_estimated":"yes"}',
         '{"ts":"2026-01-01T00:00:05Z","event":"run","rc":0,"duration_ms":-5}',
         '{"ts":"2026-01-01T00:00:06Z","event":"run","rc":0,"stop_reason":123}',
+        '{"ts":"2026-01-01T00:00:07Z","event":"run","rc":0,"gc_masked_msgs":-1}',
+        '{"ts":"2026-01-01T00:00:08Z","event":"run","rc":0,"gc_saved_tokens":"bad"}',
+        '{"ts":"2026-01-01T00:00:09Z","event":"run","rc":0,"ctx_rebuilds":true}',
     ]
     tel_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     events, corrupt = load_telemetry_events(tmp_path)
-    assert len(events) == 1
-    assert events[0]["event"] == "run"
-    assert corrupt == 6
+    assert len(events) == 2
+    assert all(ev["event"] == "run" for ev in events)
+    assert corrupt == 9
 
 
 def test_rotation_keeps_single_archive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -553,10 +569,52 @@ def test_summarize_and_format_telemetry_with_run_events() -> None:
     assert summary.run_thought_tokens == 50
     assert summary.run_tokens_estimated == 1
     assert summary.run_avg_duration_ms == 2000.0
+    assert summary.run_gc_masked_msgs == 0
+    assert summary.run_gc_saved_tokens == 0
+    assert summary.run_ctx_rebuilds == 0
 
     rendered = format_telemetry_stats(summary)
     assert "- RUN: 3 | ok: 1 | failed: 1 | steps: 3 | turns: 7 | verify_fails: 3" in rendered
     assert "tokens: in=1500, out=300, thought=50, est=1 | duration_ms (avg): 2000 ms" in rendered
+    assert "  gc:" not in rendered
+
+
+def test_summarize_and_format_telemetry_with_run_gc_and_rebuild() -> None:
+    events: list[dict[str, object]] = [
+        {"ts": "2026-01-01T00:00:00Z", "event": "run", "rc": 0},
+        {
+            "ts": "2026-01-01T00:01:00Z",
+            "event": "run",
+            "rc": 0,
+            "gc_masked_msgs": 3,
+            "gc_saved_tokens": 1200,
+            "ctx_rebuilds": 1,
+        },
+        {
+            "ts": "2026-01-01T00:02:00Z",
+            "event": "run",
+            "rc": 1,
+            "gc_masked_msgs": -1,
+            "gc_saved_tokens": True,
+            "ctx_rebuilds": "bad",
+        },
+    ]
+
+    summary = summarize_telemetry(events)
+    assert summary.run_gc_masked_msgs == 3
+    assert summary.run_gc_saved_tokens == 1200
+    assert summary.run_ctx_rebuilds == 1
+
+    rendered = format_telemetry_stats(summary)
+    assert "  gc: masked=3, saved_tokens=1200, rebuilds=1" in rendered
+
+    partial_summary = summarize_telemetry(
+        [{"ts": "2026-01-01T00:03:00Z", "event": "run", "rc": 0, "ctx_rebuilds": 2}]
+    )
+    partial_rendered = format_telemetry_stats(partial_summary)
+    assert "  gc: rebuilds=2" in partial_rendered
+    assert "masked=" not in partial_rendered
+    assert "saved_tokens=" not in partial_rendered
 
 
 def test_apply_stats_missing_file_returns_zero(

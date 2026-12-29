@@ -26,6 +26,7 @@ from ai_kit.core.llm_client import ChatMessage, LlmClientError, LlmTurnResult, L
 from ai_kit.core.task_plan import TASK_FILE_REL, load_task_plan
 from ai_kit.core.telemetry import (
     TELEMETRY_FILE_REL,
+    format_telemetry_stats,
     load_telemetry_events,
     summarize_telemetry,
 )
@@ -1639,3 +1640,491 @@ def test_run_abort_diagnostics_git_status_cap_last_test_log_and_missing_git(
     err = capsys.readouterr().err
     assert "Причина: max_total_turns:" in err
     assert "Undo-снапшот:" in err
+
+
+def test_run_context_gc_no_op_keeps_output_and_telemetry_unchanged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_task(tmp_path, "# Plan\n- [ ] Step 1: edit `a.py`\n")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key-12345678901234567890")
+    monkeypatch.setattr(run_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(run_mod, "load_config", lambda _root: _make_cfg(verify=False))
+    monkeypatch.setattr(
+        run_mod,
+        "_run_ctx_command",
+        lambda _root, *, allow_secrets: (0, "short initial prompt"),
+    )
+    monkeypatch.setattr(
+        run_mod,
+        "execute_request_text",
+        lambda *_a, **_k: (0, "### REQUEST Context (ai-kit)\n\n## File: a.py [sha:11111111]\nx=1"),
+    )
+    replies = [
+        _request_block("READ: a.py"),
+        _patch_block("a.py", "x = 1", "x = 2"),
+    ]
+    monkeypatch.setattr(
+        run_mod,
+        "send_chat_turn_result",
+        lambda *_a, **_k: _turn_result(replies.pop(0), input_tokens=50, output_tokens=10),
+    )
+
+    assert run_mod.main([]) == 0
+    out = capsys.readouterr().out
+    assert "GC:" not in out
+    assert "gc=" not in out
+    assert "gc_refetches=" not in out
+    assert "rebuilds=" not in out
+
+    log_text = (tmp_path / run_mod.LAST_RUN_LOG_REL).read_text(encoding="utf-8")
+    assert "CONTEXT_GC:" not in log_text
+
+    events, corrupt = load_telemetry_events(tmp_path)
+    assert corrupt == 0
+    assert events[-1]["gc_masked_msgs"] == 0
+    assert events[-1]["gc_saved_tokens"] == 0
+    assert events[-1]["ctx_rebuilds"] == 0
+    assert "gc_refetches" not in events[-1]
+    summary = summarize_telemetry(events, corrupt_lines=corrupt)
+    assert "gc:" not in format_telemetry_stats(summary)
+
+
+def test_run_context_gc_masks_stale_observations_logs_and_records_telemetry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_task(tmp_path, "# Plan\n- [ ] Step 1: edit `a.py`\n")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    cfg = _make_cfg(
+        verify=False,
+        max_turns=8,
+        context_gc=True,
+        context_keep_turns=1,
+        context_gc_trigger_tokens=100,
+        context_gc_min_saved_tokens=50,
+    )
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key-12345678901234567890")
+    monkeypatch.setattr(run_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(run_mod, "load_config", lambda _root: cfg)
+    monkeypatch.setattr(
+        run_mod,
+        "_run_ctx_command",
+        lambda _root, *, allow_secrets: (0, "INITIAL_PROMPT_MARKER"),
+    )
+
+    glob_body = "### REQUEST Context (ai-kit)\n\n## GLOB: *.py (50 found)\n" + ("f.py\n" * 120)
+    read1_body = (
+        "### REQUEST Context (ai-kit)\n\n## File: a.py [sha:11111111]\n```python\n"
+        + ("x = 1\n" * 120)
+        + "```\n"
+    )
+    read2_body = (
+        "### REQUEST Context (ai-kit)\n\n## File: a.py [sha:22222222]\n```python\n"
+        + ("x = 2\n" * 120)
+        + "```\n"
+    )
+    read3_body = (
+        "### REQUEST Context (ai-kit)\n\n## File: a.py [sha:33333333]\n```python\n"
+        + ("x = 3\n" * 20)
+        + "```\n"
+    )
+    req_outputs = [glob_body, read1_body, read2_body, read3_body]
+    monkeypatch.setattr(
+        run_mod,
+        "execute_request_text",
+        lambda *_a, **_k: (0, req_outputs.pop(0)),
+    )
+
+    replies = [
+        _request_block("GLOB: *.py"),
+        _request_block("READ: a.py"),
+        _request_block("READ: a.py"),
+        _request_block("READ: a.py"),
+        _patch_block("a.py", "x = 1", "x = 2"),
+    ]
+    conversations: list[list[ChatMessage]] = []
+
+    def fake_send(_cfg: RunConfig, msgs: list[ChatMessage], **_kw: object) -> LlmTurnResult:
+        conversations.append(list(msgs))
+        return _turn_result(
+            replies.pop(0),
+            input_tokens=100,
+            output_tokens=20,
+            duration_ms=200,
+        )
+
+    monkeypatch.setattr(run_mod, "send_chat_turn_result", fake_send)
+
+    assert run_mod.main([]) == 0
+    assert req_outputs == []
+    assert replies == []
+    assert len(conversations) == 5
+
+    # messages[0] and assistant turns remain untouched across GC passes
+    assert all(conv[0].content == "INITIAL_PROMPT_MARKER" for conv in conversations)
+    assert conversations[2][1].content == _request_block("GLOB: *.py")
+    # Turn 2 must still see Turn 1's unmasked GLOB output (keep_recent_turns=1)
+    assert "## GLOB: *.py (50 found)" in conversations[1][2].content
+
+    # Turn 3 triggers batch GC on Turn 1's GLOB (preamble preserved)
+    assert conversations[2][2].content == (
+        "### REQUEST Context (ai-kit)\n\n[GC: turn 1 GLOB *.py omitted]"
+    )
+    # Turn 4 triggers batch GC on Turn 2's READ a.py (superseded by Turn 3), while Turn 3 stays
+    assert conversations[3][4].content == (
+        "### REQUEST Context (ai-kit)\n\n[GC: turn 2 READ a.py superseded by turn 3]"
+    )
+    assert "[sha:22222222]" in conversations[3][6].content
+
+    out = capsys.readouterr().out
+    assert "GC:-" in out
+    assert "gc=-" in out
+    assert "gc_refetches=1" in out
+
+    # .ai/last-run.log logs CONTEXT_GC events while preserving full unmasked observations
+    log_text = (tmp_path / run_mod.LAST_RUN_LOG_REL).read_text(encoding="utf-8")
+    assert "CONTEXT_GC:" in log_text
+    assert "## GLOB: *.py (50 found)" in log_text
+    assert "[sha:11111111]" in log_text
+
+    events, corrupt = load_telemetry_events(tmp_path)
+    assert corrupt == 0
+    ev = events[-1]
+    assert int(ev["gc_masked_msgs"]) >= 2
+    assert int(ev["gc_saved_tokens"]) > 0
+    assert ev["ctx_rebuilds"] == 0
+    assert ev["gc_refetches"] == 1
+    summary = summarize_telemetry(events, corrupt_lines=corrupt)
+    assert summary.run_gc_masked_msgs >= 2
+    assert summary.run_gc_saved_tokens > 0
+    assert "gc:" in format_telemetry_stats(summary)
+
+
+def test_run_no_context_gc_flag_disables_masking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_task(tmp_path, "# Plan\n- [ ] Step 1: edit `a.py`\n")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    cfg = _make_cfg(
+        verify=False,
+        max_turns=8,
+        context_gc=True,
+        context_keep_turns=1,
+        context_gc_trigger_tokens=100,
+        context_gc_min_saved_tokens=50,
+    )
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key-12345678901234567890")
+    monkeypatch.setattr(run_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(run_mod, "load_config", lambda _root: cfg)
+    monkeypatch.setattr(
+        run_mod,
+        "_run_ctx_command",
+        lambda _root, *, allow_secrets: (0, "INITIAL_PROMPT_MARKER"),
+    )
+
+    glob_body = "### REQUEST Context (ai-kit)\n\n## GLOB: *.py (50 found)\n" + ("f.py\n" * 120)
+    read1_body = (
+        "### REQUEST Context (ai-kit)\n\n## File: a.py [sha:11111111]\n```python\n"
+        + ("x = 1\n" * 120)
+        + "```\n"
+    )
+    req_outputs = [glob_body, read1_body]
+    monkeypatch.setattr(
+        run_mod,
+        "execute_request_text",
+        lambda *_a, **_k: (0, req_outputs.pop(0)),
+    )
+
+    replies = [
+        _request_block("GLOB: *.py"),
+        _request_block("READ: a.py"),
+        _patch_block("a.py", "x = 1", "x = 2"),
+    ]
+    conversations: list[list[ChatMessage]] = []
+
+    def fake_send(_cfg: RunConfig, msgs: list[ChatMessage], **_kw: object) -> LlmTurnResult:
+        conversations.append(list(msgs))
+        return _turn_result(replies.pop(0), input_tokens=80, output_tokens=20)
+
+    monkeypatch.setattr(run_mod, "send_chat_turn_result", fake_send)
+
+    assert run_mod.main(["--no-context-gc"]) == 0
+    assert len(conversations) == 3
+    assert all("[GC:" not in msg.content for msg in conversations[-1])
+    assert "## GLOB: *.py (50 found)" in conversations[-1][2].content
+
+    out = capsys.readouterr().out
+    assert "GC:" not in out
+    assert "gc=" not in out
+
+    log_text = (tmp_path / run_mod.LAST_RUN_LOG_REL).read_text(encoding="utf-8")
+    assert "context_gc=False" in log_text
+    assert "CONTEXT_GC:" not in log_text
+
+    events, corrupt = load_telemetry_events(tmp_path)
+    assert corrupt == 0
+    assert events[-1]["gc_masked_msgs"] == 0
+    assert events[-1]["gc_saved_tokens"] == 0
+
+
+def test_run_context_rebuild_disabled_by_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_task(tmp_path, "# Plan\n- [ ] Step 1: edit `a.py`\n")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key-12345678901234567890")
+    monkeypatch.setattr(run_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(run_mod, "load_config", lambda _root: _make_cfg(verify=False))
+
+    ctx_calls = 0
+
+    def fake_ctx(_root: Path, *, allow_secrets: bool) -> tuple[int, str]:
+        nonlocal ctx_calls
+        ctx_calls += 1
+        return 0, "INITIAL_CTX"
+
+    monkeypatch.setattr(run_mod, "_run_ctx_command", fake_ctx)
+    monkeypatch.setattr(run_mod, "execute_request_text", lambda *_a, **_k: (0, "ctx"))
+
+    replies = [
+        _request_block("SIG: a.py"),
+        _request_block("READ: a.py"),
+        _request_block("GLOB: *.py"),
+        _patch_block("a.py", "x = 1", "x = 2"),
+    ]
+    monkeypatch.setattr(
+        run_mod,
+        "send_chat_turn_result",
+        lambda *_a, **_k: _turn_result(replies.pop(0)),
+    )
+
+    assert run_mod.main([]) == 0
+    assert ctx_calls == 1
+    out = capsys.readouterr().out
+    assert "REBUILD:" not in out
+    assert "rebuilds=" not in out
+    log_text = (tmp_path / run_mod.LAST_RUN_LOG_REL).read_text(encoding="utf-8")
+    assert "CONTEXT_REBUILD:" not in log_text
+    events, corrupt = load_telemetry_events(tmp_path)
+    assert corrupt == 0
+    assert events[-1]["ctx_rebuilds"] == 0
+
+
+def test_run_context_rebuild_success_preserves_error_summary_and_logs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as exc_zero:
+        run_mod.build_parser().parse_args(["--context-rebuild-turns", "0"])
+    assert exc_zero.value.code == 2
+
+    _write_task(tmp_path, "# Plan\n- [ ] Step 1: edit `a.py`\n")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    cfg = _make_cfg(verify=True, context_gc=False, context_keep_turns=1)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key-12345678901234567890")
+    monkeypatch.setattr(run_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(run_mod, "load_config", lambda _root: cfg)
+
+    ctx_outputs = [
+        (0, "INITIAL_CTX_MARKER\n" + ("pad\n" * 120)),
+        (0, "FRESH_CTX_V2"),
+    ]
+    monkeypatch.setattr(
+        run_mod,
+        "_run_ctx_command",
+        lambda _root, *, allow_secrets: ctx_outputs.pop(0),
+    )
+    monkeypatch.setattr(
+        run_mod,
+        "execute_request_text",
+        lambda *_a, **_k: (
+            0,
+            "### REQUEST Context (ai-kit)\n\n## File: a.py [sha:11111111]\n" + ("x = 1\n" * 150),
+        ),
+    )
+
+    verify_outcomes = [
+        (1, False, "FAILURES\nAssertionError: broken x"),
+        (0, True, ""),
+    ]
+    monkeypatch.setattr(
+        run_mod,
+        "run_verify_headless",
+        lambda *_a, **_k: verify_outcomes.pop(0),
+    )
+
+    replies = [
+        _patch_block("a.py", "x = 1", "x = 2"),
+        _request_block("READ: a.py"),
+        _patch_block("a.py", "x = 2", "x = 3"),
+    ]
+    conversations: list[list[ChatMessage]] = []
+
+    def fake_send(_cfg: RunConfig, msgs: list[ChatMessage], **_kw: object) -> LlmTurnResult:
+        conversations.append(list(msgs))
+        return _turn_result(replies.pop(0), input_tokens=80, output_tokens=20)
+
+    monkeypatch.setattr(run_mod, "send_chat_turn_result", fake_send)
+
+    assert run_mod.main(["--context-rebuild-turns", "2"]) == 0
+    assert ctx_outputs == []
+    assert len(conversations) == 3
+
+    rebuilt_conv = conversations[2]
+    assert rebuilt_conv[0].role == "user"
+    assert "FRESH_CTX_V2" in rebuilt_conv[0].content
+    assert "INITIAL_CTX_MARKER" not in rebuilt_conv[0].content
+    assert "Earlier Step Errors" in rebuilt_conv[0].content
+    assert "AssertionError: broken x" in rebuilt_conv[0].content
+    assert [m.role for m in rebuilt_conv] == ["user", "assistant", "user"]
+    assert _request_block("READ: a.py") == rebuilt_conv[1].content
+
+    out = capsys.readouterr().out
+    assert "REBUILD:-" in out
+    assert "rebuilds=1" in out
+
+    log_text = (tmp_path / run_mod.LAST_RUN_LOG_REL).read_text(encoding="utf-8")
+    assert "context_rebuild_turns=2" in log_text
+    assert "CONTEXT_REBUILD:" in log_text
+    assert "INITIAL_CTX_MARKER" in log_text
+
+    events, corrupt = load_telemetry_events(tmp_path)
+    assert corrupt == 0
+    ev = events[-1]
+    assert ev["ctx_rebuilds"] == 1
+    assert int(ev["gc_saved_tokens"]) > 0
+    summary = summarize_telemetry(events, corrupt_lines=corrupt)
+    assert "rebuilds=1" in format_telemetry_stats(summary)
+
+
+def test_run_context_rebuild_fallback_on_ctx_error_and_rate_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_task(tmp_path, "# Plan\n- [ ] Step 1: edit `a.py`\n")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key-12345678901234567890")
+    monkeypatch.setattr(run_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(
+        run_mod,
+        "load_config",
+        lambda _root: _make_cfg(verify=False, context_gc=False, context_rebuild_turns=2),
+    )
+
+    ctx_outputs = [
+        (0, "INITIAL_CTX"),
+        (1, ""),
+    ]
+    ctx_calls = 0
+
+    def fake_ctx(_root: Path, *, allow_secrets: bool) -> tuple[int, str]:
+        nonlocal ctx_calls
+        ctx_calls += 1
+        return ctx_outputs.pop(0)
+
+    monkeypatch.setattr(run_mod, "_run_ctx_command", fake_ctx)
+    monkeypatch.setattr(run_mod, "execute_request_text", lambda *_a, **_k: (0, "ctx"))
+
+    replies = [
+        _request_block("SIG: a.py"),
+        _request_block("READ: a.py"),
+        _request_block("GLOB: *.py"),
+        _patch_block("a.py", "x = 1", "x = 2"),
+    ]
+    conversations: list[list[ChatMessage]] = []
+
+    def fake_send(_cfg: RunConfig, msgs: list[ChatMessage], **_kw: object) -> LlmTurnResult:
+        conversations.append(list(msgs))
+        return _turn_result(replies.pop(0))
+
+    monkeypatch.setattr(run_mod, "send_chat_turn_result", fake_send)
+
+    assert run_mod.main([]) == 0
+    # Turn 1 (initial) + Turn 3 (failed rebuild); Turn 4 must not re-trigger within interval=2
+    assert ctx_calls == 2
+    assert len(conversations) == 4
+    assert conversations[2][0].content == "INITIAL_CTX"
+    assert len(conversations[2]) == 5
+
+    captured = capsys.readouterr()
+    assert "Не удалось пересобрать контекст" in captured.err
+    assert "REBUILD:" not in captured.out
+
+    log_text = (tmp_path / run_mod.LAST_RUN_LOG_REL).read_text(encoding="utf-8")
+    assert "CONTEXT_REBUILD: WARN" in log_text
+
+    events, corrupt = load_telemetry_events(tmp_path)
+    assert corrupt == 0
+    assert events[-1]["ctx_rebuilds"] == 0
+
+
+def test_run_context_rebuild_blocked_by_secrets_returns_2(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_task(tmp_path, "# Plan\n- [ ] Step 1: edit `a.py`\n")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key-12345678901234567890")
+    monkeypatch.setattr(run_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(
+        run_mod,
+        "load_config",
+        lambda _root: _make_cfg(verify=False, context_gc=False),
+    )
+    monkeypatch.setattr(secrets_mod.shutil, "which", lambda _exe: None)
+
+    aws_secret = "AKIA" + "0123456789ABCDEF"
+    ctx_outputs = [
+        (0, "CLEAN_INITIAL_CTX"),
+        (0, f"leaked_key = {aws_secret}"),
+    ]
+    monkeypatch.setattr(
+        run_mod,
+        "_run_ctx_command",
+        lambda _root, *, allow_secrets: ctx_outputs.pop(0),
+    )
+    monkeypatch.setattr(run_mod, "execute_request_text", lambda *_a, **_k: (0, "ctx"))
+
+    llm_calls = 0
+    replies = [
+        _request_block("SIG: a.py"),
+        _request_block("READ: a.py"),
+        _patch_block("a.py", "x = 1", "x = 2"),
+    ]
+
+    def fake_send(_cfg: RunConfig, _msgs: list[ChatMessage], **_kw: object) -> LlmTurnResult:
+        nonlocal llm_calls
+        llm_calls += 1
+        return _turn_result(replies.pop(0))
+
+    monkeypatch.setattr(run_mod, "send_chat_turn_result", fake_send)
+
+    assert run_mod.main(["--context-rebuild-turns", "2"]) == 2
+    assert llm_calls == 2
+
+    log_text = (tmp_path / run_mod.LAST_RUN_LOG_REL).read_text(encoding="utf-8")
+    assert "CONTEXT_REBUILD: blocked by secret scanner" in log_text
+    assert "stop_reason=secrets_blocked" in log_text
+
+    events, corrupt = load_telemetry_events(tmp_path)
+    assert corrupt == 0
+    assert events[-1]["rc"] == 2
+    assert events[-1]["stop_reason"] == "secrets_blocked"
+    assert events[-1]["ctx_rebuilds"] == 0

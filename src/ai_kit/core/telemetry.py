@@ -111,6 +111,9 @@ class TelemetrySummary:
     run_thought_tokens: int = 0
     run_tokens_estimated: int = 0
     run_avg_duration_ms: float | None = None
+    run_gc_masked_msgs: int = 0
+    run_gc_saved_tokens: int = 0
+    run_ctx_rebuilds: int = 0
 
 
 def _as_int(value: object) -> int | None:
@@ -196,6 +199,9 @@ _FIELD_SCHEMAS: dict[str, dict[str, str]] = {
         "tokens_estimated": "bool",
         "duration_ms": "non_neg_int",
         "stop_reason": "str",
+        "gc_masked_msgs": "non_neg_int",
+        "gc_saved_tokens": "non_neg_int",
+        "ctx_rebuilds": "non_neg_int",
     },
 }
 
@@ -401,6 +407,9 @@ def record_run_event(
     tokens_estimated: bool = False,
     duration_ms: int | None = None,
     stop_reason: str = "",
+    gc_masked_msgs: int = 0,
+    gc_saved_tokens: int = 0,
+    ctx_rebuilds: int = 0,
     extra: dict[str, object] | None = None,
 ) -> bool:
     payload: dict[str, object] = {
@@ -416,6 +425,9 @@ def record_run_event(
         "thought_tokens": thought_tokens,
         "tokens_estimated": tokens_estimated,
         "stop_reason": stop_reason,
+        "gc_masked_msgs": gc_masked_msgs,
+        "gc_saved_tokens": gc_saved_tokens,
+        "ctx_rebuilds": ctx_rebuilds,
     }
     if duration_ms is not None:
         payload["duration_ms"] = duration_ms
@@ -631,6 +643,9 @@ def _agg_run_events(
         "output_tokens": 0,
         "thought_tokens": 0,
         "tokens_estimated": 0,
+        "gc_masked_msgs": 0,
+        "gc_saved_tokens": 0,
+        "ctx_rebuilds": 0,
     }
     durations: list[int] = []
     sum_fields = (
@@ -640,6 +655,9 @@ def _agg_run_events(
         "input_tokens",
         "output_tokens",
         "thought_tokens",
+        "gc_masked_msgs",
+        "gc_saved_tokens",
+        "ctx_rebuilds",
     )
     for ev in events:
         rc = _as_int(ev.get("rc"))
@@ -731,6 +749,9 @@ def summarize_telemetry(
         run_thought_tokens=run_counts["thought_tokens"],
         run_tokens_estimated=run_counts["tokens_estimated"],
         run_avg_duration_ms=run_avg_duration,
+        run_gc_masked_msgs=run_counts["gc_masked_msgs"],
+        run_gc_saved_tokens=run_counts["gc_saved_tokens"],
+        run_ctx_rebuilds=run_counts["ctx_rebuilds"],
     )
 
 
@@ -744,40 +765,76 @@ def _format_tier_count(count: int, share: float | None) -> str:
     return f"{count} ({share * 100:.1f}%)"
 
 
-def format_telemetry_stats(summary: TelemetrySummary) -> str:
-    lines = [
-        f"📊 Телеметрия (событий: {summary.total_events}, битых строк: {summary.corrupt_lines})"
-    ]
-
+def _format_ctx_telemetry_line(summary: TelemetrySummary) -> str:
     if (
         summary.ctx_tokens_avg is not None
         and summary.ctx_tokens_median is not None
         and summary.ctx_tokens_min is not None
         and summary.ctx_tokens_max is not None
     ):
-        lines.append(
+        return (
             f"- ai-ctx: {summary.ctx_count} | объём (tokens): "
             f"avg={summary.ctx_tokens_avg:.0f}, "
             f"median={summary.ctx_tokens_median:.0f}, "
             f"range={summary.ctx_tokens_min}..{summary.ctx_tokens_max}"
         )
-    else:
-        lines.append(f"- ai-ctx: {summary.ctx_count}")
+    return f"- ai-ctx: {summary.ctx_count}"
 
-    lines.append(
-        f"- REQUEST: {summary.request_count} | "
-        f"на ai-ctx: {_format_ratio(summary.requests_per_ctx)} | "
-        f"на применённый PATCH: {_format_ratio(summary.requests_per_applied_patch)} | "
-        f"truncated: {summary.request_truncated} | "
-        f"unchanged: {summary.request_unchanged}"
-    )
 
-    lines.append(
-        f"- PATCH: {summary.patch_count} | "
-        f"applied: {summary.patch_applied} | "
-        f"rejected: {summary.patch_rejected} | "
-        f"security: {summary.patch_security}"
-    )
+def _format_run_telemetry_lines(summary: TelemetrySummary) -> list[str]:
+    if summary.run_count <= 0:
+        return []
+    lines = [
+        (
+            f"- RUN: {summary.run_count} | "
+            f"ok: {summary.run_ok} | "
+            f"failed: {summary.run_failed} | "
+            f"steps: {summary.run_steps_completed} | "
+            f"turns: {summary.run_turns} | "
+            f"verify_fails: {summary.run_verify_fails}"
+        )
+    ]
+    token_parts = [
+        f"in={summary.run_input_tokens}",
+        f"out={summary.run_output_tokens}",
+        f"thought={summary.run_thought_tokens}",
+    ]
+    if summary.run_tokens_estimated > 0:
+        token_parts.append(f"est={summary.run_tokens_estimated}")
+    detail = f"  tokens: {', '.join(token_parts)}"
+    if summary.run_avg_duration_ms is not None:
+        detail += f" | duration_ms (avg): {summary.run_avg_duration_ms:.0f} ms"
+    lines.append(detail)
+    gc_parts: list[str] = []
+    if summary.run_gc_masked_msgs > 0:
+        gc_parts.append(f"masked={summary.run_gc_masked_msgs}")
+    if summary.run_gc_saved_tokens > 0:
+        gc_parts.append(f"saved_tokens={summary.run_gc_saved_tokens}")
+    if summary.run_ctx_rebuilds > 0:
+        gc_parts.append(f"rebuilds={summary.run_ctx_rebuilds}")
+    if gc_parts:
+        lines.append(f"  gc: {', '.join(gc_parts)}")
+    return lines
+
+
+def format_telemetry_stats(summary: TelemetrySummary) -> str:
+    lines = [
+        f"📊 Телеметрия (событий: {summary.total_events}, битых строк: {summary.corrupt_lines})",
+        _format_ctx_telemetry_line(summary),
+        (
+            f"- REQUEST: {summary.request_count} | "
+            f"на ai-ctx: {_format_ratio(summary.requests_per_ctx)} | "
+            f"на применённый PATCH: {_format_ratio(summary.requests_per_applied_patch)} | "
+            f"truncated: {summary.request_truncated} | "
+            f"unchanged: {summary.request_unchanged}"
+        ),
+        (
+            f"- PATCH: {summary.patch_count} | "
+            f"applied: {summary.patch_applied} | "
+            f"rejected: {summary.patch_rejected} | "
+            f"security: {summary.patch_security}"
+        ),
+    ]
     if summary.patch_failure_kinds:
         top_items = list(summary.patch_failure_kinds.items())[:_TOP_FAILURES_LIMIT]
         top_str = ", ".join(f"{kind}={count}" for kind, count in top_items)
@@ -803,25 +860,5 @@ def format_telemetry_stats(summary: TelemetrySummary) -> str:
         if dur_parts:
             lines.append(f"  duration_ms (avg): {', '.join(dur_parts)}")
 
-    if summary.run_count > 0:
-        lines.append(
-            f"- RUN: {summary.run_count} | "
-            f"ok: {summary.run_ok} | "
-            f"failed: {summary.run_failed} | "
-            f"steps: {summary.run_steps_completed} | "
-            f"turns: {summary.run_turns} | "
-            f"verify_fails: {summary.run_verify_fails}"
-        )
-        token_parts = [
-            f"in={summary.run_input_tokens}",
-            f"out={summary.run_output_tokens}",
-            f"thought={summary.run_thought_tokens}",
-        ]
-        if summary.run_tokens_estimated > 0:
-            token_parts.append(f"est={summary.run_tokens_estimated}")
-        detail = f"  tokens: {', '.join(token_parts)}"
-        if summary.run_avg_duration_ms is not None:
-            detail += f" | duration_ms (avg): {summary.run_avg_duration_ms:.0f} ms"
-        lines.append(detail)
-
+    lines.extend(_format_run_telemetry_lines(summary))
     return "\n".join(lines)

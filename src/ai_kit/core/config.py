@@ -22,6 +22,11 @@ class RunConfig:
     verify_two_tier: bool = True
     verify_cmd: str | None = None
     verify_cmds: list[str] = field(default_factory=list)
+    context_gc: bool = True
+    context_keep_turns: int = 3
+    context_gc_trigger_tokens: int | None = None
+    context_gc_min_saved_tokens: int = 1000
+    context_rebuild_turns: int | None = None
 
 
 @dataclass(slots=True)
@@ -105,8 +110,22 @@ def _merge_run_strings(run_cfg: RunConfig, data: dict[str, object]) -> None:
         run_cfg.verify_cmd = verify_cmd
 
 
+def _merge_run_context(run_cfg: RunConfig, data: dict[str, object]) -> None:
+    if (context_gc := _parse_bool(data.get("context_gc"))) is not None:
+        run_cfg.context_gc = context_gc
+    if (context_keep_turns := _parse_positive_int(data.get("context_keep_turns"))) is not None:
+        run_cfg.context_keep_turns = context_keep_turns
+    if (trigger_tokens := _parse_positive_int(data.get("context_gc_trigger_tokens"))) is not None:
+        run_cfg.context_gc_trigger_tokens = trigger_tokens
+    if (min_saved := _parse_positive_int(data.get("context_gc_min_saved_tokens"))) is not None:
+        run_cfg.context_gc_min_saved_tokens = min_saved
+    if (rebuild_turns := _parse_positive_int(data.get("context_rebuild_turns"))) is not None:
+        run_cfg.context_rebuild_turns = rebuild_turns
+
+
 def _merge_run_config(run_cfg: RunConfig, data: dict[str, object]) -> None:
     _merge_run_strings(run_cfg, data)
+    _merge_run_context(run_cfg, data)
     if (timeout_sec := _parse_positive_int(data.get("timeout_sec"))) is not None:
         run_cfg.timeout_sec = timeout_sec
     if (max_turns := _parse_positive_int(data.get("max_turns"))) is not None:

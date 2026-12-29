@@ -12,6 +12,14 @@ from pathlib import Path
 
 from ai_kit.core.cli_io import estimate_tokens
 from ai_kit.core.config import AiKitConfig, RunConfig, load_config
+from ai_kit.core.context_gc import (
+    ContextGcConfig,
+    GcStats,
+    TrackedMessage,
+    apply_context_gc,
+    build_rebuild_messages,
+    count_gc_refetches,
+)
 from ai_kit.core.contracts import is_patch_payload, is_request_payload, normalize_newlines
 from ai_kit.core.git_repo import find_repo_root, run_git, safe_resolve_repo_path
 from ai_kit.core.llm_client import (
@@ -68,6 +76,7 @@ class _RunOptions:
     run_diff: bool
     verbose: bool = False
     max_verify_attempts: int = _MAX_VERIFY_TOTAL_FAILURES_STOP
+    context_gc: bool = True
 
 
 @dataclass(slots=True)
@@ -79,6 +88,10 @@ class _RunStats:
     thought_tokens: int = 0
     has_estimated: bool = False
     duration_ms: int = 0
+    gc_masked_msgs: int = 0
+    gc_saved_tokens: int = 0
+    ctx_rebuilds: int = 0
+    gc_refetches: int = 0
 
     def add_usage(self, result: LlmTurnResult) -> None:
         self.input_tokens += result.usage.input_tokens
@@ -97,6 +110,10 @@ class _RunStats:
         if other.has_estimated:
             self.has_estimated = True
         self.duration_ms += other.duration_ms
+        self.gc_masked_msgs += other.gc_masked_msgs
+        self.gc_saved_tokens += other.gc_saved_tokens
+        self.ctx_rebuilds += other.ctx_rebuilds
+        self.gc_refetches += other.gc_refetches
 
 
 @dataclass(slots=True)
@@ -113,6 +130,7 @@ class _TurnOutcome:
     feedback: str | None
     verify_fail_count: int
     label: str
+    feedback_kind: str = ""
     verify_failed: bool = False
     stop_reason: str = ""
     stop_detail: str = ""
@@ -187,11 +205,7 @@ def _positive_int(raw: str) -> int:
     return value
 
 
-def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        prog="ai-run",
-        description="Headless LLM/CLI runner for executing .ai/current-task.md steps",
-    )
+def _add_backend_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "-n",
         "--dry-run",
@@ -208,6 +222,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--api-key-env", default="", help="Override [run].api_key_env")
     p.add_argument("--cli-cmd", default="", help="Override [run].cli_cmd")
     p.add_argument("--timeout", type=_positive_int, default=None, help="Override [run].timeout_sec")
+
+
+def _add_run_limit_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--max-turns",
         type=_positive_int,
@@ -247,6 +264,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Always run full verification instead of fast two-tier verify",
     )
     p.add_argument("--verify-cmd", default="", help="Custom shell command for verification")
+
+
+def _add_policy_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--allow-test",
         action="store_true",
@@ -273,6 +293,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Ignore [sha:...] drift checks on FILE: headers",
     )
     p.add_argument(
+        "--no-context-gc",
+        action="store_true",
+        help="Disable context garbage collection (observation masking)",
+    )
+    p.add_argument(
+        "--context-rebuild-turns",
+        type=_positive_int,
+        default=None,
+        help="Rebuild fresh context via ai-ctx every N turns (default: disabled)",
+    )
+    p.add_argument(
         "--diff",
         action="store_true",
         help="Run `ai-diff -N` at the end of a successful run",
@@ -283,6 +314,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print detailed dialog transcript to stdout (also saved to .ai/last-run.log)",
     )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="ai-run",
+        description="Headless LLM/CLI runner for executing .ai/current-task.md steps",
+    )
+    _add_backend_arguments(p)
+    _add_run_limit_arguments(p)
+    _add_policy_arguments(p)
     return p
 
 
@@ -338,14 +379,19 @@ def _merge_cli_run_config(args: argparse.Namespace, cfg: AiKitConfig) -> RunConf
         full_verify=bool(args.full_verify or base.full_verify),
         verify_cmd=verify_cmd,
         verify_cmds=verify_cmds,
+        context_gc=False if args.no_context_gc else base.context_gc,
+        context_rebuild_turns=_pick_opt_int(
+            args.context_rebuild_turns, base.context_rebuild_turns
+        ),
     )
 
 
 def _build_run_options(args: argparse.Namespace, cfg: AiKitConfig) -> _RunOptions:
     cfg_max_req = cfg.max_req_tokens if cfg.max_req_tokens is not None else cfg.max_tokens_ctx
     max_req_tokens = args.max_req_tokens if args.max_req_tokens is not None else cfg_max_req
+    run_cfg = _merge_cli_run_config(args, cfg)
     return _RunOptions(
-        run_cfg=_merge_cli_run_config(args, cfg),
+        run_cfg=run_cfg,
         max_req_tokens=max_req_tokens,
         dry_run=bool(args.dry_run),
         allow_test=bool(args.allow_test),
@@ -356,6 +402,17 @@ def _build_run_options(args: argparse.Namespace, cfg: AiKitConfig) -> _RunOption
         run_diff=bool(args.diff),
         verbose=bool(args.verbose),
         max_verify_attempts=args.max_verify_attempts,
+        context_gc=run_cfg.context_gc,
+    )
+
+
+def _build_gc_config(opts: _RunOptions) -> ContextGcConfig:
+    cfg = opts.run_cfg
+    return ContextGcConfig(
+        keep_recent_turns=cfg.context_keep_turns,
+        trigger_tokens=cfg.context_gc_trigger_tokens,
+        min_saved_tokens=cfg.context_gc_min_saved_tokens,
+        enabled=opts.context_gc and cfg.context_gc,
     )
 
 
@@ -494,6 +551,8 @@ def _format_turn_status(
     msg_count: int,
     label: str,
     result: LlmTurnResult | None = None,
+    gc_stats: GcStats | None = None,
+    rebuild_saved_tokens: int | None = None,
 ) -> str:
     parts = [f"  [{turn}/{max_turns}] ctx=~{ctx_tokens} ({msg_count} msg)", label]
     if result is not None:
@@ -509,6 +568,10 @@ def _format_turn_status(
         if flag:
             parts.append(flag)
         parts.append(_format_duration(result.duration_ms))
+    if gc_stats is not None and gc_stats.triggered and gc_stats.saved_tokens > 0:
+        parts.append(f"GC:-{gc_stats.saved_tokens}t ({gc_stats.masked_messages} msg)")
+    if rebuild_saved_tokens is not None:
+        parts.append(f"REBUILD:-{rebuild_saved_tokens}t")
     return " | ".join(parts)
 
 
@@ -524,6 +587,12 @@ def _format_stats_summary(stats: _RunStats) -> str:
         parts.append(f"verify-провалов={stats.verify_failures}")
     parts.append(tokens)
     parts.append(_format_duration(stats.duration_ms))
+    if stats.gc_masked_msgs > 0 or stats.gc_saved_tokens > 0:
+        parts.append(f"gc=-{stats.gc_saved_tokens}t ({stats.gc_masked_msgs} msg)")
+    if stats.gc_refetches > 0:
+        parts.append(f"gc_refetches={stats.gc_refetches}")
+    if stats.ctx_rebuilds > 0:
+        parts.append(f"rebuilds={stats.ctx_rebuilds}")
     return ", ".join(parts)
 
 
@@ -611,13 +680,25 @@ def _print_abort_diagnostics(
 def _format_run_header(opts: _RunOptions) -> str:
     ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     cfg = opts.run_cfg
+    gc_enabled = opts.context_gc and cfg.context_gc
+    gc_parts = [f"context_gc={gc_enabled}"]
+    if gc_enabled:
+        if cfg.context_keep_turns > 0:
+            gc_parts.append(f"gc_keep_turns={cfg.context_keep_turns}")
+        if cfg.context_gc_trigger_tokens is not None and cfg.context_gc_trigger_tokens > 0:
+            gc_parts.append(f"gc_trigger_tokens={cfg.context_gc_trigger_tokens}")
+        if cfg.context_gc_min_saved_tokens > 0:
+            gc_parts.append(f"gc_min_saved={cfg.context_gc_min_saved_tokens}")
+    if cfg.context_rebuild_turns is not None:
+        gc_parts.append(f"context_rebuild_turns={cfg.context_rebuild_turns}")
     return (
         f"=== ai-run session {ts} ===\n"
         f"backend={cfg.backend} model={cfg.model or '-'} "
         f"max_turns={cfg.max_turns} max_total_turns={cfg.max_total_turns or '-'} "
         f"max_verify_attempts={opts.max_verify_attempts} "
         f"verify={cfg.verify} full_verify={cfg.full_verify} "
-        f"allow_test={opts.allow_test} allow_secrets={opts.allow_secrets}"
+        f"allow_test={opts.allow_test} allow_secrets={opts.allow_secrets} "
+        f"{' '.join(gc_parts)}"
     )
 
 
@@ -646,6 +727,9 @@ def _record_run_summary(
     stats: _RunStats,
     stop_reason: str,
 ) -> None:
+    extra: dict[str, object] | None = (
+        {"gc_refetches": stats.gc_refetches} if stats.gc_refetches > 0 else None
+    )
     record_run_event(
         repo_root,
         rc=rc,
@@ -661,6 +745,10 @@ def _record_run_summary(
         tokens_estimated=stats.has_estimated,
         duration_ms=stats.duration_ms,
         stop_reason=stop_reason,
+        gc_masked_msgs=stats.gc_masked_msgs,
+        gc_saved_tokens=stats.gc_saved_tokens,
+        ctx_rebuilds=stats.ctx_rebuilds,
+        extra=extra,
     )
 
 
@@ -723,13 +811,21 @@ def _handle_request_reply(
     if req_rc != 0:
         err_msg = normalize_newlines(req_response or "Ошибка выполнения REQUEST.")
         print(f"⚠️  {err_msg}", file=sys.stderr)
-        return _TurnOutcome(0, False, err_msg, verify_fail_count, label=f"{req_label} -> ERROR")
+        return _TurnOutcome(
+            0,
+            False,
+            err_msg,
+            verify_fail_count,
+            label=f"{req_label} -> ERROR",
+            feedback_kind="request_error",
+        )
     return _TurnOutcome(
         0,
         False,
         normalize_newlines(req_response),
         verify_fail_count,
         label=req_label,
+        feedback_kind="request",
     )
 
 
@@ -759,7 +855,14 @@ def _handle_patch_reply(
     )
     if patch_rc != 0:
         feedback = normalize_newlines(format_patch_reject_feedback(reject_errors))
-        return _TurnOutcome(0, False, feedback, verify_fail_count, label="REJECT")
+        return _TurnOutcome(
+            0,
+            False,
+            feedback,
+            verify_fail_count,
+            label="REJECT",
+            feedback_kind="patch_reject",
+        )
 
     undo_snapshot = snap_out[0] if snap_out else None
     if not opts.run_cfg.verify:
@@ -877,6 +980,7 @@ def _evaluate_verify_failure(
         feedback,
         next_attempt,
         label="PATCH -> verify FAIL",
+        feedback_kind="verify_fail",
         verify_failed=True,
         undo_snapshot=undo_snapshot,
     )
@@ -904,7 +1008,14 @@ def _process_assistant_reply(
         feedback = normalize_newlines(
             format_patch_reject_feedback([PatchFailure(idx=0, rel_path="", reason=msg)])
         )
-        return _TurnOutcome(0, False, feedback, verify_fail_count, label="MIXED")
+        return _TurnOutcome(
+            0,
+            False,
+            feedback,
+            verify_fail_count,
+            label="MIXED",
+            feedback_kind="patch_reject",
+        )
 
     if has_req:
         return _handle_request_reply(
@@ -929,7 +1040,14 @@ def _process_assistant_reply(
         "В ответе не найдены блоки REQUEST, FILE/SEARCH/REPLACE или WRITE/CONTENT.\n"
         "Верни либо блок <<<<<<< REQUEST ... >>>>>>> END, либо правки FILE:/WRITE:."
     )
-    return _TurnOutcome(0, False, feedback, verify_fail_count, label="NO_PAYLOAD")
+    return _TurnOutcome(
+        0,
+        False,
+        feedback,
+        verify_fail_count,
+        label="NO_PAYLOAD",
+        feedback_kind="no_payload",
+    )
 
 
 def _complete_step(
@@ -988,6 +1106,107 @@ def _check_turn_limits(
     return None
 
 
+def _extract_first_two_lines(text: str) -> tuple[str, str]:
+    first = ""
+    for raw_line in normalize_newlines(text).splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("```"):
+            continue
+        if not first:
+            first = stripped
+            if first.startswith("[GC:"):
+                return first, ""
+        else:
+            return first, stripped
+    return first, ""
+
+
+def _format_dropped_error_line(msg: TrackedMessage) -> str | None:
+    first, detail = _extract_first_two_lines(msg.content)
+    if not first:
+        return None
+    if first.startswith("[GC:"):
+        return f"- {first}"
+    snippet = f"{first}: {detail}" if detail else first
+    if len(snippet) > _MAX_FALLBACK_SIG_LEN:
+        snippet = f"{snippet[: _MAX_FALLBACK_SIG_LEN - 3]}..."
+    return f"- turn {msg.turn} ({msg.kind}): {snippet}"
+
+
+def _summarize_dropped_errors(
+    history: Sequence[TrackedMessage],
+    rebuilt: Sequence[TrackedMessage],
+) -> str:
+    kept_ids = {id(msg) for msg in rebuilt[1:]}
+    lines = [
+        line
+        for msg in history[1:]
+        if id(msg) not in kept_ids
+        and msg.kind in ("verify_fail", "patch_reject")
+        and (line := _format_dropped_error_line(msg)) is not None
+    ]
+    if not lines:
+        return ""
+    return "### Earlier Step Errors (summary)\n" + "\n".join(lines)
+
+
+def _try_rebuild_context(
+    repo_root: Path,
+    opts: _RunOptions,
+    tracked: list[TrackedMessage],
+    *,
+    turn: int,
+    step_stats: _RunStats,
+    run_log: _RunLog,
+    diag: _AbortDiag,
+) -> tuple[int, int | None]:
+    max_turns = opts.run_cfg.max_turns
+    ctx_rc, fresh_context = _run_ctx_command(repo_root, allow_secrets=opts.allow_secrets)
+    if ctx_rc != 0 or not fresh_context.strip():
+        warn = (
+            f"Не удалось пересобрать контекст на ходе {turn}/{max_turns} "
+            f"(rc={ctx_rc}) — продолжаю с текущим контекстом."
+        )
+        print(f"⚠️  {warn}", file=sys.stderr)
+        run_log.write(
+            f"\n--- [Turn {turn}/{max_turns}] CONTEXT_REBUILD: WARN ({warn}) ---",
+            echo=False,
+        )
+        return 0, None
+
+    if not _guard_outgoing(fresh_context, allow_secrets=opts.allow_secrets):
+        run_log.write(
+            f"\n--- [Turn {turn}/{max_turns}] CONTEXT_REBUILD: blocked by secret scanner ---",
+            echo=False,
+        )
+        diag.reason = "secrets_blocked"
+        diag.detail = f"секреты в пересобранном контексте ai-ctx (ход {turn}/{max_turns})"
+        return 2, None
+
+    before_tokens = sum(estimate_tokens(msg.content) for msg in tracked)
+    rebuilt = build_rebuild_messages(
+        fresh_context,
+        tracked,
+        keep_recent_turns=opts.run_cfg.context_keep_turns,
+    )
+    err_summary = _summarize_dropped_errors(tracked, rebuilt)
+    if err_summary and rebuilt:
+        rebuilt[0] = replace(rebuilt[0], content=f"{rebuilt[0].content}\n\n{err_summary}")
+
+    after_tokens = sum(estimate_tokens(msg.content) for msg in rebuilt)
+    saved_tokens = max(0, before_tokens - after_tokens)
+    tracked[:] = rebuilt
+    step_stats.ctx_rebuilds += 1
+    step_stats.gc_saved_tokens += saved_tokens
+    run_log.write(
+        f"\n--- [Turn {turn}/{max_turns}] CONTEXT_REBUILD: "
+        f"kept_msgs={len(rebuilt) - 1} saved_tokens={saved_tokens} "
+        f"({before_tokens}->{after_tokens}) ---",
+        echo=False,
+    )
+    return 0, saved_tokens
+
+
 def _fetch_llm_reply(
     repo_root: Path,
     run_cfg: RunConfig,
@@ -1001,25 +1220,77 @@ def _fetch_llm_reply(
     return replace(result, text=normalize_newlines(result.text))
 
 
-def _execute_step_turn(
+def _prepare_turn_context(
+    repo_root: Path,
+    opts: _RunOptions,
+    messages: list[ChatMessage],
+    tracked: list[TrackedMessage],
+    *,
+    turn: int,
+    last_rebuild_turn: int,
+    step_stats: _RunStats,
+    run_log: _RunLog,
+    diag: _AbortDiag,
+) -> tuple[int, int, GcStats, int | None]:
+    max_turns = opts.run_cfg.max_turns
+    rebuild_turns = opts.run_cfg.context_rebuild_turns
+    rebuild_saved_tokens: int | None = None
+    if (
+        rebuild_turns is not None
+        and rebuild_turns > 0
+        and (turn - last_rebuild_turn) >= rebuild_turns
+    ):
+        last_rebuild_turn = turn
+        rebuild_rc, rebuild_saved_tokens = _try_rebuild_context(
+            repo_root,
+            opts,
+            tracked,
+            turn=turn,
+            step_stats=step_stats,
+            run_log=run_log,
+            diag=diag,
+        )
+        if rebuild_rc != 0:
+            return rebuild_rc, last_rebuild_turn, GcStats(), None
+        if rebuild_saved_tokens is not None:
+            messages[:] = [ChatMessage(role=msg.role, content=msg.content) for msg in tracked]
+
+    new_tracked, gc_stats = apply_context_gc(
+        tracked,
+        _build_gc_config(opts),
+        current_turn=max(0, turn - 1),
+    )
+    if gc_stats.triggered:
+        tracked[:] = new_tracked
+        messages[:] = [ChatMessage(role=msg.role, content=msg.content) for msg in tracked]
+        step_stats.gc_masked_msgs += gc_stats.masked_messages
+        step_stats.gc_saved_tokens += gc_stats.saved_tokens
+        run_log.write(
+            f"\n--- [Turn {turn}/{max_turns}] CONTEXT_GC: "
+            f"masked_msgs={gc_stats.masked_messages} "
+            f"masked_sections={gc_stats.masked_sections} "
+            f"saved_tokens={gc_stats.saved_tokens} "
+            f"({gc_stats.before_tokens}->{gc_stats.after_tokens}) ---",
+            echo=False,
+        )
+    return 0, last_rebuild_turn, gc_stats, rebuild_saved_tokens
+
+
+def _request_assistant_reply(
     repo_root: Path,
     opts: _RunOptions,
     messages: list[ChatMessage],
     *,
-    active: TaskStep,
-    total_steps: int,
     turn: int,
-    verify_fail_count: int,
-    verify_fail_counts: dict[str, int],
+    ctx_tokens: int,
+    msg_count: int,
+    gc_stats: GcStats,
+    rebuild_saved_tokens: int | None,
     step_stats: _RunStats,
     run_log: _RunLog,
     diag: _AbortDiag,
-) -> tuple[int, bool, int]:
-    ctx_tokens = _estimate_messages_tokens(messages)
-    msg_count = len(messages)
+) -> LlmTurnResult | None:
     max_turns = opts.run_cfg.max_turns
-    step_stats.turns += 1
-
     result = _fetch_llm_reply(repo_root, opts.run_cfg, messages)
     if result is None:
         run_log.write(f"\n--- [Turn {turn}/{max_turns}] ERROR: llm_error ---", echo=False)
@@ -1030,15 +1301,16 @@ def _execute_step_turn(
                 ctx_tokens=ctx_tokens,
                 msg_count=msg_count,
                 label="ERROR",
+                gc_stats=gc_stats,
+                rebuild_saved_tokens=rebuild_saved_tokens,
             )
         )
         diag.reason = "llm_error"
         diag.detail = f"ошибка бэкенда {opts.run_cfg.backend} (ход {turn}/{max_turns})"
-        return 1, False, verify_fail_count
+        return None
 
     step_stats.add_usage(result)
-    reply = result.text
-    if not reply.strip():
+    if not result.text.strip():
         run_log.write(
             f"\n--- [Turn {turn}/{max_turns}] ASSISTANT (empty) | ERROR: empty_reply ---",
             echo=False,
@@ -1051,17 +1323,75 @@ def _execute_step_turn(
                 msg_count=msg_count,
                 label="ERROR",
                 result=result,
+                gc_stats=gc_stats,
+                rebuild_saved_tokens=rebuild_saved_tokens,
             )
         )
         print("❌ Получен пустой ответ от LLM.", file=sys.stderr)
         diag.reason = "empty_reply"
         diag.detail = f"пустой ответ от бэкенда {opts.run_cfg.backend} (ход {turn}/{max_turns})"
-        return 1, False, verify_fail_count
+        return None
 
+    return result
+
+
+def _execute_step_turn(
+    repo_root: Path,
+    opts: _RunOptions,
+    messages: list[ChatMessage],
+    tracked: list[TrackedMessage],
+    *,
+    active: TaskStep,
+    total_steps: int,
+    turn: int,
+    verify_fail_count: int,
+    verify_fail_counts: dict[str, int],
+    step_stats: _RunStats,
+    run_log: _RunLog,
+    diag: _AbortDiag,
+    last_rebuild_turn: int = 1,
+) -> tuple[int, bool, int, int]:
+    max_turns = opts.run_cfg.max_turns
+    prep_rc, last_rebuild_turn, gc_stats, rebuild_saved_tokens = _prepare_turn_context(
+        repo_root,
+        opts,
+        messages,
+        tracked,
+        turn=turn,
+        last_rebuild_turn=last_rebuild_turn,
+        step_stats=step_stats,
+        run_log=run_log,
+        diag=diag,
+    )
+    if prep_rc != 0:
+        return prep_rc, False, verify_fail_count, last_rebuild_turn
+
+    ctx_tokens = _estimate_messages_tokens(messages)
+    msg_count = len(messages)
+    step_stats.turns += 1
+
+    result = _request_assistant_reply(
+        repo_root,
+        opts,
+        messages,
+        turn=turn,
+        ctx_tokens=ctx_tokens,
+        msg_count=msg_count,
+        gc_stats=gc_stats,
+        rebuild_saved_tokens=rebuild_saved_tokens,
+        step_stats=step_stats,
+        run_log=run_log,
+        diag=diag,
+    )
+    if result is None:
+        return 1, False, verify_fail_count, last_rebuild_turn
+
+    reply = result.text
     run_log.write(
         f"\n--- [Turn {turn}/{max_turns}] ASSISTANT ({_format_assistant_meta(result)}) ---\n{reply}"
     )
     messages.append(ChatMessage(role="assistant", content=reply))
+    tracked.append(TrackedMessage(role="assistant", content=reply, turn=turn, kind="assistant"))
     outcome = _process_assistant_reply(
         repo_root,
         opts,
@@ -1084,32 +1414,39 @@ def _execute_step_turn(
             msg_count=msg_count,
             label=outcome.label,
             result=result,
+            gc_stats=gc_stats,
+            rebuild_saved_tokens=rebuild_saved_tokens,
         )
     )
-    return _apply_turn_outcome(
+    turn_rc, finished, next_verify_fail_count = _apply_turn_outcome(
         repo_root,
         opts,
         messages,
+        tracked,
         outcome=outcome,
         reply=reply,
         active=active,
         total_steps=total_steps,
         turn=turn,
+        step_stats=step_stats,
         run_log=run_log,
         diag=diag,
     )
+    return turn_rc, finished, next_verify_fail_count, last_rebuild_turn
 
 
 def _apply_turn_outcome(
     repo_root: Path,
     opts: _RunOptions,
     messages: list[ChatMessage],
+    tracked: list[TrackedMessage],
     *,
     outcome: _TurnOutcome,
     reply: str,
     active: TaskStep,
     total_steps: int,
     turn: int,
+    step_stats: _RunStats,
     run_log: _RunLog,
     diag: _AbortDiag,
 ) -> tuple[int, bool, int]:
@@ -1136,11 +1473,23 @@ def _apply_turn_outcome(
         diag.reason = "secrets_blocked"
         diag.detail = f"секреты в исходящем сообщении (ход {turn}/{max_turns})"
         return 2, False, outcome.verify_fail_count
+    if outcome.feedback_kind == "request":
+        refetches = count_gc_refetches(tracked, outcome.feedback)
+        if refetches > 0:
+            step_stats.gc_refetches += refetches
     fb_kind = "REQUEST response" if outcome.label.startswith("REQUEST") else "feedback"
     run_log.write(
         f"\n--- USER ({fb_kind}, after turn {turn}/{max_turns}) ---\n{outcome.feedback}"
     )
     messages.append(ChatMessage(role="user", content=outcome.feedback))
+    tracked.append(
+        TrackedMessage(
+            role="user",
+            content=outcome.feedback,
+            turn=turn,
+            kind=outcome.feedback_kind,
+        )
+    )
     return 0, False, outcome.verify_fail_count
 
 
@@ -1177,9 +1526,13 @@ def _run_single_step(
         f"\n--- [Turn 1/{opts.run_cfg.max_turns}] USER (initial context) ---\n{prompt_text}"
     )
     messages: list[ChatMessage] = [ChatMessage(role="user", content=prompt_text)]
+    tracked: list[TrackedMessage] = [
+        TrackedMessage(role="user", content=prompt_text, turn=0, kind="initial")
+    ]
     step_turns = 0
     verify_fail_count = 0
     verify_fail_counts: dict[str, int] = {}
+    last_rebuild_turn = 1
 
     while True:
         limit = _check_turn_limits(
@@ -1194,10 +1547,11 @@ def _run_single_step(
             _print_step_summary(active, plan.total_steps, step_stats, rc=1)
             return 1, step_stats
         step_turns += 1
-        turn_rc, finished, verify_fail_count = _execute_step_turn(
+        turn_rc, finished, verify_fail_count, last_rebuild_turn = _execute_step_turn(
             repo_root,
             opts,
             messages,
+            tracked,
             active=active,
             total_steps=plan.total_steps,
             turn=step_turns,
@@ -1206,6 +1560,7 @@ def _run_single_step(
             step_stats=step_stats,
             run_log=run_log,
             diag=diag,
+            last_rebuild_turn=last_rebuild_turn,
         )
         if turn_rc != 0 or finished:
             _print_step_summary(active, plan.total_steps, step_stats, rc=turn_rc)
