@@ -152,6 +152,7 @@ def test_send_chat_turn_openai_success_and_crlf() -> None:
     headers = captured["headers"]
     assert isinstance(headers, dict)
     assert headers["authorization"] == "Bearer sk-123"
+    assert headers["user-agent"] == "ai-kit/0.1.0"
     assert captured["body"] == {
         "model": "gpt-4o-mini",
         "messages": [
@@ -196,6 +197,7 @@ def test_send_chat_turn_gemini_success() -> None:
     headers = captured["headers"]
     assert isinstance(headers, dict)
     assert headers["x-goog-api-key"] == "gem-secret"
+    assert headers["user-agent"] == "ai-kit/0.1.0"
     assert captured["body"] == {
         "systemInstruction": {"parts": [{"text": "rules"}]},
         "contents": [

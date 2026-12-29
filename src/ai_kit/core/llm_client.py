@@ -36,6 +36,7 @@ _DEFAULT_API_KEY_ENV: dict[str, str] = {
 _ANTHROPIC_VERSION = "2023-06-01"
 _ANTHROPIC_MAX_TOKENS = 8192
 _MAX_ERROR_DETAIL = 400
+_DEFAULT_USER_AGENT = "ai-kit/0.1.0"
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,8 +327,11 @@ def _perform_http_post(
     timeout_sec: int,
     urlopen_fn: Callable[..., _HttpResponse],
 ) -> dict[str, object]:
+    req_headers = dict(headers)
+    if not any(k.lower() == "user-agent" for k in req_headers):
+        req_headers["User-Agent"] = _DEFAULT_USER_AGENT
     body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
+    req = urllib.request.Request(url, data=body_bytes, headers=req_headers, method="POST")
     try:
         with urlopen_fn(req, timeout=timeout_sec) as resp:
             raw = resp.read()
