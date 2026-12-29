@@ -25,6 +25,7 @@ def test_ai_kit_config_defaults_and_slots() -> None:
     assert cfg_a.extra_excludes == []
     assert cfg_a.verify_cmd is None
     assert cfg_a.verify_cmds == []
+    assert cfg_a.verify_two_tier is True
     assert cfg_a.auto_diff == ""
 
     cfg_a.extra_packages.append("pkg")
@@ -320,3 +321,25 @@ def test_load_config_verify_cmds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     both = config.load_config(repo)
     assert both.verify_cmd == "pytest tests/unit"
     assert both.verify_cmds == ["mypy src"]
+
+
+def test_load_config_verify_two_tier(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    monkeypatch.setattr(config.Path, "home", lambda: home)
+
+    _write_toml(
+        home / ".config" / "ai-kit" / "config.toml",
+        "verify_two_tier = false\n",
+    )
+    assert config.load_config(repo).verify_two_tier is False
+
+    repo_cfg = _write_toml(
+        repo / ".ai" / "config.toml",
+        "verify_two_tier = true\r\n",
+    )
+    assert config.load_config(repo).verify_two_tier is True
+
+    for bad in ('"true"', '"false"', "0", "1", "12.5", '["false"]'):
+        _write_toml(repo_cfg, f"verify_two_tier = {bad}\n")
+        assert config.load_config(repo).verify_two_tier is False

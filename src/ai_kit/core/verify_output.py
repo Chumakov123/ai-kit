@@ -62,6 +62,35 @@ _WARNING_LINE_RE = re.compile(
 )
 _CLONE_INFO_RE = re.compile(r"\bclone of\b", re.IGNORECASE)
 _PRIORITY_ERROR_RE = re.compile(r"is too long|complexity|\bError\b", re.IGNORECASE)
+_COMPLEXIPY_DONE_RE = re.compile(r"^[─━\-=\s]*Analysis completed![─━\-=\s]*$")
+_COMPLEXIPY_BANNER_RE = re.compile(
+    r"^[─━\-=]{2,}\s*complexipy(?:\s+[\w.\-]+)?\s*[─━\-=]{2,}$",
+    re.IGNORECASE,
+)
+_COMPLEXIPY_FAILED_HEADER_RE = re.compile(r"^Failed functions:\s*$")
+_COMPLEXIPY_FILE_HEADER_RE = re.compile(
+    r"^(?:[A-Za-z]:[\\/])?[^\s:*?\"<>|]+\.py:?\s*$",
+    re.IGNORECASE,
+)
+_COMPLEXIPY_FUNC_SPEC_PART = r"[^\s/\\:]+(?:::[^\s/\\:]+)*"
+_COMPLEXIPY_FUNC_PREFIX = rf"^\s*{_COMPLEXIPY_FUNC_SPEC_PART}\s+\d+(?:\s+\([^)]*\))?\s+"
+_COMPLEXIPY_FUNC_SPEC_RE = re.compile(rf"^{_COMPLEXIPY_FUNC_SPEC_PART}$")
+_COMPLEXIPY_FUNC_LINE_RE = re.compile(
+    _COMPLEXIPY_FUNC_PREFIX + r"(?:[❌✗✘✕✖✓✔✅]\ufe0f?\s*)?(?:FAILED|PASSED)\s*$"
+)
+_COMPLEXIPY_FAILED_FUNC_RE = re.compile(
+    rf"^\s*({_COMPLEXIPY_FUNC_SPEC_PART})\s+\d+(?:\s+\([^)]*\))?\s+"
+    r"(?:[❌✗✘✕✖]\ufe0f?\s*)?FAILED\s*$"
+)
+_COMPLEXIPY_PASSED_RE = re.compile(
+    _COMPLEXIPY_FUNC_PREFIX + r"(?:[✓✔✅]\ufe0f?\s*)?PASSED\s*$"
+)
+_COMPLEXIPY_FAILED_ITEM_RE = re.compile(
+    r"^\s*(?:[-*•]\s+)?(.+?\.py):\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+_AST_FUNC_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
+_AST_SCOPE_NODES = (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
 _STDLIB_PATH_RE = re.compile(
     r"(?:^|/)(?:usr/(?:local/)?lib/python\d+(?:\.\d+)?|"
     r"python\d+(?:\.\d+)?/lib|Python\d+/Lib)(?:/|$)",
@@ -464,6 +493,161 @@ def _format_source_window(
     return "\n".join(out_lines)
 
 
+def _strip_complexipy_file_header(line: str) -> str:
+    return line.strip().rstrip(":").rstrip()
+
+
+def _is_complexipy_section_end(stripped: str) -> bool:
+    return bool(_COMPLEXIPY_DONE_RE.match(stripped) or _COMPLEXIPY_BANNER_RE.match(stripped))
+
+
+def _parse_complexipy_func_specs(raw_funcs: str) -> list[str]:
+    specs: list[str] = []
+    for part in raw_funcs.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        candidate = token.split()[0]
+        if _COMPLEXIPY_FUNC_SPEC_RE.match(candidate):
+            specs.append(candidate)
+    return specs
+
+
+def _parse_complexipy_failed_item(line: str) -> list[tuple[str, str]] | None:
+    item_match = _COMPLEXIPY_FAILED_ITEM_RE.match(line)
+    if item_match is None:
+        return None
+    raw_path = item_match.group(1).strip()
+    return [(raw_path, spec) for spec in _parse_complexipy_func_specs(item_match.group(2))]
+
+
+def _add_unique_failure(
+    failures: list[tuple[str, str]],
+    seen: set[tuple[str, str]],
+    pair: tuple[str, str],
+) -> None:
+    if pair not in seen:
+        seen.add(pair)
+        failures.append(pair)
+
+
+def _handle_failed_section_line(
+    line: str,
+    stripped: str,
+    failures: list[tuple[str, str]],
+    seen: set[tuple[str, str]],
+) -> tuple[bool, str | None]:
+    items = _parse_complexipy_failed_item(line)
+    if items is not None:
+        for pair in items:
+            _add_unique_failure(failures, seen, pair)
+        return True, None
+    if _is_complexipy_file_header(line):
+        return False, _strip_complexipy_file_header(stripped)
+    keep_section = not stripped or line.startswith((" ", "\t", "-", "*", "•"))
+    return keep_section, None
+
+
+def _extract_complexipy_failures(lines: Sequence[str]) -> list[tuple[str, str]]:
+    failures: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    current_file: str | None = None
+    in_failed_section = False
+
+    for line in lines:
+        stripped = line.strip()
+        if _COMPLEXIPY_FAILED_HEADER_RE.match(stripped):
+            in_failed_section, current_file = True, None
+        elif _is_complexipy_section_end(stripped):
+            in_failed_section, current_file = False, None
+        elif in_failed_section:
+            in_failed_section, current_file = _handle_failed_section_line(
+                line, stripped, failures, seen
+            )
+        elif _is_complexipy_file_header(line):
+            current_file = _strip_complexipy_file_header(stripped)
+        elif current_file is not None:
+            func_match = _COMPLEXIPY_FAILED_FUNC_RE.match(line)
+            if func_match is not None:
+                _add_unique_failure(failures, seen, (current_file, func_match.group(1)))
+    return failures
+
+
+def _find_node_in_body(body: Sequence[ast.stmt], parts: Sequence[str]) -> int | None:
+    head = parts[0]
+    if len(parts) == 1:
+        for node in body:
+            if isinstance(node, _AST_FUNC_NODES) and node.name == head:
+                return node.lineno
+        return None
+    for node in body:
+        if isinstance(node, _AST_SCOPE_NODES) and node.name == head:
+            found = _find_node_in_body(node.body, parts[1:])
+            if found is not None:
+                return found
+    return None
+
+
+def _find_any_func_in_body(body: Sequence[ast.stmt], name: str) -> int | None:
+    for node in body:
+        if isinstance(node, _AST_FUNC_NODES) and node.name == name:
+            return node.lineno
+        if isinstance(node, _AST_SCOPE_NODES):
+            found = _find_any_func_in_body(node.body, name)
+            if found is not None:
+                return found
+    return None
+
+
+def _find_function_lineno_ast(target: Path, func_spec: str) -> int | None:
+    parts = [part.strip() for part in func_spec.split("::")]
+    if not parts or any(not part for part in parts):
+        return None
+    try:
+        source = target.read_bytes()
+    except OSError:
+        return None
+    try:
+        tree = ast.parse(source, filename=str(target))
+    except (SyntaxError, ValueError):
+        return None
+
+    direct = _find_node_in_body(tree.body, parts)
+    if direct is not None:
+        return direct
+    if len(parts) == 1:
+        return _find_any_func_in_body(tree.body, parts[0])
+    return None
+
+
+def _resolve_complexipy_candidates(
+    block: Sequence[str],
+    repo_root: Path,
+) -> list[tuple[Path, PurePosixPath, int]]:
+    candidates: list[tuple[Path, PurePosixPath, int]] = []
+    for raw_path, func_spec in _extract_complexipy_failures(block):
+        resolved = _resolve_repo_file(raw_path, repo_root)
+        if resolved is None:
+            continue
+        target, posix_rel = resolved
+        line_no = _find_function_lineno_ast(target, func_spec)
+        if line_no is not None:
+            candidates.append((target, posix_rel, line_no))
+    return candidates
+
+
+def _collect_block_candidates(
+    block: Sequence[str],
+    repo_root: Path,
+) -> list[tuple[Path, PurePosixPath, int]]:
+    if _is_complexipy_output(block):
+        candidates = _resolve_complexipy_candidates(block, repo_root)
+        if candidates:
+            return candidates
+    frame = _find_last_repo_frame(block, repo_root)
+    return [frame] if frame is not None else []
+
+
 def _collect_source_windows(
     blocks: Sequence[list[str]],
     repo_root: Path | None,
@@ -477,20 +661,17 @@ def _collect_source_windows(
     snippets: list[str] = []
 
     for block in blocks:
-        candidate = _find_last_repo_frame(block, repo_root)
-        if candidate is None:
-            continue
-        target, posix_rel, line_no = candidate
-        key = (posix_rel.as_posix(), line_no)
-        if key in seen:
-            continue
-        seen.add(key)
-        window = _format_source_window(target, posix_rel, line_no, radius)
-        if window is None:
-            continue
-        snippets.append(window)
-        if len(snippets) >= max_windows:
-            break
+        for target, posix_rel, line_no in _collect_block_candidates(block, repo_root):
+            key = (posix_rel.as_posix(), line_no)
+            if key in seen:
+                continue
+            seen.add(key)
+            window = _format_source_window(target, posix_rel, line_no, radius)
+            if window is None:
+                continue
+            snippets.append(window)
+            if len(snippets) >= max_windows:
+                return snippets
     return snippets
 
 
@@ -803,6 +984,57 @@ def _append_snippets_and_log(
     return out
 
 
+def _is_complexipy_file_header(line: str) -> bool:
+    return not line.startswith((" ", "\t")) and bool(_COMPLEXIPY_FILE_HEADER_RE.match(line))
+
+
+def _is_complexipy_output(lines: Sequence[str]) -> bool:
+    return any(
+        _COMPLEXIPY_DONE_RE.match(line.strip())
+        or _COMPLEXIPY_BANNER_RE.match(line.strip())
+        or _COMPLEXIPY_FAILED_HEADER_RE.match(line.strip())
+        or _COMPLEXIPY_FUNC_LINE_RE.match(line)
+        for line in lines
+    )
+
+
+def _is_complexipy_noise_line(line: str, stripped: str) -> bool:
+    return bool(_COMPLEXIPY_DONE_RE.match(stripped) or _COMPLEXIPY_PASSED_RE.match(line))
+
+
+def _step_complexipy_noise(
+    line: str,
+    pending_header: str | None,
+    out: list[str],
+) -> str | None:
+    stripped = line.strip()
+    if _is_complexipy_noise_line(line, stripped):
+        return pending_header
+    if _is_complexipy_file_header(line):
+        return line
+    if _COMPLEXIPY_FAILED_HEADER_RE.match(stripped):
+        out.append(line)
+        return None
+    if not stripped:
+        if pending_header is None:
+            out.append(line)
+        return pending_header
+    if pending_header is not None:
+        out.append(pending_header)
+    out.append(line)
+    return None
+
+
+def _filter_complexipy_noise(lines: list[str]) -> list[str]:
+    out: list[str] = []
+    pending_header: str | None = None
+    for line in lines:
+        pending_header = _step_complexipy_noise(line, pending_header, out)
+    while out and not out[-1].strip():
+        out.pop()
+    return out
+
+
 def _compact_non_pytest_output(
     lines: list[str],
     *,
@@ -812,6 +1044,7 @@ def _compact_non_pytest_output(
     stdlib_dirs: tuple[Path, ...],
     log_rel: str | None,
 ) -> str:
+    is_complexipy = _is_complexipy_output(lines)
     cleaned = _filter_noise_lines(lines)
     if any("Traceback (most recent call last):" in ln for ln in cleaned):
         filtered = _filter_noisy_frames(cleaned, repo_root, stdlib_dirs)
@@ -827,7 +1060,7 @@ def _compact_non_pytest_output(
         )
         return "\n".join(out)
 
-    effective = cleaned or lines
+    effective = _filter_complexipy_noise(cleaned) if is_complexipy else (cleaned or lines)
     collapsed, clone_count = _collapse_clone_lines(effective)
     out = list(collapsed[-fallback_tail:])
     snippets = _collect_source_windows([effective], repo_root)

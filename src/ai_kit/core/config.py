@@ -19,6 +19,7 @@ class RunConfig:
     cli_cmd: str = ""
     verify: bool = True
     full_verify: bool = False
+    verify_two_tier: bool = True
     verify_cmd: str | None = None
     verify_cmds: list[str] = field(default_factory=list)
 
@@ -33,6 +34,7 @@ class AiKitConfig:
     extra_excludes: list[str] = field(default_factory=list)
     verify_cmd: str | None = None
     verify_cmds: list[str] = field(default_factory=list)
+    verify_two_tier: bool = True
     auto_diff: str = ""
     run: RunConfig = field(default_factory=RunConfig)
 
@@ -115,6 +117,8 @@ def _merge_run_config(run_cfg: RunConfig, data: dict[str, object]) -> None:
         run_cfg.verify = verify
     if (full_verify := _parse_bool(data.get("full_verify"))) is not None:
         run_cfg.full_verify = full_verify
+    if (verify_two_tier := _parse_bool(data.get("verify_two_tier"))) is not None:
+        run_cfg.verify_two_tier = verify_two_tier
     if (verify_cmds := _parse_str_list(data.get("verify_cmds"))) is not None:
         run_cfg.verify_cmds = verify_cmds
     elif _parse_non_empty_str(data.get("verify_cmd")) is not None:
@@ -139,6 +143,8 @@ def _merge_config_data(cfg: AiKitConfig, data: dict[str, object]) -> None:
         cfg.verify_cmds = verify_cmds
     elif verify_cmd is not None:
         cfg.verify_cmds = []
+    if (verify_two_tier := _parse_bool(data.get("verify_two_tier"))) is not None:
+        cfg.verify_two_tier = verify_two_tier
     if (auto_diff := _parse_auto_diff(data.get("auto_diff"))) is not None:
         cfg.auto_diff = auto_diff
     run_data = data.get("run")

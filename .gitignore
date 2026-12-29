@@ -83,3 +83,4 @@ db.sqlite3-journal
 .mongodb/
 repomix-output.*
 .ai/
+.testmondata

@@ -100,8 +100,113 @@ _UNSAFE_VERIFY_PREFIXES = frozenset(
     {"cd", "export", "source", ".", "set", "eval", "call", "pushd"}
 )
 _SHELL_META_CHARS = frozenset({"|", ";", "(", ")", "`"})
+_COMPLEX_UNQUOTED_CHARS = frozenset({"<", ">", "$", "*", "?"})
+_SHELL_SPLIT_RE = re.compile(r"&&|\|\||[|;\n\r()]")
 _ESCAPABLE_CHARS = frozenset({"&", "|", ";", "(", ")", '"', "'", "\\", "`", "$"})
 _DQUOTE_ESCAPABLE_CHARS = frozenset({'"', "\\", "$", "`"})
+_PYTEST_VALUE_FLAGS = frozenset(
+    {
+        "-c",
+        "-o",
+        "-p",
+        "-W",
+        "-n",
+        "--tb",
+        "--maxfail",
+        "--capture",
+        "--color",
+        "--rootdir",
+        "--confcutdir",
+        "--basetemp",
+        "--junitxml",
+        "--override-ini",
+        "--import-mode",
+        "--assert",
+        "--durations",
+        "--durations-min",
+        "--log-level",
+        "--log-cli-level",
+        "--dist",
+        "--cov",
+        "--cov-report",
+        "--cov-config",
+        "--timeout",
+    }
+)
+_PYTEST_INCOMPATIBLE_FLAGS = frozenset(
+    {
+        "--keyword",
+        "--testmon",
+        "--no-testmon",
+        "--lf",
+        "--last-failed",
+        "--ff",
+        "--failed-first",
+        "--nf",
+        "--new-first",
+        "--sw",
+        "--stepwise",
+        "--co",
+        "--collect-only",
+        "--version",
+        "--help",
+        "--fixtures",
+        "--markers",
+        "--cov-fail-under",
+    }
+)
+_RUFF_CHECK_VALUE_FLAGS = frozenset(
+    {
+        "--config",
+        "--select",
+        "--extend-select",
+        "--ignore",
+        "--extend-ignore",
+        "--per-file-ignores",
+        "--extend-per-file-ignores",
+        "--exclude",
+        "--extend-exclude",
+        "--target-version",
+        "--line-length",
+        "--output-format",
+        "--format",
+        "--cache-dir",
+        "--stdin-filename",
+        "--output-file",
+        "-o",
+    }
+)
+_RUFF_CHECK_SKIP_FLAGS = frozenset({"--stdin-filename", "--watch", "-w"})
+_RUFF_AUTOFIX_VALUE_FLAGS = frozenset(
+    {
+        "--config",
+        "--select",
+        "--extend-select",
+        "--ignore",
+        "--extend-ignore",
+        "--per-file-ignores",
+        "--extend-per-file-ignores",
+        "--exclude",
+        "--extend-exclude",
+        "--target-version",
+        "--line-length",
+        "--cache-dir",
+    }
+)
+_RUFF_AUTOFIX_BOOL_FLAGS = frozenset(
+    {
+        "--isolated",
+        "--preview",
+        "--no-preview",
+        "--respect-gitignore",
+        "--no-respect-gitignore",
+        "--force-exclude",
+        "--no-force-exclude",
+        "--unsafe-fixes",
+        "--no-unsafe-fixes",
+    }
+)
+_RUFF_AUTOFIX_DISABLE_FLAGS = frozenset({"--no-fix", "--diff"})
 _KNOWN_VERIFY_TOOLS = frozenset(
     {
         "pytest",
@@ -174,6 +279,7 @@ class _WatchCtx:
     auto_diff_runner: AutoDiffRunner | None
     last_hash: str
     full_verify: bool = False
+    verify_two_tier: bool = False
     next_step_ctx_runner: NextStepCtxRunner | None = None
     verify_fail_step_key: str = ""
     verify_fail_count: int = 0
@@ -396,12 +502,12 @@ def _collect_completed_step_test_targets(repo_root: Path) -> list[str]:
     return list(dict.fromkeys([*test_files, *paired]))
 
 
-def _has_pytest_testmon(repo_root: Path, pytest_exe: str | None) -> bool:
-    if not pytest_exe:
+def _has_pytest_testmon_for_cmd(repo_root: Path, pytest_prefix: Sequence[str]) -> bool:
+    if not pytest_prefix:
         return False
     try:
         res = subprocess.run(
-            [pytest_exe, "--help"],
+            [*pytest_prefix, "--help"],
             check=False,
             cwd=repo_root,
             stdin=subprocess.DEVNULL,
@@ -415,6 +521,10 @@ def _has_pytest_testmon(repo_root: Path, pytest_exe: str | None) -> bool:
     except (subprocess.SubprocessError, OSError):
         return False
     return res.returncode == 0 and "--testmon" in res.stdout
+
+
+def _has_pytest_testmon(repo_root: Path, pytest_exe: str | None) -> bool:
+    return _has_pytest_testmon_for_cmd(repo_root, [pytest_exe] if pytest_exe else [])
 
 
 def _is_final_or_missing_plan(repo_root: Path) -> tuple[bool, str]:
@@ -680,6 +790,374 @@ class _VerifySelection:
     tier: str
     escalated: bool = False
     escalate_reason: str = ""
+    ruff_fix_prefix: tuple[str, ...] = ()
+    ruff_fix_flags: tuple[str, ...] = ()
+
+
+def _format_cmd_label(tokens: Sequence[str]) -> str:
+    return " ".join(f'"{tok}"' if any(ch.isspace() for ch in tok) else tok for tok in tokens)
+
+
+def _is_complex_unquoted_char(cmd_str: str, idx: int) -> bool:
+    ch = cmd_str[idx]
+    if ch in _COMPLEX_UNQUOTED_CHARS:
+        return True
+    return ch == "\\" and idx + 1 < len(cmd_str) and cmd_str[idx + 1] in _ESCAPABLE_CHARS
+
+
+def _is_complex_shell_cmd(cmd_str: str) -> bool:
+    if "\n" in cmd_str or "\r" in cmd_str:
+        return True
+    quote: str | None = None
+    idx = 0
+    while idx < len(cmd_str):
+        if quote is None and _is_complex_unquoted_char(cmd_str, idx):
+            return True
+        next_idx, quote, ok, is_split = _step_chain_scanner(cmd_str, idx, quote)
+        if not ok or is_split:
+            return True
+        idx = next_idx
+    head = cmd_str.split(None, 1)[0]
+    return quote is not None or head.casefold() in _UNSAFE_VERIFY_PREFIXES or "=" in head
+
+
+def _split_simple_cmd_tokens(cmd_str: str) -> list[str] | None:
+    stripped = cmd_str.strip()
+    if not stripped or _is_complex_shell_cmd(stripped):
+        return None
+    try:
+        raw_tokens = shlex.split(stripped, posix=False)
+    except ValueError:
+        return None
+    if not raw_tokens:
+        return None
+    tokens: list[str] = []
+    for tok in raw_tokens:
+        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
+            inner = tok[1:-1]
+            if tok[0] in inner:
+                return None
+            tokens.append(inner)
+        elif "'" in tok or '"' in tok:
+            return None
+        else:
+            tokens.append(tok)
+    return tokens
+
+
+def _cmd_mentions_pytest_tool(cmd_str: str) -> bool:
+    if _canonical_verify_tool(cmd_str) == "pytest":
+        return True
+    if _is_complex_shell_cmd(cmd_str):
+        return any(
+            _canonical_verify_tool(part) == "pytest"
+            for part in _SHELL_SPLIT_RE.split(cmd_str)
+            if part.strip()
+        )
+    return False
+
+
+def _split_tool_prefix_and_args(tokens: list[str]) -> tuple[list[str], str, list[str]]:
+    if (
+        len(tokens) >= 3
+        and _normalize_tool_token(tokens[0]) in _VERIFY_TOOL_RUNNERS
+        and tokens[1].casefold() == "run"
+    ):
+        tool_idx = _skip_runner_flags(tokens, 2)
+        if tool_idx >= len(tokens):
+            return tokens, "verify", []
+        prefix = tokens[:tool_idx]
+        rest = tokens[tool_idx:]
+    else:
+        prefix = []
+        rest = tokens
+    head = _normalize_tool_token(rest[0])
+    if _PYTHON_BIN_RE.match(head):
+        mod_idx = _python_module_index(rest)
+        if mod_idx is not None:
+            return [*prefix, *rest[: mod_idx + 1]], _normalize_tool_token(rest[mod_idx]), rest[
+                mod_idx + 1 :
+            ]
+    return [*prefix, rest[0]], head, rest[1:]
+
+
+def _check_pytest_flag_incompatibility(tok: str) -> str:
+    if tok == "--":
+        return "в pytest задан '--' с путями"
+    if not tok.startswith("-"):
+        return f"в pytest задан путь/цель ({tok})"
+    if not tok.startswith("--") and tok.startswith(("-k", "-m")):
+        return f"в pytest задан фильтр {tok[:2]}"
+    flag_name = tok.split("=", 1)[0]
+    if flag_name.startswith("--testmon"):
+        return "в pytest уже задан --testmon"
+    if flag_name in _PYTEST_INCOMPATIBLE_FLAGS:
+        return f"в pytest задан несовместимый флаг {flag_name}"
+    return ""
+
+
+def _extract_narrowable_pytest_flags(args: list[str]) -> tuple[list[str] | None, str]:
+    safe_flags: list[str] = []
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        reason = _check_pytest_flag_incompatibility(tok)
+        if reason:
+            return None, reason
+        if tok in _PYTEST_VALUE_FLAGS:
+            if idx + 1 >= len(args):
+                return None, f"флаг pytest {tok} без значения"
+            safe_flags.extend((tok, args[idx + 1]))
+            idx += 2
+            continue
+        safe_flags.append(tok)
+        idx += 1
+    return safe_flags, ""
+
+
+def _collect_custom_pytest_specs(
+    explicit_cmds: Sequence[str],
+) -> tuple[list[tuple[list[str], list[str]]], str]:
+    pytest_specs: list[tuple[list[str], list[str]]] = []
+    for cmd_str in explicit_cmds:
+        if not _cmd_mentions_pytest_tool(cmd_str):
+            continue
+        tokens = _split_simple_cmd_tokens(cmd_str)
+        if tokens is None:
+            return [], f"сложная shell-команда pytest ({cmd_str})"
+        prefix, tool, tool_args = _split_tool_prefix_and_args(tokens)
+        if tool != "pytest":
+            return [], f"нестандартный вызов pytest ({cmd_str})"
+        safe_flags, reason = _extract_narrowable_pytest_flags(tool_args)
+        if safe_flags is None:
+            return [], reason
+        pytest_specs.append((prefix, safe_flags))
+    return pytest_specs, ""
+
+
+def _consume_ruff_check_flag(
+    tool_args: list[str], idx: int
+) -> tuple[list[str] | None, int, bool]:
+    tok = tool_args[idx]
+    flag_name = tok.split("=", 1)[0]
+    if flag_name in _RUFF_CHECK_SKIP_FLAGS:
+        return None, idx, False
+    has_no_fix = flag_name in _RUFF_AUTOFIX_DISABLE_FLAGS
+    if tok in _RUFF_CHECK_VALUE_FLAGS:
+        if idx + 1 >= len(tool_args):
+            return None, idx, False
+        return [tok, tool_args[idx + 1]], idx + 2, has_no_fix
+    return [tok], idx + 1, has_no_fix
+
+
+def _extract_ruff_autofix_flags(safe_flags: Sequence[str]) -> tuple[str, ...]:
+    fix_flags: list[str] = []
+    idx = 0
+    while idx < len(safe_flags):
+        tok = safe_flags[idx]
+        flag_name = tok.split("=", 1)[0]
+        if tok in _RUFF_CHECK_VALUE_FLAGS:
+            if flag_name in _RUFF_AUTOFIX_VALUE_FLAGS and idx + 1 < len(safe_flags):
+                fix_flags.extend((tok, safe_flags[idx + 1]))
+            idx += 2
+            continue
+        if ("=" in tok and flag_name in _RUFF_AUTOFIX_VALUE_FLAGS) or (
+            "=" not in tok and flag_name in _RUFF_AUTOFIX_BOOL_FLAGS
+        ):
+            fix_flags.append(tok)
+        idx += 1
+    return tuple(fix_flags)
+
+
+def _extract_custom_ruff_fix_flags(explicit_cmds: Sequence[str]) -> tuple[str, ...]:
+    for cmd_str in explicit_cmds:
+        if _cmd_mentions_pytest_tool(cmd_str):
+            continue
+        tokens = _split_simple_cmd_tokens(cmd_str)
+        if tokens is None:
+            continue
+        _prefix, tool, tool_args = _split_tool_prefix_and_args(tokens)
+        if tool != "ruff" or not tool_args or tool_args[0] != "check":
+            continue
+        safe_flags, has_no_fix = _extract_ruff_check_flags(tool_args)
+        if safe_flags is None:
+            continue
+        if has_no_fix:
+            return ()
+        return _extract_ruff_autofix_flags(safe_flags)
+    return ()
+
+
+def _extract_ruff_check_flags(tool_args: list[str]) -> tuple[list[str] | None, bool]:
+    safe_flags: list[str] = []
+    idx = 1
+    has_no_fix = False
+    while idx < len(tool_args) and tool_args[idx] != "--":
+        if not tool_args[idx].startswith("-"):
+            idx += 1
+            continue
+        consumed, idx, no_fix = _consume_ruff_check_flag(tool_args, idx)
+        if consumed is None:
+            return None, False
+        has_no_fix = has_no_fix or no_fix
+        safe_flags.extend(consumed)
+    return safe_flags, has_no_fix
+
+
+def _narrow_custom_ruff_check_cmd(
+    cmd_str: str, changed_py: list[str]
+) -> tuple[list[str], list[str], bool] | None:
+    tokens = _split_simple_cmd_tokens(cmd_str)
+    if tokens is None:
+        return None
+    prefix, tool, tool_args = _split_tool_prefix_and_args(tokens)
+    if tool != "ruff" or not tool_args or tool_args[0] != "check":
+        return None
+    safe_flags, has_no_fix = _extract_ruff_check_flags(tool_args)
+    if safe_flags is None:
+        return None
+    ruff_targets = changed_py or ["."]
+    return prefix, [*prefix, "check", *safe_flags, *ruff_targets], has_no_fix
+
+
+def _resolve_custom_pytest_targets(
+    repo_root: Path,
+    changed_py: list[str],
+    test_targets: list[str] | None,
+) -> tuple[list[str], str]:
+    if test_targets is not None:
+        if not test_targets:
+            return [], "нет парных тестов"
+        return list(dict.fromkeys(test_targets)), ""
+    base_targets, has_targets = _collect_fast_test_targets(repo_root, changed_py)
+    if not has_targets:
+        return [], "нет парных тестов"
+    completed_targets = _collect_completed_step_test_targets(repo_root)
+    return list(dict.fromkeys([*base_targets, *completed_targets])), ""
+
+
+def _assemble_fast_custom_commands(
+    explicit_cmds: Sequence[str],
+    pytest_specs: list[tuple[list[str], list[str]]],
+    changed_py: list[str],
+    pytest_extra: list[str],
+) -> tuple[list[tuple[str, list[str]]], tuple[str, ...]]:
+    pytest_iter = iter(pytest_specs)
+    commands: list[tuple[str, list[str]]] = []
+    ruff_fix_prefix: tuple[str, ...] = ()
+    ruff_autofix_disabled = False
+    for cmd_str in explicit_cmds:
+        if _cmd_mentions_pytest_tool(cmd_str):
+            prefix, safe_flags = next(pytest_iter)
+            cmd = [*prefix, *safe_flags, *pytest_extra]
+            commands.append((_format_cmd_label(cmd), cmd))
+            continue
+        ruff_entry = _narrow_custom_ruff_check_cmd(cmd_str, changed_py)
+        if ruff_entry is None:
+            continue
+        ruff_prefix, ruff_cmd, has_no_fix = ruff_entry
+        commands.append((_format_cmd_label(ruff_cmd), ruff_cmd))
+        if has_no_fix:
+            ruff_autofix_disabled = True
+        elif not ruff_fix_prefix:
+            ruff_fix_prefix = tuple(ruff_prefix)
+    return commands, (() if ruff_autofix_disabled else ruff_fix_prefix)
+
+
+def _build_fast_custom_commands(
+    repo_root: Path,
+    explicit_cmds: Sequence[str],
+    changed_py: list[str],
+    *,
+    use_testmon: bool | None = None,
+    test_targets: list[str] | None = None,
+) -> tuple[list[tuple[str, list[str]]], bool, tuple[str, ...], str]:
+    pytest_specs, reason = _collect_custom_pytest_specs(explicit_cmds)
+    if reason:
+        return [], False, (), reason
+    if not pytest_specs:
+        return [], False, (), "нет pytest-команд для сужения"
+    effective_testmon = (
+        _has_pytest_testmon_for_cmd(repo_root, pytest_specs[0][0])
+        if use_testmon is None
+        else use_testmon
+    )
+    if effective_testmon:
+        pytest_extra = ["--testmon"]
+    else:
+        pytest_extra, target_reason = _resolve_custom_pytest_targets(
+            repo_root, changed_py, test_targets
+        )
+        if target_reason:
+            return [], False, (), target_reason
+    commands, ruff_fix_prefix = _assemble_fast_custom_commands(
+        explicit_cmds, pytest_specs, changed_py, pytest_extra
+    )
+    return commands, True, ruff_fix_prefix, ""
+
+
+def _select_custom_two_tier_commands(
+    repo_root: Path,
+    explicit_cmds: Sequence[str],
+    *,
+    full_commands: list[tuple[str, list[str]]],
+    will_run_pytest: bool,
+    ruff_exe: str | None,
+    undo_snapshot: Path | None,
+    full_verify: bool,
+    changed_files: list[str],
+    changed_py: list[str],
+) -> _VerifySelection:
+    escalate_pre, reason_pre = _should_escalate_full_verify(
+        repo_root,
+        full_verify=full_verify,
+        undo_snapshot=undo_snapshot,
+        changed_files=changed_files,
+        use_testmon=True,
+    )
+    if escalate_pre:
+        print(f"🔎 Режим verify: full ({reason_pre}).")
+        return _VerifySelection(
+            full_commands,
+            will_run_pytest,
+            ruff_exe,
+            False,
+            tier="tier2",
+            escalated=True,
+            escalate_reason=reason_pre,
+        )
+    fast_commands, fast_pytest, ruff_fix_prefix, escalate_reason = _build_fast_custom_commands(
+        repo_root, explicit_cmds, changed_py
+    )
+    if escalate_reason or not fast_commands:
+        reason = escalate_reason or "нет команд для быстрого режима"
+        print(f"🔎 Режим verify: full ({reason}).")
+        return _VerifySelection(
+            full_commands,
+            will_run_pytest,
+            ruff_exe,
+            False,
+            tier="tier2",
+            escalated=True,
+            escalate_reason=reason,
+        )
+    first_cmd = fast_commands[0][1]
+    mode_detail = (
+        "pytest --testmon"
+        if any("--testmon" in cmd for _, cmd in fast_commands)
+        else _format_cmd_label(first_cmd)
+    )
+    ruff_fix_flags = _extract_custom_ruff_fix_flags(explicit_cmds) if ruff_fix_prefix else ()
+    print(f"⚡ Режим verify: fast (промежуточный шаг, {mode_detail}).")
+    return _VerifySelection(
+        fast_commands,
+        fast_pytest,
+        ruff_fix_prefix[-1] if ruff_fix_prefix else None,
+        True,
+        tier="tier1",
+        ruff_fix_prefix=ruff_fix_prefix,
+        ruff_fix_flags=ruff_fix_flags,
+    )
 
 
 def _select_verify_commands(
@@ -690,13 +1168,25 @@ def _select_verify_commands(
     full_verify: bool,
     changed_files: list[str],
     changed_py: list[str],
+    verify_two_tier: bool = False,
 ) -> _VerifySelection:
+    explicit_cmds = _normalize_verify_cmd_list(verify_cmd)
     full_commands, will_run_pytest, ruff_exe = _build_verify_commands(repo_root, verify_cmd)
-    if (
-        _normalize_verify_cmd_list(verify_cmd)
-        or not (repo_root / "pyproject.toml").is_file()
-        or not full_commands
-    ):
+    if explicit_cmds:
+        if not verify_two_tier or not any(_cmd_mentions_pytest_tool(c) for c in explicit_cmds):
+            return _VerifySelection(full_commands, will_run_pytest, ruff_exe, False, tier="custom")
+        return _select_custom_two_tier_commands(
+            repo_root,
+            explicit_cmds,
+            full_commands=full_commands,
+            will_run_pytest=will_run_pytest,
+            ruff_exe=ruff_exe,
+            undo_snapshot=undo_snapshot,
+            full_verify=full_verify,
+            changed_files=changed_files,
+            changed_py=changed_py,
+        )
+    if not (repo_root / "pyproject.toml").is_file() or not full_commands:
         return _VerifySelection(full_commands, will_run_pytest, ruff_exe, False, tier="custom")
     escalate_pre, reason_pre = _should_escalate_full_verify(
         repo_root,
@@ -801,12 +1291,12 @@ def _unwrap_runner_tokens(tokens: list[str]) -> list[str]:
     return tokens[idx:] if idx < len(tokens) else tokens
 
 
-def _python_module_tool(tokens: list[str]) -> str | None:
+def _python_module_index(tokens: list[str]) -> int | None:
     idx = 1
     while idx < len(tokens):
         tok = tokens[idx]
         if tok == "-m" and idx + 1 < len(tokens):
-            return _normalize_tool_token(tokens[idx + 1])
+            return idx + 1
         if tok in _PYTHON_VALUE_FLAGS:
             idx += 2
             continue
@@ -815,6 +1305,11 @@ def _python_module_tool(tokens: list[str]) -> str | None:
             continue
         return None
     return None
+
+
+def _python_module_tool(tokens: list[str]) -> str | None:
+    mod_idx = _python_module_index(tokens)
+    return _normalize_tool_token(tokens[mod_idx]) if mod_idx is not None else None
 
 
 def _canonical_verify_tool(cmd_label: str) -> str:
@@ -918,8 +1413,11 @@ def _maybe_run_ruff_autofix(
     allow_autofix: bool,
     undo_snapshot: Path | None,
     changed_py: list[str],
+    ruff_prefix: Sequence[str] = (),
+    ruff_fix_flags: Sequence[str] = (),
 ) -> None:
-    if not ruff_exe or not allow_autofix:
+    cmd_prefix = list(ruff_prefix) if ruff_prefix else ([ruff_exe] if ruff_exe else [])
+    if not cmd_prefix or not allow_autofix:
         return
     fix_targets = changed_py if undo_snapshot is not None else ["."]
     if not fix_targets:
@@ -927,7 +1425,7 @@ def _maybe_run_ruff_autofix(
     print(f"🔧 Автоисправление: ruff check --fix {' '.join(fix_targets)}")
     with suppress(subprocess.SubprocessError, OSError):
         subprocess.run(
-            [ruff_exe, "check", "--fix", *fix_targets],
+            [*cmd_prefix, "check", "--fix", *ruff_fix_flags, *fix_targets],
             check=False,
             cwd=repo_root,
             stdin=subprocess.DEVNULL,
@@ -1198,6 +1696,7 @@ def _run_verify_detail(
     allow_autofix: bool = True,
     undo_snapshot: Path | None = None,
     full_verify: bool = False,
+    verify_two_tier: bool = False,
     verify_attempt: int = 0,
     prev_fail_counts: dict[str, int] | None = None,
     out_fail_sig: list[str] | None = None,
@@ -1223,6 +1722,7 @@ def _run_verify_detail(
         full_verify=full_verify,
         changed_files=changed_files,
         changed_py=changed_py,
+        verify_two_tier=verify_two_tier,
     )
     syntax_feedback: list[str] = []
     if (
@@ -1249,6 +1749,8 @@ def _run_verify_detail(
         allow_autofix=allow_autofix,
         undo_snapshot=undo_snapshot,
         changed_py=changed_py,
+        ruff_prefix=selection.ruff_fix_prefix,
+        ruff_fix_flags=selection.ruff_fix_flags,
     )
     if not selection.commands:
         print("ℹ️  --verify: команды проверки не найдены (gradlew / pyproject.toml / --verify-cmd).")
@@ -1289,6 +1791,7 @@ def run_verify(
     allow_autofix: bool = True,
     undo_snapshot: Path | None = None,
     full_verify: bool = False,
+    verify_two_tier: bool = False,
     verify_attempt: int = 0,
     prev_fail_counts: dict[str, int] | None = None,
     out_fail_sig: list[str] | None = None,
@@ -1300,6 +1803,7 @@ def run_verify(
         allow_autofix=allow_autofix,
         undo_snapshot=undo_snapshot,
         full_verify=full_verify,
+        verify_two_tier=verify_two_tier,
         verify_attempt=verify_attempt,
         prev_fail_counts=prev_fail_counts,
         out_fail_sig=out_fail_sig,
@@ -1316,6 +1820,7 @@ def run_verify_headless(
     allow_autofix: bool = True,
     undo_snapshot: Path | None = None,
     full_verify: bool = False,
+    verify_two_tier: bool = False,
     verify_attempt: int = 0,
     prev_fail_counts: dict[str, int] | None = None,
     out_fail_sig: list[str] | None = None,
@@ -1326,6 +1831,7 @@ def run_verify_headless(
         allow_autofix=allow_autofix,
         undo_snapshot=undo_snapshot,
         full_verify=full_verify,
+        verify_two_tier=verify_two_tier,
         verify_attempt=verify_attempt,
         prev_fail_counts=prev_fail_counts,
         out_fail_sig=out_fail_sig,
@@ -1343,6 +1849,7 @@ def _invoke_verify(
     allow_autofix: bool = True,
     undo_snapshot: Path | None = None,
     full_verify: bool = False,
+    verify_two_tier: bool = False,
     verify_attempt: int = 0,
     prev_fail_counts: dict[str, int] | None = None,
     out_fail_sig: list[str] | None = None,
@@ -1354,11 +1861,40 @@ def _invoke_verify(
             allow_autofix=allow_autofix,
             undo_snapshot=undo_snapshot,
             full_verify=full_verify,
+            verify_two_tier=verify_two_tier,
             verify_attempt=verify_attempt,
             prev_fail_counts=prev_fail_counts,
             out_fail_sig=out_fail_sig,
         )
     return run_verify(repo_root, verify_cmd)
+
+
+def _infer_custom_full_verify_gate(
+    repo_root: Path,
+    explicit_cmds: Sequence[str],
+    *,
+    undo_snapshot: Path,
+    full_verify: bool,
+    verify_two_tier: bool,
+) -> bool:
+    if not verify_two_tier or not any(_cmd_mentions_pytest_tool(c) for c in explicit_cmds):
+        return True
+    escalate_pre, _ = _should_escalate_full_verify(
+        repo_root,
+        full_verify=full_verify,
+        undo_snapshot=undo_snapshot,
+        use_testmon=True,
+    )
+    if escalate_pre:
+        return True
+    pytest_specs, reason = _collect_custom_pytest_specs(explicit_cmds)
+    if reason or not pytest_specs:
+        return True
+    if _has_pytest_testmon_for_cmd(repo_root, pytest_specs[0][0]):
+        return False
+    changed_files = collect_snapshot_files(repo_root, undo_snapshot)
+    changed_py = [rel for rel in changed_files if PurePosixPath(rel).suffix.casefold() == ".py"]
+    return not _collect_fast_test_targets(repo_root, changed_py)[1]
 
 
 def _infer_full_verify_gate(
@@ -1367,6 +1903,7 @@ def _infer_full_verify_gate(
     *,
     undo_snapshot: Path | None,
     full_verify: bool,
+    verify_two_tier: bool = False,
 ) -> bool:
     if (
         undo_snapshot is not None
@@ -1374,8 +1911,17 @@ def _infer_full_verify_gate(
         and should_skip_verify_for_snapshot(repo_root, undo_snapshot)
     ):
         return False
-    if _normalize_verify_cmd_list(verify_cmd) or full_verify or undo_snapshot is None:
+    if full_verify or undo_snapshot is None:
         return True
+    explicit_cmds = _normalize_verify_cmd_list(verify_cmd)
+    if explicit_cmds:
+        return _infer_custom_full_verify_gate(
+            repo_root,
+            explicit_cmds,
+            undo_snapshot=undo_snapshot,
+            full_verify=full_verify,
+            verify_two_tier=verify_two_tier,
+        )
     if not (repo_root / "pyproject.toml").is_file():
         return True
     escalate, _ = _should_escalate_full_verify(
@@ -1410,6 +1956,7 @@ def _invoke_verify_with_gate(
     allow_autofix: bool = True,
     undo_snapshot: Path | None = None,
     full_verify: bool = False,
+    verify_two_tier: bool = False,
     verify_attempt: int = 0,
     prev_fail_counts: dict[str, int] | None = None,
     out_fail_sig: list[str] | None = None,
@@ -1423,6 +1970,8 @@ def _invoke_verify_with_gate(
         "undo_snapshot": undo_snapshot,
         "full_verify": full_verify,
     }
+    if _accepts_kwarg(verify_fn, "verify_two_tier"):
+        kwargs["verify_two_tier"] = verify_two_tier
     if _accepts_kwarg(verify_fn, "verify_attempt"):
         kwargs["verify_attempt"] = verify_attempt
     if _accepts_kwarg(verify_fn, "prev_fail_counts"):
@@ -1443,6 +1992,7 @@ def _invoke_verify_with_gate(
         verify_cmd,
         undo_snapshot=undo_snapshot,
         full_verify=full_verify,
+        verify_two_tier=verify_two_tier,
     )
 
 
@@ -1700,6 +2250,7 @@ def _handle_watch_verify(
         ctx.verify_cmd,
         undo_snapshot=undo_snapshot,
         full_verify=effective_full,
+        verify_two_tier=ctx.verify_two_tier,
         verify_attempt=next_attempt,
         prev_fail_counts=ctx.verify_fail_counts,
         out_fail_sig=out_fail_sig,
@@ -1879,6 +2430,7 @@ def _watch_loop(
     auto_diff_runner: AutoDiffRunner | None = None,
     next_step_ctx_runner: NextStepCtxRunner | None = None,
     full_verify: bool = False,
+    verify_two_tier: bool = False,
 ) -> int:
     init_clip = read_clipboard()
     ctx = _WatchCtx(
@@ -1890,6 +2442,7 @@ def _watch_loop(
         auto_diff_runner=auto_diff_runner,
         last_hash=_hash_text(init_clip),
         full_verify=full_verify or bool(getattr(args, "full_verify", False)),
+        verify_two_tier=verify_two_tier,
         next_step_ctx_runner=next_step_ctx_runner,
     )
     _print_watch_banner(ctx, init_clip)

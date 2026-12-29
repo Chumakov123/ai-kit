@@ -273,3 +273,93 @@ def test_run_verify_records_tier1_tier2_escalation_and_custom(
     assert summary.verify_tier2 == 2
     assert summary.verify_custom == 1
     assert summary.verify_escalations == 2
+
+
+def test_run_verify_cmds_telemetry_tier1_tier2_custom(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _make_py_project(tmp_path)
+    _write_plan(tmp_path, "- [ ] Step 1\n- [ ] Step 2\n")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "app.py").write_text("def ok() -> int:\n    return 1\n", encoding="utf-8")
+    (tmp_path / "src" / "orphan.py").write_text("X = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_app.py").write_text("def test_ok():\n    assert True\n", "utf-8")
+
+    snap_t1 = _write_snapshot_manifest(tmp_path, "snap_cmds_t1", ["src/app.py"])
+    snap_orphan = _write_snapshot_manifest(tmp_path, "snap_cmds_orphan", ["src/orphan.py"])
+    verify_cmds = ["pytest", "ruff check .", "mypy src"]
+
+    ran, fake_run = _fake_subprocess_factory(has_testmon=False, pytest_rc=0, custom_rc=0)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(watcher_mod, "write_clipboard", lambda _txt: True)
+
+    ran.clear()
+    assert watcher_mod.run_verify(
+        tmp_path, verify_cmds, undo_snapshot=snap_t1, verify_two_tier=True
+    ) == 0
+    assert not any("mypy" in part for cmd in ran for part in cmd)
+
+    ran.clear()
+    assert watcher_mod.run_verify(
+        tmp_path, verify_cmds, undo_snapshot=snap_t1, full_verify=True, verify_two_tier=True
+    ) == 0
+    assert any("mypy" in part for cmd in ran for part in cmd)
+
+    ran.clear()
+    assert watcher_mod.run_verify(
+        tmp_path, verify_cmds, undo_snapshot=snap_orphan, verify_two_tier=True
+    ) == 0
+    assert any("mypy" in part for cmd in ran for part in cmd)
+
+    ran.clear()
+    assert watcher_mod.run_verify(
+        tmp_path, verify_cmds, undo_snapshot=snap_t1, verify_two_tier=False
+    ) == 0
+    assert any("mypy" in part for cmd in ran for part in cmd)
+
+    assert watcher_mod.run_verify(
+        tmp_path, ["echo custom-ok"], undo_snapshot=snap_t1, verify_two_tier=True
+    ) == 0
+
+    events, corrupt = load_telemetry_events(tmp_path)
+    assert corrupt == 0
+    assert len(events) == 5
+
+    ev_t1, ev_full, ev_orphan, ev_disabled, ev_non_py = events
+    assert ev_t1["tier"] == "tier1"
+    assert ev_t1["status"] == "ok"
+    assert ev_t1["rc"] == 0
+    assert ev_t1["escalated"] is False
+    assert "escalate_reason" not in ev_t1
+
+    assert ev_full["tier"] == "tier2"
+    assert ev_full["status"] == "ok"
+    assert ev_full["rc"] == 0
+    assert ev_full["escalated"] is True
+    assert ev_full["escalate_reason"] == "--full-verify"
+
+    assert ev_orphan["tier"] == "tier2"
+    assert ev_orphan["status"] == "ok"
+    assert ev_orphan["rc"] == 0
+    assert ev_orphan["escalated"] is True
+    assert ev_orphan["escalate_reason"] == "нет парных тестов"
+
+    assert ev_disabled["tier"] == "custom"
+    assert ev_disabled["status"] == "ok"
+    assert ev_disabled["rc"] == 0
+    assert ev_disabled["escalated"] is False
+    assert "escalate_reason" not in ev_disabled
+
+    assert ev_non_py["tier"] == "custom"
+    assert ev_non_py["status"] == "ok"
+    assert ev_non_py["rc"] == 0
+    assert ev_non_py["escalated"] is False
+    assert "escalate_reason" not in ev_non_py
+
+    summary = summarize_telemetry(events, corrupt_lines=corrupt)
+    assert summary.verify_count == 5
+    assert summary.verify_tier1 == 1
+    assert summary.verify_tier2 == 2
+    assert summary.verify_custom == 2
+    assert summary.verify_escalations == 2

@@ -28,6 +28,7 @@ def test_run_config_defaults_and_slots() -> None:
     assert run_a.cli_cmd == ""
     assert run_a.verify is True
     assert run_a.full_verify is False
+    assert run_a.verify_two_tier is True
     assert run_a.verify_cmd is None
     assert run_a.verify_cmds == []
 
@@ -216,3 +217,32 @@ def test_load_config_run_verify_cmds(tmp_path: Path, monkeypatch: pytest.MonkeyP
     both = config.load_config(repo).run
     assert both.verify_cmd == "pytest tests/unit"
     assert both.verify_cmds == ["mypy src"]
+
+
+def test_load_config_run_verify_two_tier(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    monkeypatch.setattr(config.Path, "home", lambda: home)
+
+    global_cfg = _write_toml(
+        home / ".config" / "ai-kit" / "config.toml",
+        "verify_two_tier = false\n[run]\nverify_two_tier = false\n",
+    )
+    cfg = config.load_config(repo)
+    assert cfg.verify_two_tier is False
+    assert cfg.run.verify_two_tier is False
+
+    repo_cfg = _write_toml(
+        repo / ".ai" / "config.toml",
+        "[run]\r\nverify_two_tier = true\r\n",
+    )
+    cfg = config.load_config(repo)
+    assert cfg.verify_two_tier is False
+    assert cfg.run.verify_two_tier is True
+
+    _write_toml(global_cfg, "[run]\nverify_two_tier = false\n")
+    for bad in ('"true"', '"false"', "0", "1", '["false"]'):
+        _write_toml(repo_cfg, f"[run]\nverify_two_tier = {bad}\n")
+        cfg = config.load_config(repo)
+        assert cfg.verify_two_tier is True
+        assert cfg.run.verify_two_tier is False

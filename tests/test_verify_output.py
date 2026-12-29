@@ -11,7 +11,11 @@ from ai_kit.core import watcher as watcher_mod
 from ai_kit.core.git_repo import norm_sha8
 from ai_kit.core.patcher import apply_patch_text
 from ai_kit.core.verify_output import (
+    _extract_complexipy_failures,
     _extract_wrapped_title,
+    _filter_complexipy_noise,
+    _find_function_lineno_ast,
+    _is_complexipy_output,
     check_python_syntax,
     collect_snapshot_files,
     collect_snapshot_py_files,
@@ -827,3 +831,298 @@ def test_compact_verify_error_pyscn_collapses_clones_and_prioritizes_errors(tmp_
     compacted_real_err = compact_verify_error(real_err, repo_root=repo)
     assert "--- src/error/handler.py:1" in compacted_real_err
     assert "--- src/note.py" not in compacted_real_err
+
+
+def test_is_complexipy_output_detection():
+    assert _is_complexipy_output(["──────── Analysis completed! ────────"])
+    assert _is_complexipy_output(["──────── complexipy ────────"])
+    assert _is_complexipy_output(["Failed functions:"])
+    assert _is_complexipy_output(["  route_event 20 FAILED"])
+    assert _is_complexipy_output(["  add 0 PASSED"])
+    assert _is_complexipy_output(["  current_state 58 (last: 52, Δ = +6) ❌ FAILED"])
+    assert _is_complexipy_output(["  MyClass::run 18 (new, Δ = +18) ❌ FAILED"])
+    assert _is_complexipy_output(["  _ok 12 ✓ PASSED"])
+
+    assert not _is_complexipy_output([])
+    assert not _is_complexipy_output(["tests/test_a.py::test_ok PASSED [100%]"])
+    assert not _is_complexipy_output(["src/app.py:10: error: bad type"])
+    assert not _is_complexipy_output(["src/dup.py:1: clone of src/note.py:1"])
+    assert not _is_complexipy_output(['  File "complexipy/cli.py", line 1, in main'])
+
+
+def test_compact_verify_error_filters_complexipy_empty_headers_and_banner(tmp_path: Path):
+    raw_output = (
+        "──────────────────────────────── complexipy ─────────────────────────────────\n"
+        "./src/good.py\n"
+        "  helper_a 2 PASSED\n"
+        "  helper_b 5 (last: 6, Δ = -1) ✓ PASSED\n"
+        "\n"
+        ".\\src\\win_good.py\n"
+        "  simple 0 PASSED\n"
+        "C:\\repo\\src\\empty.py\n"
+        "  noop 1 PASSED\n"
+        "./src/bad.py\n"
+        "  ok_fn 1 PASSED\n"
+        "  current_state 58 (last: 52, Δ = +6) ❌ FAILED\n"
+        "  MyClass::method_name 18 FAILED\n"
+        "src/colon_good.py:\n"
+        "  clean 3 PASSED\n"
+        "Failed functions:\n"
+        "- ./src/bad.py: current_state, MyClass::method_name\n"
+        "────────────────────────── Analysis completed! ───────────────────────────"
+    )
+
+    out = compact_verify_error(raw_output, repo_root=tmp_path)
+    for unwanted in (
+        "./src/good.py",
+        ".\\src\\win_good.py",
+        "C:\\repo\\src\\empty.py",
+        "src/colon_good.py:",
+        "PASSED",
+        "Analysis completed!",
+    ):
+        assert unwanted not in out
+    assert "./src/bad.py" in out
+    assert "current_state 58 (last: 52, Δ = +6) ❌ FAILED" in out
+    assert "MyClass::method_name 18 FAILED" in out
+    assert "Failed functions:" in out
+    assert "- ./src/bad.py: current_state, MyClass::method_name" in out
+
+    saved_log = (tmp_path / ".ai" / "last-test.log").read_text(encoding="utf-8")
+    assert "Analysis completed!" in saved_log
+    assert "./src/good.py" in saved_log
+
+
+def test_compact_verify_error_complexipy_without_failed_section_crlf_and_all_passed(
+    tmp_path: Path,
+):
+    no_section_crlf = (
+        "./src/a.py\r\n"
+        "  ok_1 2 PASSED\r\n"
+        "C:\\repo\\src\\b.py\r\n"
+        "  ok_2 1 PASSED\r\n"
+        "  Outer::Inner::run 20 (new, Δ = +20) ❌ FAILED\r\n"
+        "./src/c.py\r\n"
+        "  ok_3 0 PASSED\r\n"
+        "\r\n"
+        "──────── Analysis completed! ────────"
+    )
+    out = compact_verify_error(no_section_crlf, repo_root=tmp_path)
+    assert "\r" not in out
+    assert "./src/a.py" not in out
+    assert "./src/c.py" not in out
+    assert "PASSED" not in out
+    assert "Analysis completed!" not in out
+    assert out == "C:\\repo\\src\\b.py\n  Outer::Inner::run 20 (new, Δ = +20) ❌ FAILED"
+
+    all_passed = (
+        "./src/only_good.py\n"
+        "  ok_fn 0 PASSED\n"
+        "──────── Analysis completed! ────────"
+    )
+    assert compact_verify_error(all_passed, repo_root=tmp_path) == ""
+    assert _filter_complexipy_noise(all_passed.splitlines()) == []
+
+    direct_lines = [
+        "./src/empty.py",
+        "  ok 1 PASSED",
+        "src/fail.py:",
+        "  ok2 0 PASSED",
+        "  big 19 FAILED",
+        "──────── Analysis completed! ────────",
+    ]
+    assert _filter_complexipy_noise(direct_lines) == ["src/fail.py:", "  big 19 FAILED"]
+
+
+def test_extract_complexipy_failures_headers_section_and_edge_cases():
+    assert _extract_complexipy_failures([]) == []
+
+    lines = [
+        "  orphan_fn 30 FAILED",
+        "──────────────────────────────── complexipy ─────────────────────────────────",
+        "./src/bad.py",
+        "  ok_fn 2 PASSED",
+        "  current_state 58 (last: 52, Δ = +6) ❌ FAILED",
+        "  MyClass::run 18 FAILED",
+        "src/other.py:",
+        "  fetch 22 (new, Δ = +22) ✗ FAILED",
+        "Failed functions:",
+        "- ./src/bad.py: current_state, MyClass::run, extra_fn",
+        "* C:\\repo\\src\\win.py: Outer::Inner::run",
+        "• ./src/colon.py: handler (19)",
+        "────────────────────────── Analysis completed! ───────────────────────────",
+        "  after_done 99 FAILED",
+    ]
+    assert _extract_complexipy_failures(lines) == [
+        ("./src/bad.py", "current_state"),
+        ("./src/bad.py", "MyClass::run"),
+        ("src/other.py", "fetch"),
+        ("./src/bad.py", "extra_fn"),
+        ("C:\\repo\\src\\win.py", "Outer::Inner::run"),
+        ("./src/colon.py", "handler"),
+    ]
+
+    crlf_lines = (
+        "Failed functions:\r\n"
+        "- .\\src\\a.py: fn_a, fn_b\r\n"
+        "src/b.py:\r\n"
+        "  fn_c 20 FAILED\r\n"
+    ).splitlines()
+    assert _extract_complexipy_failures(crlf_lines) == [
+        (".\\src\\a.py", "fn_a"),
+        (".\\src\\a.py", "fn_b"),
+        ("src/b.py", "fn_c"),
+    ]
+
+
+def test_find_function_lineno_ast_defs_methods_and_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    mod = tmp_path / "mod.py"
+    mod.write_text(
+        "def top_fn():\n"
+        "    def inner():\n"
+        "        return 1\n"
+        "    return inner()\n"
+        "\n"
+        "async def async_top():\n"
+        "    return 2\n"
+        "\n"
+        "class Outer:\n"
+        "    def method(self):\n"
+        "        return 3\n"
+        "\n"
+        "    class Inner:\n"
+        "        async def run(self):\n"
+        "            return 4\n"
+        "\n"
+        "class Other:\n"
+        "    def top_fn(self):\n"
+        "        return 5\n",
+        encoding="utf-8",
+    )
+
+    assert _find_function_lineno_ast(mod, "top_fn") == 1
+    assert _find_function_lineno_ast(mod, "top_fn::inner") == 2
+    assert _find_function_lineno_ast(mod, "async_top") == 6
+    assert _find_function_lineno_ast(mod, "Outer::method") == 10
+    assert _find_function_lineno_ast(mod, "Outer::Inner::run") == 14
+    assert _find_function_lineno_ast(mod, "Other::top_fn") == 18
+    assert _find_function_lineno_ast(mod, "method") == 10
+    assert _find_function_lineno_ast(mod, "run") == 14
+    assert _find_function_lineno_ast(mod, "Outer::missing") is None
+    assert _find_function_lineno_ast(mod, "Outer::async_top") is None
+    assert _find_function_lineno_ast(mod, "") is None
+    assert _find_function_lineno_ast(mod, "::") is None
+    assert _find_function_lineno_ast(mod, "Outer::") is None
+    assert _find_function_lineno_ast(mod, "::method") is None
+
+    cp1251_file = tmp_path / "cp1251_ok.py"
+    cp1251_file.write_bytes(
+        b"# -*- coding: cp1251 -*-\n"
+        b"msg = '\xef\xf0\xe8\xe2\xe5\xf2'\n"
+        b"def greet():\n"
+        b"    return msg\n"
+    )
+    assert _find_function_lineno_ast(cp1251_file, "greet") == 3
+
+    syntax_bad = tmp_path / "syntax_bad.py"
+    syntax_bad.write_text("def broken(:\n    pass\n", encoding="utf-8")
+    assert _find_function_lineno_ast(syntax_bad, "broken") is None
+
+    null_bytes = tmp_path / "null_bytes.py"
+    null_bytes.write_bytes(b"def f():\n    pass\n\x00")
+    assert _find_function_lineno_ast(null_bytes, "f") is None
+
+    unreadable = tmp_path / "unreadable.py"
+    unreadable.write_text("def nope():\n    return 0\n", encoding="utf-8")
+    orig_read_bytes = Path.read_bytes
+
+    def fake_read_bytes(self: Path) -> bytes:
+        if self == unreadable:
+            raise OSError("permission denied")
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", fake_read_bytes)
+    assert _find_function_lineno_ast(unreadable, "nope") is None
+
+
+def test_compact_verify_error_attaches_complexipy_source_windows(tmp_path: Path):
+    repo = tmp_path / "repo"
+    src = repo / "src"
+    src.mkdir(parents=True)
+    outside = tmp_path / "outside.py"
+    outside.write_text("def secret():\n    return 42\n", encoding="utf-8")
+
+    bad_text = (
+        "def ok():\n"
+        "    return 0\n"
+        "\n"
+        "def heavy_fn(x):\n"
+        "    return x + 1\n"
+        "\n"
+        "class Worker:\n"
+        "    async def process(self, data):\n"
+        "        return data\n"
+        "\n"
+        "def third_fn():\n"
+        "    return 3\n"
+        "\n"
+        "def fourth_fn():\n"
+        "    return 4\n"
+    )
+    (src / "bad.py").write_text(bad_text, encoding="utf-8")
+    (src / "syntax_bad.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+    (src / "binary.py").write_bytes(b"\xff\xfe\x00\x01")
+    link_path = src / "linked.py"
+    try:
+        link_path.symlink_to(outside)
+    except OSError:
+        link_path = None
+
+    raw_output = "\n".join(
+        [
+            "──────────────────────────────── complexipy ─────────────────────────────────",
+            "./src/bad.py",
+            "  ok 1 PASSED",
+            "  heavy_fn 25 (last: 20, Δ = +5) ❌ FAILED",
+            "  Worker::process 19 FAILED",
+            "./src/syntax_bad.py",
+            "  broken 16 FAILED",
+            "./src/binary.py",
+            "  bad_bytes 16 FAILED",
+            "../outside.py",
+            "  secret 16 FAILED",
+            *(["./src/linked.py", "  secret 16 FAILED"] if link_path is not None else []),
+            "Failed functions:",
+            "- ./src/bad.py: heavy_fn, Worker::process, third_fn, fourth_fn",
+            "────────────────────────── Analysis completed! ───────────────────────────",
+        ]
+    )
+
+    out = compact_verify_error(raw_output, fallback_tail=4, repo_root=repo)
+    sha8 = norm_sha8(bad_text)
+    assert out.count("--- src/bad.py:4 ") == 1
+    assert f"--- src/bad.py:4 (строки 1–15) [sha:{sha8}] ---" in out
+    assert ">   4 | def heavy_fn(x):" in out
+    assert f"--- src/bad.py:8 (строки 1–15) [sha:{sha8}] ---" in out
+    assert ">   8 |     async def process(self, data):" in out
+    assert f"--- src/bad.py:11 (строки 1–15) [sha:{sha8}] ---" in out
+    assert ">  11 | def third_fn():" in out
+    # Capped at _DEFAULT_MAX_WINDOWS == 3.
+    assert "--- src/bad.py:14" not in out
+    assert "outside.py" not in out.split("--- src/bad.py:4")[1]
+    assert "linked.py" not in out.split("--- src/bad.py:4")[1]
+    assert "syntax_bad.py:" not in out
+    assert "binary.py:" not in out
+    assert ".ai/last-test.log" in out
+    assert "Analysis completed!" in (repo / ".ai" / "last-test.log").read_text(encoding="utf-8")
+
+    # Failed functions:-only output without file headers also attaches windows.
+    section_only = (
+        "Failed functions:\n"
+        "- .\\src\\bad.py: Worker::process\n"
+    )
+    out_section = compact_verify_error(section_only, repo_root=repo)
+    assert f"--- src/bad.py:8 (строки 1–15) [sha:{sha8}] ---" in out_section
+    assert ">   8 |     async def process(self, data):" in out_section

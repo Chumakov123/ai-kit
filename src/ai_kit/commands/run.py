@@ -35,6 +35,7 @@ from ai_kit.core.telemetry import TELEMETRY_FILE_REL, record_run_event
 from ai_kit.core.undo import create_undo_snapshot
 from ai_kit.core.verify_output import LAST_TEST_LOG_REL
 from ai_kit.core.watcher import (
+    _accepts_kwarg,
     _patch_touches_task_file,
     format_patch_reject_feedback,
     run_verify_headless,
@@ -768,16 +769,29 @@ def _handle_patch_reply(
     verify_target = opts.run_cfg.verify_cmds or opts.run_cfg.verify_cmd
     next_attempt = verify_fail_count + 1
     out_fail_sig: list[str] = []
-    verify_rc, _is_full_gate, verify_feedback = run_verify_headless(
-        repo_root,
-        verify_target,
-        allow_autofix=True,
-        undo_snapshot=undo_snapshot,
-        full_verify=opts.run_cfg.full_verify,
-        verify_attempt=next_attempt,
-        prev_fail_counts=verify_fail_counts,
-        out_fail_sig=out_fail_sig,
-    )
+    if _accepts_kwarg(run_verify_headless, "verify_two_tier"):
+        verify_rc, _is_full_gate, verify_feedback = run_verify_headless(
+            repo_root,
+            verify_target,
+            allow_autofix=True,
+            undo_snapshot=undo_snapshot,
+            full_verify=opts.run_cfg.full_verify,
+            verify_two_tier=opts.run_cfg.verify_two_tier,
+            verify_attempt=next_attempt,
+            prev_fail_counts=verify_fail_counts,
+            out_fail_sig=out_fail_sig,
+        )
+    else:
+        verify_rc, _is_full_gate, verify_feedback = run_verify_headless(
+            repo_root,
+            verify_target,
+            allow_autofix=True,
+            undo_snapshot=undo_snapshot,
+            full_verify=opts.run_cfg.full_verify,
+            verify_attempt=next_attempt,
+            prev_fail_counts=verify_fail_counts,
+            out_fail_sig=out_fail_sig,
+        )
     if verify_rc == 0:
         verify_fail_counts.clear()
         return _TurnOutcome(

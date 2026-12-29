@@ -1666,3 +1666,480 @@ def test_infer_full_verify_gate_and_watch_loop_accept_sequence_verify_cmd(
     monkeypatch.setattr(watcher_mod, "read_clipboard", fake_read)
     args = apply_mod.build_parser().parse_args(["--watch", "--verify"])
     assert watcher_mod._watch_loop(tmp_path, args, ["pytest -q", "ruff check ."], 16000) == 0
+
+
+def test_custom_verify_two_tier_narrows_pytest_and_ruff_with_paired_and_completed_tests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "prev.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "src" / "mod.py").write_text("y = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_prev.py").write_text("def test_p(): pass\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_mod.py").write_text("def test_m(): pass\n", encoding="utf-8")
+    _write_plan(
+        tmp_path,
+        "# Task\n"
+        "- [x] Шаг 1 (`src/prev.py`)\n"
+        "- [ ] Шаг 2 (`src/mod.py`)\n"
+        "- [ ] Шаг 3 (`src/mod.py`)\n",
+    )
+    snap = _write_snapshot_manifest(tmp_path, "snap_c1", ["src/mod.py"])
+
+    ran: list[list[str]] = []
+    recorded: list[dict[str, object]] = []
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        ran.append(cmd)
+        if cmd == ["pytest", "--help"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="usage: pytest [-q]")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        watcher_mod, "record_verify_event", lambda _root, **kw: recorded.append(kw)
+    )
+
+    cmds = ["pytest -q --tb=short", "ruff check .", "mypy src"]
+    rc, is_full_gate, feedback = watcher_mod.run_verify_headless(
+        tmp_path, cmds, undo_snapshot=snap, verify_two_tier=True
+    )
+    assert (rc, is_full_gate, feedback) == (0, False, "")
+    assert ran == [
+        ["pytest", "--help"],
+        ["ruff", "check", "--fix", "src/mod.py"],
+        ["pytest", "-q", "--tb=short", "tests/test_mod.py", "tests/test_prev.py"],
+        ["ruff", "check", "src/mod.py"],
+    ]
+    assert recorded[-1]["extra"] == {"tier": "tier1", "escalated": False}
+    assert not watcher_mod._infer_full_verify_gate(
+        tmp_path, cmds, undo_snapshot=snap, full_verify=False, verify_two_tier=True
+    )
+
+    # Chained string verify_cmd also narrows identically
+    ran.clear()
+    rc2 = watcher_mod.run_verify(
+        tmp_path,
+        "pytest -q --tb=short && ruff check . && mypy src",
+        undo_snapshot=snap,
+        verify_two_tier=True,
+    )
+    assert rc2 == 0
+    assert watcher_mod._LAST_VERIFY_FULL_GATE is False
+    assert ["mypy", "src"] not in ran
+    assert [
+        "pytest",
+        "-q",
+        "--tb=short",
+        "tests/test_mod.py",
+        "tests/test_prev.py",
+    ] in ran
+    assert ["ruff", "check", "src/mod.py"] in ran
+
+
+def test_custom_verify_two_tier_preserves_runner_testmon_and_ruff_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_mod.py").write_text("def test_m(): pass\n", encoding="utf-8")
+    _write_plan(tmp_path, "# Task\n- [ ] Шаг 1\n- [ ] Шаг 2\n")
+    snap = _write_snapshot_manifest(tmp_path, "snap_runner", ["src/mod.py"])
+
+    ran: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        ran.append(cmd)
+        if cmd[-1] == "--help":
+            out = "  --testmon" if cmd[0] == "uv" else "usage: pytest [-q]"
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout=out)
+        if "--testmon" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=5, stdout="3 deselected in 0.01s")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    # uv run pytest with --testmon and no ruff -> no autofix, exit 5 deselected = OK
+    cmds_uv = ["uv run --group dev pytest -q", "mypy src"]
+    rc, is_full, _fb = watcher_mod.run_verify_headless(
+        tmp_path, cmds_uv, undo_snapshot=snap, verify_two_tier=True
+    )
+    assert (rc, is_full) == (0, False)
+    assert ran == [
+        ["uv", "run", "--group", "dev", "pytest", "--help"],
+        ["uv", "run", "--group", "dev", "pytest", "-q", "--testmon"],
+    ]
+    assert not watcher_mod._infer_full_verify_gate(
+        tmp_path, cmds_uv, undo_snapshot=snap, full_verify=False, verify_two_tier=True
+    )
+
+    # uv run pytest + uv run ruff -> autofix preserves runner prefix
+    ran.clear()
+    cmds_uv_ruff = ["uv run pytest -q", "uv run ruff check .", "mypy src"]
+    assert (
+        watcher_mod.run_verify(tmp_path, cmds_uv_ruff, undo_snapshot=snap, verify_two_tier=True)
+        == 0
+    )
+    assert ran == [
+        ["uv", "run", "pytest", "--help"],
+        ["uv", "run", "ruff", "check", "--fix", "src/mod.py"],
+        ["uv", "run", "pytest", "-q", "--testmon"],
+        ["uv", "run", "ruff", "check", "src/mod.py"],
+    ]
+
+    # python -m ruff check --no-fix preserves flags and disables autofix
+    ran.clear()
+    cmds_py = ["python -m pytest -q", "python -m ruff check --select F --no-fix src"]
+    assert (
+        watcher_mod.run_verify(tmp_path, cmds_py, undo_snapshot=snap, verify_two_tier=True) == 0
+    )
+    assert ran == [
+        ["python", "-m", "pytest", "--help"],
+        ["python", "-m", "pytest", "-q", "tests/test_mod.py"],
+        ["python", "-m", "ruff", "check", "--select", "F", "--no-fix", "src/mod.py"],
+    ]
+
+
+def test_custom_verify_two_tier_escalates_on_plan_and_incompatible_pytest_cmds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    for name in ("a", "b", "c", "d"):
+        (tmp_path / "src" / f"{name}.py").write_text("x = 1\n", encoding="utf-8")
+        (tmp_path / "tests" / f"test_{name}.py").write_text("def test_x(): pass\n", encoding="utf-8")
+    (tmp_path / "src" / "orphan.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "conftest.py").write_text("", encoding="utf-8")
+    (tmp_path / "src" / "script.sh").write_text("echo hi\n", encoding="utf-8")
+    monkeypatch.setattr(watcher_mod, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(watcher_mod.shutil, "which", lambda _name: "/bin/bash")
+
+    recorded: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        watcher_mod, "record_verify_event", lambda _root, **kw: recorded.append(kw)
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, returncode=0, stdout="usage: pytest"),
+    )
+
+    _write_plan(tmp_path, "# Task\n- [ ] Шаг 1\n- [ ] Шаг 2\n")
+    snap_a = _write_snapshot_manifest(tmp_path, "snap_a", ["src/a.py"])
+    snap_many = _write_snapshot_manifest(
+        tmp_path, "snap_many", ["src/a.py", "src/b.py", "src/c.py", "src/d.py"]
+    )
+    snap_shared = _write_snapshot_manifest(tmp_path, "snap_shared", ["tests/conftest.py"])
+    snap_non_py = _write_snapshot_manifest(tmp_path, "snap_non_py", ["src/a.py", "src/script.sh"])
+    snap_orphan = _write_snapshot_manifest(tmp_path, "snap_orphan", ["src/orphan.py"])
+
+    for bad_cmds in (
+        ["pytest -q -k unit", "mypy src"],
+        ["pytest -q -m fast", "mypy src"],
+        ["pytest -q tests/test_a.py", "mypy src"],
+        ["pytest -q --testmon", "mypy src"],
+        ["pytest -q --cov-fail-under=90", "mypy src"],
+        ["pytest -q | tee out.log"],
+        ["cd pkg && pytest -q"],
+    ):
+        recorded.clear()
+        rc, is_full, _fb = watcher_mod.run_verify_headless(
+            tmp_path, bad_cmds, undo_snapshot=snap_a, verify_two_tier=True
+        )
+        assert (rc, is_full) == (0, True), bad_cmds
+        extra = recorded[-1]["extra"]
+        assert isinstance(extra, dict)
+        assert extra["tier"] == "tier2", bad_cmds
+        assert extra["escalated"] is True, bad_cmds
+        assert watcher_mod._infer_full_verify_gate(
+            tmp_path, bad_cmds, undo_snapshot=snap_a, full_verify=False, verify_two_tier=True
+        ), bad_cmds
+
+    compat_cmds = ["pytest -q", "ruff check .", "mypy src"]
+    for snap, full_flag in (
+        (None, False),
+        (snap_a, True),
+        (snap_many, False),
+        (snap_shared, False),
+        (snap_non_py, False),
+        (snap_orphan, False),
+    ):
+        recorded.clear()
+        rc, is_full, _fb = watcher_mod.run_verify_headless(
+            tmp_path,
+            compat_cmds,
+            undo_snapshot=snap,
+            full_verify=full_flag,
+            verify_two_tier=True,
+        )
+        assert (rc, is_full) == (0, True)
+        extra = recorded[-1]["extra"]
+        assert isinstance(extra, dict)
+        assert extra["tier"] == "tier2"
+        assert extra["escalated"] is True
+        assert watcher_mod._infer_full_verify_gate(
+            tmp_path,
+            compat_cmds,
+            undo_snapshot=snap,
+            full_verify=full_flag,
+            verify_two_tier=True,
+        )
+
+    # Final step and missing plan also escalate to tier2
+    _write_plan(tmp_path, "# Task\n- [x] Шаг 1\n- [ ] Шаг 2\n")
+    rc_fin, full_fin, _ = watcher_mod.run_verify_headless(
+        tmp_path, compat_cmds, undo_snapshot=snap_a, verify_two_tier=True
+    )
+    assert (rc_fin, full_fin) == (0, True)
+    assert watcher_mod._infer_full_verify_gate(
+        tmp_path, compat_cmds, undo_snapshot=snap_a, full_verify=False, verify_two_tier=True
+    )
+
+    (tmp_path / ".ai" / "current-task.md").unlink()
+    rc_noplan, full_noplan, _ = watcher_mod.run_verify_headless(
+        tmp_path, compat_cmds, undo_snapshot=snap_a, verify_two_tier=True
+    )
+    assert (rc_noplan, full_noplan) == (0, True)
+
+
+def test_custom_verify_two_tier_keeps_custom_tier_syntax_error_and_missing_pytest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    mod_file = tmp_path / "src" / "mod.py"
+    mod_file.write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_mod.py").write_text("def test_m(): pass\n", encoding="utf-8")
+    _write_plan(tmp_path, "# Task\n- [ ] Шаг 1\n- [ ] Шаг 2\n")
+    snap = _write_snapshot_manifest(tmp_path, "snap_cust", ["src/mod.py"])
+
+    recorded: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        watcher_mod, "record_verify_event", lambda _root, **kw: recorded.append(kw)
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, returncode=0, stdout="ok"),
+    )
+
+    # Non-pytest commands stay in tier="custom" even with verify_two_tier=True
+    for custom_cmds in (
+        ["echo custom-fail"],
+        ["./gradlew check"],
+        ["ruff check .", "mypy src"],
+    ):
+        recorded.clear()
+        rc, is_full, _fb = watcher_mod.run_verify_headless(
+            tmp_path, custom_cmds, undo_snapshot=snap, verify_two_tier=True
+        )
+        assert (rc, is_full) == (0, True)
+        extra = recorded[-1]["extra"]
+        assert isinstance(extra, dict)
+        assert extra["tier"] == "custom"
+        assert watcher_mod._infer_full_verify_gate(
+            tmp_path, custom_cmds, undo_snapshot=snap, full_verify=False, verify_two_tier=True
+        )
+
+    # verify_two_tier=False (default) keeps custom pytest commands in tier="custom"
+    recorded.clear()
+    rc_off, full_off, _ = watcher_mod.run_verify_headless(
+        tmp_path, ["pytest -q", "mypy src"], undo_snapshot=snap
+    )
+    assert (rc_off, full_off) == (0, True)
+    assert isinstance(recorded[-1]["extra"], dict)
+    assert recorded[-1]["extra"]["tier"] == "custom"
+
+    # SyntaxError before pytest returns exit 1 without invoking pytest
+    ran: list[list[str]] = []
+
+    def spy_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        ran.append(cmd)
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="usage: pytest")
+
+    monkeypatch.setattr(subprocess, "run", spy_run)
+    mod_file.write_text("def broken(:\n", encoding="utf-8")
+    rc_syn, full_syn, fb_syn = watcher_mod.run_verify_headless(
+        tmp_path, ["pytest -q", "mypy src"], undo_snapshot=snap, verify_two_tier=True
+    )
+    assert rc_syn == 1
+    assert full_syn is False
+    assert "ast.parse" in fb_syn
+    assert "invalid syntax" in fb_syn
+    assert ran == [["pytest", "--help"]]
+
+    # Missing pytest binary does not crash
+    mod_file.write_text("x = 1\n", encoding="utf-8")
+
+    def boom(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise FileNotFoundError("pytest not found")
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    rc_miss, full_miss, fb_miss = watcher_mod.run_verify_headless(
+        tmp_path, ["pytest -q"], undo_snapshot=snap, verify_two_tier=True
+    )
+    assert rc_miss == 1
+    assert full_miss is False
+    assert "pytest not found" in fb_miss
+
+
+def test_watch_loop_and_gate_forward_verify_two_tier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    seen: list[bool] = []
+
+    def fake_invoker(
+        repo_root: Path,
+        verify_cmd: str | None,
+        *,
+        allow_autofix: bool = True,
+        undo_snapshot: Path | None = None,
+        full_verify: bool = False,
+        verify_two_tier: bool = False,
+    ) -> int:
+        seen.append(verify_two_tier)
+        return 0
+
+    assert watcher_mod._invoke_verify_with_gate(
+        tmp_path, ["pytest -q"], verify_two_tier=True, invoker=fake_invoker
+    ) == (0, True)
+    assert seen == [True]
+
+    monkeypatch.setattr(watcher_mod, "_invoke_verify_with_gate", lambda *a, **kw: (seen.append(kw["verify_two_tier"]) or (0, False)))
+    monkeypatch.setattr(watcher_mod, "notify_user", lambda *a, **k: None)
+    monkeypatch.setattr(watcher_mod, "_maybe_handle_step_done", lambda *a, **k: False)
+    monkeypatch.setattr(watcher_mod, "read_clipboard", lambda: "clip")
+
+    seen.clear()
+    args = apply_mod.build_parser().parse_args(["--watch", "--verify"])
+    ctx = watcher_mod._WatchCtx(
+        repo_root=tmp_path,
+        args=args,
+        verify_cmd=["pytest -q", "mypy src"],
+        max_req_tokens=16000,
+        auto_diff_mode="",
+        auto_diff_runner=None,
+        last_hash="clip",
+        verify_two_tier=True,
+    )
+    watcher_mod._handle_watch_verify(ctx, "patch", None)
+    assert seen == [True]
+
+    reads = {"n": 0}
+
+    def fake_read() -> str:
+        reads["n"] += 1
+        if reads["n"] == 2:
+            return _write_block("w.py", "x = 1", directive="NEW_FILE")
+        if reads["n"] >= 4:
+            raise KeyboardInterrupt
+        return "initial"
+
+    monkeypatch.setattr(watcher_mod, "read_clipboard", fake_read)
+    monkeypatch.setattr(watcher_mod.time, "sleep", lambda _s: None)
+    seen.clear()
+    assert (
+        watcher_mod._watch_loop(
+            tmp_path, args, ["pytest -q", "mypy src"], 16000, verify_two_tier=True
+        )
+        == 0
+    )
+    assert seen == [True]
+
+
+def test_build_fast_custom_commands_edge_cases(tmp_path: Path):
+    # Empty test_targets with use_testmon=False escalates cleanly
+    cmds, will_pytest, ruff_prefix, reason = watcher_mod._build_fast_custom_commands(
+        tmp_path,
+        ["pytest -q", "ruff check ."],
+        ["src/mod.py"],
+        use_testmon=False,
+        test_targets=[],
+    )
+    assert (cmds, will_pytest, ruff_prefix, reason) == ([], False, (), "нет парных тестов")
+
+    # Windows/quoted paths preserved; ruff format / ruff check --watch / --stdin-filename skipped
+    cmds_win, will_pytest_win, ruff_prefix_win, reason_win = (
+        watcher_mod._build_fast_custom_commands(
+            tmp_path,
+            [
+                r'"C:\My Tools\pytest.exe" -q',
+                r".venv\Scripts\ruff.exe check .",
+                "ruff format --check .",
+                "ruff check --watch .",
+                "ruff check --stdin-filename a.py .",
+            ],
+            ["src/mod.py"],
+            use_testmon=False,
+            test_targets=["tests/test_mod.py"],
+        )
+    )
+    assert reason_win == ""
+    assert will_pytest_win is True
+    assert ruff_prefix_win == (r".venv\Scripts\ruff.exe",)
+    assert cmds_win == [
+        (
+            r'"C:\My Tools\pytest.exe" -q tests/test_mod.py',
+            [r"C:\My Tools\pytest.exe", "-q", "tests/test_mod.py"],
+        ),
+        (
+            r".venv\Scripts\ruff.exe check src/mod.py",
+            [r".venv\Scripts\ruff.exe", "check", "src/mod.py"],
+        ),
+    ]
+
+
+def test_custom_verify_two_tier_ruff_autofix_flags_diff_and_short_watch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_mod.py").write_text("def test_m(): pass\n", encoding="utf-8")
+    _write_plan(tmp_path, "# Task\n- [ ] Шаг 1\n- [ ] Шаг 2\n")
+    snap = _write_snapshot_manifest(tmp_path, "snap_ruff_flags", ["src/mod.py"])
+
+    ran: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        ran.append(cmd)
+        if cmd[-1] == "--help":
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="usage: pytest [-q]")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    cmds_cfg = [
+        "pytest -q",
+        "ruff check --config custom.toml --ignore=F401 --output-format=json .",
+        "ruff check -w .",
+    ]
+    assert (
+        watcher_mod.run_verify(tmp_path, cmds_cfg, undo_snapshot=snap, verify_two_tier=True) == 0
+    )
+    assert ran == [
+        ["pytest", "--help"],
+        ["ruff", "check", "--fix", "--config", "custom.toml", "--ignore=F401", "src/mod.py"],
+        ["pytest", "-q", "tests/test_mod.py"],
+        [
+            "ruff",
+            "check",
+            "--config",
+            "custom.toml",
+            "--ignore=F401",
+            "--output-format=json",
+            "src/mod.py",
+        ],
+    ]
+
+    ran.clear()
+    cmds_diff = ["pytest -q", "ruff check --diff ."]
+    assert (
+        watcher_mod.run_verify(tmp_path, cmds_diff, undo_snapshot=snap, verify_two_tier=True) == 0
+    )
+    assert ran == [
+        ["pytest", "--help"],
+        ["pytest", "-q", "tests/test_mod.py"],
+        ["ruff", "check", "--diff", "src/mod.py"],
+    ]

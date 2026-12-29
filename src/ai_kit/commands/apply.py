@@ -26,6 +26,7 @@ from ai_kit.core.telemetry import (
 from ai_kit.core.undo import create_undo_snapshot, undo_last_patch
 from ai_kit.core.watcher import (
     NextStepCtxRunner,
+    _accepts_kwarg,
     _compute_patch_telemetry,
     _handle_request,
     _invoke_verify,
@@ -217,6 +218,8 @@ def _run_undo_command(
     repo_root: Path,
     args: argparse.Namespace,
     verify_cmd: str | Sequence[str] | None,
+    *,
+    verify_two_tier: bool = False,
 ) -> int:
     if args.watch:
         print("❌ Флаги --undo и --watch нельзя использовать вместе.", file=sys.stderr)
@@ -228,6 +231,14 @@ def _run_undo_command(
         force_write=args.force_write,
     )
     if rc == 0 and not args.dry_run and args.verify:
+        if _accepts_kwarg(_invoke_verify, "verify_two_tier"):
+            return _invoke_verify(
+                repo_root,
+                verify_cmd,
+                allow_autofix=False,
+                full_verify=args.full_verify,
+                verify_two_tier=verify_two_tier,
+            )
         return _invoke_verify(
             repo_root,
             verify_cmd,
@@ -269,6 +280,32 @@ def _record_once_patch_telemetry(
     )
 
 
+def _call_verify_with_gate(
+    repo_root: Path,
+    verify_cmd: str | Sequence[str] | None,
+    *,
+    undo_snapshot: Path | None,
+    full_verify: bool,
+    verify_two_tier: bool,
+) -> tuple[int, bool]:
+    if _accepts_kwarg(_invoke_verify_with_gate, "verify_two_tier"):
+        return _invoke_verify_with_gate(
+            repo_root,
+            verify_cmd,
+            undo_snapshot=undo_snapshot,
+            full_verify=full_verify,
+            verify_two_tier=verify_two_tier,
+            invoker=_invoke_verify,
+        )
+    return _invoke_verify_with_gate(
+        repo_root,
+        verify_cmd,
+        undo_snapshot=undo_snapshot,
+        full_verify=full_verify,
+        invoker=_invoke_verify,
+    )
+
+
 def _run_once(
     repo_root: Path,
     args: argparse.Namespace,
@@ -278,6 +315,7 @@ def _run_once(
     *,
     next_step_ctx_runner: NextStepCtxRunner | None = None,
     full_verify: bool = False,
+    verify_two_tier: bool = False,
 ) -> int:
     payload = sys.stdin.read() if not sys.stdin.isatty() else read_clipboard()
     has_patch = is_patch_payload(payload)
@@ -324,12 +362,12 @@ def _run_once(
     )
     if rc != 0 or args.dry_run or not args.verify:
         return rc
-    rc, is_full_gate = _invoke_verify_with_gate(
+    rc, is_full_gate = _call_verify_with_gate(
         repo_root,
         verify_cmd,
         undo_snapshot=snap_out[0] if snap_out else None,
         full_verify=full_verify,
-        invoker=_invoke_verify,
+        verify_two_tier=verify_two_tier,
     )
     if rc == 0:
         has_next_step = bool(
@@ -362,8 +400,25 @@ def main(argv: list[str] | None = None) -> int:
     if args.archive:
         return _run_archive_command(repo_root, args)
     if args.undo:
-        return _run_undo_command(repo_root, args, verify_cmd)
+        return _run_undo_command(
+            repo_root,
+            args,
+            verify_cmd,
+            verify_two_tier=cfg.verify_two_tier,
+        )
     if args.watch:
+        if _accepts_kwarg(_watch_loop, "verify_two_tier"):
+            return _watch_loop(
+                repo_root,
+                args,
+                verify_cmd,
+                max_req_tokens,
+                auto_diff_mode,
+                auto_diff_runner=_run_auto_diff,
+                next_step_ctx_runner=_run_next_step_ctx,
+                full_verify=args.full_verify,
+                verify_two_tier=cfg.verify_two_tier,
+            )
         return _watch_loop(
             repo_root,
             args,
@@ -382,6 +437,7 @@ def main(argv: list[str] | None = None) -> int:
         auto_diff_mode,
         next_step_ctx_runner=_run_next_step_ctx,
         full_verify=args.full_verify,
+        verify_two_tier=cfg.verify_two_tier,
     )
 
 
