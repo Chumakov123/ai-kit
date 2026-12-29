@@ -758,7 +758,8 @@ def _resolve_targets(
     if paths:
         return _TargetSelection(paths=paths)
     if not sys.stdin.isatty():
-        stdin_selection = _read_stdin_paths(repo_root, allow_empty=bool(args.clipboard))
+        allow_empty_stdin = bool(args.clipboard or os.environ.get("AI_AGENT") == "1")
+        stdin_selection = _read_stdin_paths(repo_root, allow_empty=allow_empty_stdin)
         if stdin_selection is not None:
             return stdin_selection
     if args.tree:
