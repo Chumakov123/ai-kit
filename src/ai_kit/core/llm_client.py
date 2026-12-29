@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shlex
 import shutil
 import subprocess
+import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -37,6 +40,10 @@ _ANTHROPIC_VERSION = "2023-06-01"
 _ANTHROPIC_MAX_TOKENS = 8192
 _MAX_ERROR_DETAIL = 400
 _DEFAULT_USER_AGENT = "ai-kit/0.1.0"
+_RETRYABLE_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
+_DEFAULT_HTTP_RETRIES = 3
+_BASE_RETRY_DELAY_SEC = 2.0
+_MAX_RETRY_DELAY_SEC = 30.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -304,20 +311,94 @@ def _parse_anthropic_response(data: dict[str, object]) -> str:
     return normalize_newlines(combined)
 
 
+def _close_http_error(exc: urllib.error.HTTPError) -> None:
+    try:
+        exc.close()
+    except (OSError, ValueError):
+        pass
+
+
 def _read_http_error_detail(exc: urllib.error.HTTPError) -> str:
     try:
         raw = exc.read()
-    except OSError:
+    except (OSError, ValueError):
         return ""
     finally:
-        try:
-            exc.close()
-        except OSError:
-            pass
+        _close_http_error(exc)
     if not isinstance(raw, (bytes, bytearray)):
         return ""
     detail = normalize_newlines(bytes(raw).decode("utf-8", errors="replace")).strip()
     return detail[:_MAX_ERROR_DETAIL]
+
+
+def _parse_retry_after(exc: urllib.error.HTTPError) -> float | None:
+    if exc.headers is None:
+        return None
+    raw = exc.headers.get("Retry-After")
+    if not isinstance(raw, str):
+        return None
+    try:
+        seconds = float(raw.strip())
+    except ValueError:
+        return None
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    return min(seconds, _MAX_RETRY_DELAY_SEC)
+
+
+def _compute_retry_delay(attempt: int, exc: urllib.error.HTTPError) -> float:
+    backoff = min(_BASE_RETRY_DELAY_SEC * (2**attempt), _MAX_RETRY_DELAY_SEC)
+    hint = _parse_retry_after(exc)
+    return min(max(backoff, hint), _MAX_RETRY_DELAY_SEC) if hint is not None else backoff
+
+
+def _execute_http_request(
+    req: urllib.request.Request,
+    timeout_sec: int,
+    urlopen_fn: Callable[..., _HttpResponse],
+) -> bytes:
+    try:
+        with urlopen_fn(req, timeout=timeout_sec) as resp:
+            return resp.read()
+    except urllib.error.URLError as exc:
+        if isinstance(exc, urllib.error.HTTPError):
+            raise
+        if isinstance(exc.reason, TimeoutError):
+            raise LlmClientError(f"Превышен таймаут запроса к LLM API ({timeout_sec}s)") from exc
+        raise LlmClientError(f"Ошибка соединения с LLM API: {exc.reason}") from exc
+    except TimeoutError as exc:
+        raise LlmClientError(f"Превышен таймаут запроса к LLM API ({timeout_sec}s)") from exc
+    except OSError as exc:
+        raise LlmClientError(f"Сетевая ошибка при запросе к LLM API: {exc}") from exc
+
+
+def _post_with_retries(
+    req: urllib.request.Request,
+    *,
+    timeout_sec: int,
+    urlopen_fn: Callable[..., _HttpResponse],
+    max_retries: int,
+    sleep_fn: Callable[[float], None],
+) -> bytes:
+    retries = max(0, max_retries)
+    for attempt in range(retries + 1):
+        try:
+            return _execute_http_request(req, timeout_sec, urlopen_fn)
+        except urllib.error.HTTPError as exc:
+            if exc.code in _RETRYABLE_HTTP_CODES and attempt < retries:
+                _close_http_error(exc)
+                delay = _compute_retry_delay(attempt, exc)
+                print(
+                    f"⏳ Временная ошибка LLM API (HTTP {exc.code}), "
+                    f"повтор через {delay:.1f}с ({attempt + 1}/{retries})...",
+                    file=sys.stderr,
+                )
+                sleep_fn(delay)
+                continue
+            detail = _read_http_error_detail(exc)
+            suffix = f": {detail}" if detail else ""
+            raise LlmClientError(f"HTTP ошибка {exc.code} от LLM API{suffix}") from exc
+    raise LlmClientError("Не удалось выполнить HTTP-запрос к LLM API")
 
 
 def _perform_http_post(
@@ -326,27 +407,22 @@ def _perform_http_post(
     payload: dict[str, object],
     timeout_sec: int,
     urlopen_fn: Callable[..., _HttpResponse],
+    *,
+    max_retries: int = _DEFAULT_HTTP_RETRIES,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, object]:
     req_headers = dict(headers)
     if not any(k.lower() == "user-agent" for k in req_headers):
         req_headers["User-Agent"] = _DEFAULT_USER_AGENT
     body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=body_bytes, headers=req_headers, method="POST")
-    try:
-        with urlopen_fn(req, timeout=timeout_sec) as resp:
-            raw = resp.read()
-    except urllib.error.HTTPError as exc:
-        detail = _read_http_error_detail(exc)
-        suffix = f": {detail}" if detail else ""
-        raise LlmClientError(f"HTTP ошибка {exc.code} от LLM API{suffix}") from exc
-    except urllib.error.URLError as exc:
-        if isinstance(exc.reason, TimeoutError):
-            raise LlmClientError(f"Превышен таймаут запроса к LLM API ({timeout_sec}s)") from exc
-        raise LlmClientError(f"Ошибка соединения с LLM API: {exc.reason}") from exc
-    except TimeoutError as exc:
-        raise LlmClientError(f"Превышен таймаут запроса к LLM API ({timeout_sec}s)") from exc
-    except OSError as exc:
-        raise LlmClientError(f"Сетевая ошибка при запросе к LLM API: {exc}") from exc
+    raw = _post_with_retries(
+        req,
+        timeout_sec=timeout_sec,
+        urlopen_fn=urlopen_fn,
+        max_retries=max_retries,
+        sleep_fn=sleep_fn,
+    )
 
     body_text = raw.decode("utf-8", errors="replace")
     try:
@@ -364,6 +440,9 @@ def _send_http_turn(
     messages: list[ChatMessage],
     env: Mapping[str, str],
     urlopen_fn: Callable[..., _HttpResponse],
+    *,
+    max_retries: int = _DEFAULT_HTTP_RETRIES,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> str:
     model = cfg.model.strip()
     url = _build_http_url(backend, cfg.base_url, model)
@@ -371,15 +450,39 @@ def _send_http_turn(
 
     if backend == "openai":
         headers, payload = _build_openai_request(model, api_key, messages)
-        data = _perform_http_post(url, headers, payload, cfg.timeout_sec, urlopen_fn)
+        data = _perform_http_post(
+            url,
+            headers,
+            payload,
+            cfg.timeout_sec,
+            urlopen_fn,
+            max_retries=max_retries,
+            sleep_fn=sleep_fn,
+        )
         return _parse_openai_response(data)
     if backend == "gemini":
         headers, payload = _build_gemini_request(api_key, messages)
-        data = _perform_http_post(url, headers, payload, cfg.timeout_sec, urlopen_fn)
+        data = _perform_http_post(
+            url,
+            headers,
+            payload,
+            cfg.timeout_sec,
+            urlopen_fn,
+            max_retries=max_retries,
+            sleep_fn=sleep_fn,
+        )
         return _parse_gemini_response(data)
 
     headers, payload = _build_anthropic_request(model, api_key, messages)
-    data = _perform_http_post(url, headers, payload, cfg.timeout_sec, urlopen_fn)
+    data = _perform_http_post(
+        url,
+        headers,
+        payload,
+        cfg.timeout_sec,
+        urlopen_fn,
+        max_retries=max_retries,
+        sleep_fn=sleep_fn,
+    )
     return _parse_anthropic_response(data)
 
 
@@ -463,6 +566,8 @@ def send_chat_turn(
     urlopen_fn: Callable[..., _HttpResponse] = urllib.request.urlopen,
     run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     which_fn: Callable[[str], str | None] = shutil.which,
+    max_retries: int = _DEFAULT_HTTP_RETRIES,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> str:
     active_env = os.environ if env is None else env
     validate_backend_config(cfg, env=active_env, check_cli_binary=False)
@@ -471,5 +576,13 @@ def send_chat_turn(
     if backend == "cli":
         return _send_cli_turn(cfg, normalized, cwd=cwd, run_fn=run_fn, which_fn=which_fn)
     if backend in _HTTP_BACKENDS:
-        return _send_http_turn(backend, cfg, normalized, active_env, urlopen_fn)
+        return _send_http_turn(
+            backend,
+            cfg,
+            normalized,
+            active_env,
+            urlopen_fn,
+            max_retries=max_retries,
+            sleep_fn=sleep_fn,
+        )
     raise LlmClientError(f"Неподдерживаемый бэкенд: {cfg.backend!r}")

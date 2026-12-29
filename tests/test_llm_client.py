@@ -300,6 +300,7 @@ def test_send_chat_turn_http_errors_and_timeouts() -> None:
             [ChatMessage(role="user", content="ping")],
             env={"OPENAI_API_KEY": "sk"},
             urlopen_fn=raise_http_error,
+            max_retries=0,
         )
     assert err_fp.closed
 
@@ -428,3 +429,99 @@ def test_send_chat_turn_message_validation() -> None:
 
     with pytest.raises(LlmClientError, match="роль"):
         send_chat_turn(cfg, [ChatMessage(role="tool", content="bad")])
+
+
+def test_send_chat_turn_http_retries_503_with_backoff(capsys: pytest.CaptureFixture[str]) -> None:
+    cfg = RunConfig(backend="gemini", model="gemini-helium", timeout_sec=15)
+    attempts = 0
+    sleeps: list[float] = []
+
+    def fake_urlopen(_req: urllib.request.Request, *, timeout: float) -> _FakeHttpResponse:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise urllib.error.HTTPError(
+                url="https://generativelanguage.googleapis.com/v1beta/models/gemini-helium:generateContent",
+                code=503,
+                msg="Service Unavailable",
+                hdrs=Message(),
+                fp=io.BytesIO(b'{"error": {"code": 503}}'),
+            )
+        payload = {"candidates": [{"content": {"parts": [{"text": "recovered"}]}}]}
+        return _FakeHttpResponse(json.dumps(payload).encode("utf-8"))
+
+    reply = send_chat_turn(
+        cfg,
+        [ChatMessage(role="user", content="ping")],
+        env={"GEMINI_API_KEY": "gem"},
+        urlopen_fn=fake_urlopen,
+        sleep_fn=sleeps.append,
+    )
+
+    assert reply == "recovered"
+    assert attempts == 3
+    assert sleeps == [2.0, 4.0]
+    err = capsys.readouterr().err
+    assert "HTTP 503" in err
+
+
+def test_send_chat_turn_http_retry_after_and_non_retryable() -> None:
+    cfg = RunConfig(backend="openai", model="gpt-4o", timeout_sec=15)
+    sleeps: list[float] = []
+    calls_429 = 0
+
+    def fake_429_then_ok(_req: urllib.request.Request, *, timeout: float) -> _FakeHttpResponse:
+        nonlocal calls_429
+        calls_429 += 1
+        if calls_429 == 1:
+            hdrs = Message()
+            hdrs["Retry-After"] = "5"
+            raise urllib.error.HTTPError(
+                url="https://api.openai.com/v1/chat/completions",
+                code=429,
+                msg="Too Many Requests",
+                hdrs=hdrs,
+                fp=io.BytesIO(b"rate limited"),
+            )
+        return _FakeHttpResponse(
+            json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode("utf-8")
+        )
+
+    assert (
+        send_chat_turn(
+            cfg,
+            [ChatMessage(role="user", content="ping")],
+            env={"OPENAI_API_KEY": "sk"},
+            urlopen_fn=fake_429_then_ok,
+            max_retries=2,
+            sleep_fn=sleeps.append,
+        )
+        == "ok"
+    )
+    assert sleeps == [5.0]
+
+    calls_403 = 0
+
+    def fake_403(_req: urllib.request.Request, *, timeout: float) -> _FakeHttpResponse:
+        nonlocal calls_403
+        calls_403 += 1
+        raise urllib.error.HTTPError(
+            url="https://api.openai.com/v1/chat/completions",
+            code=403,
+            msg="Forbidden",
+            hdrs=Message(),
+            fp=io.BytesIO(b"forbidden"),
+        )
+
+    sleeps.clear()
+    with pytest.raises(LlmClientError, match="403"):
+        send_chat_turn(
+            cfg,
+            [ChatMessage(role="user", content="ping")],
+            env={"OPENAI_API_KEY": "sk"},
+            urlopen_fn=fake_403,
+            max_retries=3,
+            sleep_fn=sleeps.append,
+        )
+    assert calls_403 == 1
+    assert sleeps == []
