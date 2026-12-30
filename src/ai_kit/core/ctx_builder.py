@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import re
 import tomllib
 from collections.abc import Callable
@@ -254,10 +255,8 @@ def collect_files_for_sha(
         path_obj = Path(raw)
         cand = path_obj if path_obj.is_absolute() else (Path.cwd() / path_obj)
         if cand.is_file():
-            try:
+            with contextlib.suppress(ValueError):
                 collected.append(cand.resolve().relative_to(resolved_root).as_posix())
-            except ValueError:
-                pass
         elif cand.is_dir():
             remaining = limit + 1 - len(collected)
             collected.extend(

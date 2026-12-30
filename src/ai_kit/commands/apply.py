@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from ai_kit.commands import diff as diff_mod
+from ai_kit.core.cli_io import positive_int
 from ai_kit.core.clipboard import read_clipboard
 from ai_kit.core.config import load_config
 from ai_kit.core.contracts import is_patch_payload, is_request_payload
@@ -106,16 +107,6 @@ def _run_next_step_ctx(repo_root: Path) -> int:
     return res.returncode
 
 
-def _positive_int(raw: str) -> int:
-    try:
-        value = int(raw)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("must be a positive integer") from exc
-    if value <= 0:
-        raise argparse.ArgumentTypeError("must be a positive integer (> 0)")
-    return value
-
-
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ai-apply", description="Apply AI SEARCH/REPLACE, WRITE & REQUEST blocks")
     p.add_argument("-w", "--watch", action="store_true", help="Watch clipboard and apply patches/REQUEST automatically")
@@ -128,7 +119,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-secrets", action="store_true", help="Do not abort REQUEST if secret scanner flags context")
     p.add_argument(
         "--max-req-tokens",
-        type=_positive_int,
+        type=positive_int,
         default=None,
         help="Token budget for REQUEST responses (overrides config max_req_tokens/max_tokens_ctx)",
     )

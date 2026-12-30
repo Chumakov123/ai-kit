@@ -726,6 +726,7 @@ def _init_write_state(
     idx: int,
     op: PatchOp,
     target: Path,
+    *,
     new_body: str,
     existed_on_disk: bool,
 ) -> bool:
@@ -791,7 +792,9 @@ def _apply_write_op(
     new_body = op.replace_block + ("\n" if op.replace_block else "")
     if target in ctx.file_states:
         ctx.file_states[target].content = new_body
-    elif not _init_write_state(ctx, idx, op, target, new_body, existed_on_disk):
+    elif not _init_write_state(
+        ctx, idx, op, target, new_body=new_body, existed_on_disk=existed_on_disk
+    ):
         return False
 
     ctx.applied_ops.append(

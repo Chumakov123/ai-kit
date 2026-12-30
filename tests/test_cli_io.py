@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import argparse
 import subprocess
 from unittest.mock import MagicMock
+
+import pytest
 
 from ai_kit.core import cli_io
 
@@ -9,6 +12,21 @@ from ai_kit.core import cli_io
 def test_estimate_tokens() -> None:
     assert cli_io.estimate_tokens("") == 0
     assert cli_io.estimate_tokens("abcdef") == 2
+
+
+def test_positive_int() -> None:
+    assert cli_io.positive_int("1") == 1
+    assert cli_io.positive_int(" 42\r\n") == 42
+
+    for raw in ("", "abc"):
+        with pytest.raises(argparse.ArgumentTypeError, match=r"^must be a positive integer$"):
+            cli_io.positive_int(raw)
+
+    for raw in ("0", "-3"):
+        with pytest.raises(
+            argparse.ArgumentTypeError, match=r"^must be a positive integer \(> 0\)$"
+        ):
+            cli_io.positive_int(raw)
 
 
 def test_should_use_stdout(monkeypatch) -> None:

@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
-from ai_kit.core.cli_io import estimate_tokens
+from ai_kit.core.cli_io import estimate_tokens, positive_int
 from ai_kit.core.config import AiKitConfig, RunConfig, load_config
 from ai_kit.core.context_gc import (
     ContextGcConfig,
@@ -195,16 +195,6 @@ class _RunLog:
             self._warn_once(f"Не удалось дописать {LAST_RUN_LOG_REL.as_posix()}: {exc}")
 
 
-def _positive_int(raw: str) -> int:
-    try:
-        value = int(raw)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("must be a positive integer") from exc
-    if value <= 0:
-        raise argparse.ArgumentTypeError("must be a positive integer (> 0)")
-    return value
-
-
 def _add_backend_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "-n",
@@ -221,31 +211,31 @@ def _add_backend_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--base-url", default="", help="Override [run].base_url")
     p.add_argument("--api-key-env", default="", help="Override [run].api_key_env")
     p.add_argument("--cli-cmd", default="", help="Override [run].cli_cmd")
-    p.add_argument("--timeout", type=_positive_int, default=None, help="Override [run].timeout_sec")
+    p.add_argument("--timeout", type=positive_int, default=None, help="Override [run].timeout_sec")
 
 
 def _add_run_limit_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--max-turns",
-        type=_positive_int,
+        type=positive_int,
         default=None,
         help="Max LLM turns per step (default: 8 or [run].max_turns)",
     )
     p.add_argument(
         "--max-total-turns",
-        type=_positive_int,
+        type=positive_int,
         default=None,
         help="Optional global cap on LLM turns across all steps",
     )
     p.add_argument(
         "--max-req-tokens",
-        type=_positive_int,
+        type=positive_int,
         default=None,
         help="Token budget for REQUEST responses",
     )
     p.add_argument(
         "--max-verify-attempts",
-        type=_positive_int,
+        type=positive_int,
         default=_MAX_VERIFY_TOTAL_FAILURES_STOP,
         help=(
             "Max total verification failures allowed per step before stopping "
@@ -299,7 +289,7 @@ def _add_policy_arguments(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument(
         "--context-rebuild-turns",
-        type=_positive_int,
+        type=positive_int,
         default=None,
         help="Rebuild fresh context via ai-ctx every N turns (default: disabled)",
     )

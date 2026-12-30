@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -486,10 +487,8 @@ def _parse_anthropic_response(
 
 
 def _close_http_error(exc: urllib.error.HTTPError) -> None:
-    try:
+    with contextlib.suppress(OSError, ValueError):
         exc.close()
-    except (OSError, ValueError):
-        pass
 
 
 def _read_http_error_detail(exc: urllib.error.HTTPError) -> str:

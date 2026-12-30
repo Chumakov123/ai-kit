@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import os
 import shutil
 import subprocess
@@ -14,6 +15,16 @@ def should_use_stdout(flag_stdout: bool) -> bool:
 
 def estimate_tokens(text: str) -> int:
     return len(text) // 3
+
+
+def positive_int(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a positive integer") from exc
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer (> 0)")
+    return value
 
 
 def emit_output(
