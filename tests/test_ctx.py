@@ -111,6 +111,31 @@ def test_builtin_prompts_dedup_markers_and_header_budget() -> None:
     assert len(builtin_prompt("audit", "python")) < 1440
 
 
+def test_plan_prompt_explicit_fields_and_variants() -> None:
+    assert "WRITE: .ai/current-task.md" in PLAN_WRITE_EXAMPLE
+    assert "<<<<<<< CONTENT" in PLAN_WRITE_EXAMPLE
+    assert ">>>>>>> END" in PLAN_WRITE_EXAMPLE
+    for field in ("Edit:", "Create:", "Read:", "Sig:", "::Symbol"):
+        assert field in PLAN_WRITE_EXAMPLE
+
+    for stack in ("python", "android", "generic"):
+        plan_default = builtin_prompt("plan", stack, fast=False)  # type: ignore[arg-type]
+        plan_fast = builtin_prompt("plan", stack, fast=True)  # type: ignore[arg-type]
+
+        for prompt in (plan_default, plan_fast):
+            for token in ("Edit:", "Create:", "Read:", "Sig:", ":start-end"):
+                assert token in prompt
+            assert "no `:start-end` line ranges" in prompt
+            assert "invented private symbols" in prompt
+            assert "WRITE: .ai/current-task.md" in prompt
+
+        assert '"save"' in plan_default
+        assert "Do not ask questions" not in plan_default
+        assert "Do not ask questions" in plan_fast
+        assert '"save"' not in plan_fast
+        assert len(plan_fast) < len(plan_default)
+
+
 def test_init_prompts_does_not_overwrite_existing(tmp_path: Path, monkeypatch):
     fake_home = tmp_path / "home"
     pdir = fake_home / ".ai" / "prompts"

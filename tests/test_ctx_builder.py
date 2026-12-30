@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 
 from ai_kit.core.ctx_builder import (
+    _append_task_candidates,
     add_candidate,
     build_android_meta,
     build_project_meta,
@@ -13,8 +14,11 @@ from ai_kit.core.ctx_builder import (
     collect_last_commit_paths,
     collect_paired_tests,
     find_paired_tests,
+    format_read_slices_block,
     infer_lazy_paths,
+    resolve_explicit_step_context,
 )
+from ai_kit.core.task_plan import ReadSpec, TaskStep
 
 
 def _init_git(repo: Path) -> None:
@@ -241,3 +245,293 @@ def test_infer_lazy_paths_and_last_commit(tmp_path: Path) -> None:
     subprocess.run(["git", "add", "one.py"], check=True, cwd=tmp_path, capture_output=True)
     subprocess.run(["git", "commit", "-m", "update one"], check=True, cwd=tmp_path, capture_output=True)
     assert collect_last_commit_paths(tmp_path, "") == ["one.py", "tests/test_one.py"]
+
+
+def _make_step(
+    *,
+    edit_paths: tuple[str, ...] = (),
+    create_paths: tuple[str, ...] = (),
+    read_specs: tuple[ReadSpec, ...] = (),
+    sig_paths: tuple[str, ...] = (),
+) -> TaskStep:
+    return TaskStep(
+        index=1,
+        line_index=0,
+        checked=False,
+        title="Step",
+        body="",
+        raw_text="- [ ] Step",
+        edit_paths=edit_paths,
+        create_paths=create_paths,
+        read_specs=read_specs,
+        sig_paths=sig_paths,
+    )
+
+
+def test_resolve_explicit_step_context_slices_and_format(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "target.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_target.py").write_text("def test_t(): pass\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_new_mod.py").write_text("def test_n(): pass\n", encoding="utf-8")
+    (tmp_path / "src" / "reader.py").write_text("r = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_reader.py").write_text("def test_r(): pass\n", encoding="utf-8")
+    (tmp_path / "src" / "sig_only.py").write_text("s = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_sig_only.py").write_text("def test_s(): pass\n", encoding="utf-8")
+    (tmp_path / "src" / "mod.py").write_text(
+        "def helper(a: int) -> int:\n"
+        "    return a + 1\n"
+        "\n"
+        "\n"
+        "class Service:\n"
+        "    @staticmethod\n"
+        "    def run(value: str) -> str:\n"
+        "        return value.strip()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_mod.py").write_text("def test_m(): pass\n", encoding="utf-8")
+
+    step = _make_step(
+        edit_paths=("src/target.py",),
+        create_paths=("src/new_mod.py",),
+        read_specs=(
+            ReadSpec("src/reader.py"),
+            ReadSpec("src/mod.py", "helper"),
+            ReadSpec("src/mod.py", "Service.run"),
+        ),
+        sig_paths=("src/sig_only.py",),
+    )
+    ctx = resolve_explicit_step_context(tmp_path, step)
+
+    assert ctx.edit_files == ("src/target.py",)
+    assert ctx.create_files == ("src/new_mod.py",)
+    assert ctx.read_full_files == ("src/reader.py",)
+    assert ctx.sig_files == ("src/sig_only.py",)
+    assert ctx.paired_tests == ("tests/test_target.py", "tests/test_new_mod.py")
+    assert ctx.warnings == ()
+
+    assert len(ctx.read_slices) == 2
+    s1, s2 = ctx.read_slices
+    assert (s1.path, s1.symbol, s1.start_line, s1.end_line, s1.is_fallback) == (
+        "src/mod.py",
+        "helper",
+        1,
+        2,
+        False,
+    )
+    assert s1.content == "def helper(a: int) -> int:\n    return a + 1"
+    assert (s2.path, s2.symbol, s2.start_line, s2.end_line, s2.is_fallback) == (
+        "src/mod.py",
+        "Service.run",
+        6,
+        8,
+        False,
+    )
+    assert s2.content == (
+        "    @staticmethod\n    def run(value: str) -> str:\n        return value.strip()"
+    )
+
+    block = format_read_slices_block(ctx.read_slices)
+    assert block.startswith("### Read-only slices\n\n")
+    assert "#### `src/mod.py::helper` [L1-L2]" in block
+    assert "#### `src/mod.py::Service.run` [L6-L8]" in block
+    assert "```python\ndef helper(a: int) -> int:" in block
+    assert format_read_slices_block(()) == ""
+
+
+def test_resolve_explicit_step_context_fallbacks_and_create_existing(tmp_path: Path) -> None:
+    (tmp_path / "mod.py").write_text("def helper() -> None:\n    pass\n", encoding="utf-8")
+    (tmp_path / "dup.py").write_text(
+        "def dup_fn() -> int:\n    return 1\n\ndef dup_fn() -> int:\n    return 2\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "broken.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+    (tmp_path / "Main.kt").write_text("class Main {\n    fun start() {}\n}\n", encoding="utf-8")
+    (tmp_path / "notes.md").write_text("# Title\nBody\n", encoding="utf-8")
+    (tmp_path / "exists.py").write_text("ok = True\n", encoding="utf-8")
+
+    step = _make_step(
+        create_paths=("exists.py", "fresh.py"),
+        read_specs=(
+            ReadSpec("mod.py", "hlper"),
+            ReadSpec("dup.py", "dup_fn"),
+            ReadSpec("broken.py", "broken"),
+            ReadSpec("Main.kt", "Main"),
+            ReadSpec("notes.md", "Title"),
+        ),
+    )
+    ctx = resolve_explicit_step_context(tmp_path, step)
+
+    assert ctx.create_files == ("fresh.py",)
+    assert any("exists.py" in w and "already exists" in w for w in ctx.warnings)
+    assert len(ctx.read_slices) == 5
+
+    by_key = {(sl.path, sl.symbol): sl for sl in ctx.read_slices}
+    missing = by_key[("mod.py", "hlper")]
+    assert missing.is_fallback is True
+    assert "Did you mean" in missing.note
+    assert "def helper() -> None: ..." in missing.content
+
+    ambig = by_key[("dup.py", "dup_fn")]
+    assert ambig.is_fallback is True
+    assert "Ambiguous" in ambig.note
+    assert "def dup_fn()" in ambig.content
+
+    broken = by_key[("broken.py", "broken")]
+    assert broken.is_fallback is True
+    assert "SyntaxError" in broken.note
+    assert "def broken(:" in broken.content
+
+    kt = by_key[("Main.kt", "Main")]
+    assert kt.is_fallback is True
+    assert "Python" in kt.note
+    assert "Main" in kt.content
+
+    md = by_key[("notes.md", "Title")]
+    assert md.is_fallback is True
+    assert md.content == ""
+    assert (md.start_line, md.end_line) == (0, 0)
+
+    rendered = format_read_slices_block(ctx.read_slices)
+    assert "#### `mod.py::hlper` (fallback: skeleton —" in rendered
+    assert "#### `notes.md::Title` (fallback: skeleton unavailable —" in rendered
+
+
+def test_resolve_explicit_step_context_security_dedup_and_encoding(tmp_path: Path) -> None:
+    (tmp_path / "a.py").write_text("def fn() -> int:\n    return 1\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("def fn() -> int:\n    return 2\n", encoding="utf-8")
+    (tmp_path / "c.py").write_text("def fn() -> int:\n    return 3\n", encoding="utf-8")
+    (tmp_path / "d.py").write_text(
+        "def fn() -> int:\n    return 4\n\ndef other() -> int:\n    return 5\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "secret.py").write_text("TOKEN = 'x'\n", encoding="utf-8")
+
+    weird = tmp_path / "weird.py"
+    weird.write_bytes(
+        b"\xef\xbb\xbf# note \xff\xfe\r\ndef greet() -> str:\r\n    return 'hi'\r\n"
+    )
+    pure_cr = tmp_path / "pure_cr.py"
+    pure_cr.write_bytes(b"\xef\xbb\xbfdef cr_fn() -> int:\r    return 7\r")
+
+    link_path = tmp_path / "link.py"
+    has_symlink = False
+    try:
+        os.symlink(tmp_path / "a.py", link_path)
+        has_symlink = True
+    except OSError:
+        has_symlink = False
+
+    bad_edit = ("../outside.py", str(tmp_path / "a.py"), "secret.py")
+    if has_symlink:
+        bad_edit = (*bad_edit, "link.py")
+
+    step = _make_step(
+        edit_paths=("a.py", "a.py", *bad_edit),
+        create_paths=("../new_out.py", "secret.py"),
+        read_specs=(
+            ReadSpec("a.py"),
+            ReadSpec("a.py", "fn"),
+            ReadSpec("b.py"),
+            ReadSpec("b.py", "fn"),
+            ReadSpec("c.py", "missing_sym"),
+            ReadSpec("d.py", "fn"),
+            ReadSpec("d.py", "fn"),
+            ReadSpec("d.py", "other"),
+            ReadSpec("weird.py", "greet"),
+            ReadSpec("pure_cr.py", "cr_fn"),
+            ReadSpec("secret.py", "TOKEN"),
+            ReadSpec("missing.py", "nope"),
+        ),
+        sig_paths=("a.py", "b.py", "c.py", "secret.py"),
+    )
+    ctx = resolve_explicit_step_context(tmp_path, step, ignore_pattern="secret.py")
+
+    assert ctx.edit_files == ("a.py",)
+    assert ctx.create_files == ()
+    assert ctx.read_full_files == ("b.py",)
+    assert ctx.sig_files == ()
+    assert [(sl.path, sl.symbol) for sl in ctx.read_slices] == [
+        ("c.py", "missing_sym"),
+        ("d.py", "fn"),
+        ("d.py", "other"),
+        ("weird.py", "greet"),
+        ("pure_cr.py", "cr_fn"),
+    ]
+
+    by_key = {(sl.path, sl.symbol): sl for sl in ctx.read_slices}
+    assert by_key[("c.py", "missing_sym")].is_fallback is True
+    assert by_key[("weird.py", "greet")].content == "def greet() -> str:\n    return 'hi'"
+    assert (by_key[("weird.py", "greet")].start_line, by_key[("weird.py", "greet")].end_line) == (
+        2,
+        3,
+    )
+    assert by_key[("pure_cr.py", "cr_fn")].content == "def cr_fn() -> int:\n    return 7"
+    assert "\r" not in by_key[("weird.py", "greet")].content
+    assert "\ufeff" not in by_key[("weird.py", "greet")].content
+    assert any("../outside.py" in w for w in ctx.warnings)
+    assert any("secret.py" in w for w in ctx.warnings)
+    assert any("missing.py" in w for w in ctx.warnings)
+    if has_symlink:
+        assert any("link.py" in w for w in ctx.warnings)
+
+
+def test_append_task_candidates_explicit_vs_legacy(tmp_path: Path) -> None:
+    (tmp_path / ".ai").mkdir()
+    (tmp_path / "tests").mkdir()
+    for name in ("prose.py", "edited.py", "read_ref.py", "sigged.py", "ignored.py"):
+        (tmp_path / name).write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_edited.py").write_text("def test_e(): pass\n", encoding="utf-8")
+
+    task_file = tmp_path / ".ai" / "current-task.md"
+    task_file.write_text(
+        "# Plan\n\n## Steps\n"
+        "- [ ] Step 1 (`prose.py`)\n"
+        "  - Edit: `edited.py`, `ignored.py`\n"
+        "  - Read: `read_ref.py::helper`, `read_ref.py`\n"
+        "  - Sig: `sigged.py`\n",
+        encoding="utf-8",
+    )
+    cands: list[str] = []
+    assert _append_task_candidates(tmp_path, cands, "ignored.py", limit=10) is True
+    assert cands == ["edited.py", "read_ref.py", "sigged.py"]
+
+    limited: list[str] = []
+    assert _append_task_candidates(tmp_path, limited, "", limit=1) is True
+    assert limited == ["edited.py"]
+
+    files, src = infer_lazy_paths(tmp_path, "ignored.py", use_git=False)
+    assert src == "current-task.md"
+    assert files == ["edited.py", "read_ref.py", "sigged.py", "tests/test_edited.py"]
+
+    # Explicit Read-only step includes read_specs paths.
+    task_file.write_text(
+        "# Plan\n\n## Steps\n"
+        "- [ ] Step 1 (`prose.py`)\n"
+        "  - Read: `read_ref.py::helper`\n",
+        encoding="utf-8",
+    )
+    read_only: list[str] = []
+    assert _append_task_candidates(tmp_path, read_only, "", limit=10) is True
+    assert read_only == ["read_ref.py"]
+
+    # Explicit Create-only step must not fall back to scanning prose.
+    task_file.write_text(
+        "# Plan\n\n## Steps\n"
+        "- [ ] Step 1 (`prose.py`)\n"
+        "  - Create: `brand_new.py`\n",
+        encoding="utf-8",
+    )
+    create_only: list[str] = []
+    assert _append_task_candidates(tmp_path, create_only, "", limit=10) is False
+    assert create_only == []
+
+    # Legacy step without explicit context keeps prose scanning behavior.
+    task_file.write_text(
+        "# Plan\n\n## Steps\n"
+        "- [ ] Step 1 (`prose.py`)\n",
+        encoding="utf-8",
+    )
+    legacy: list[str] = []
+    assert _append_task_candidates(tmp_path, legacy, "", limit=10) is True
+    assert legacy == ["prose.py"]

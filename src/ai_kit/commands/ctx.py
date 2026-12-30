@@ -33,7 +33,9 @@ from ai_kit.core.ctx_builder import (
     build_project_meta,
     collect_last_commit_paths,
     collect_paired_tests,
+    format_read_slices_block,
     infer_lazy_paths,
+    resolve_explicit_step_context,
 )
 from ai_kit.core.ctx_deps import build_step_context_block, is_test_rel_path
 from ai_kit.core.git_repo import (
@@ -55,6 +57,7 @@ from ai_kit.core.secrets import check_secrets
 from ai_kit.core.stack import StackKind, detect_stack
 from ai_kit.core.task_plan import (
     TaskPlan,
+    TaskStep,
     extract_step_paths,
     load_context_map,
     load_task_plan,
@@ -82,6 +85,10 @@ _COMPRESSED_LEGENDS = (
 _REPLY_IN_RUSSIAN_RULE = (
     "- Respond to the user in Russian (explanations, questions, summaries); "
     "keep code, paths, identifiers, and protocol blocks unchanged."
+)
+_PLAN_STEP_FIELDS_RULE = (
+    "- In `Edit:`/`Create:`/`Read:`/`Sig:`, use verified paths/symbols only; "
+    "no `:start-end` line ranges or invented private symbols."
 )
 FZF_PREVIEW = 'bat --style=numbers --color=always --line-range :120 {} 2>/dev/null || sed -n "1,120p" {}'
 
@@ -113,10 +120,12 @@ PLAN_WRITE_EXAMPLE = "\n".join([
     "- ...",
     "",
     "## Steps (vertical slices)",
-    "- [ ] Шаг 1: <атомарное изменение, 1–3 файла суммарно, включая затрагиваемые тесты> (`путь/к/файлу`, `key_symbol`)",
-    "  - Что изменить и как проверить (тест/критерий готовности).",
-    "- [ ] Шаг 2: <следующий срез> (`путь/к/другому_файлу`, `other_symbol`)",
-    "  - ...",
+    "- [ ] Шаг 1: <атомарное изменение>",
+    "  - Edit: `path/to/file`, `path/to/test`",
+    "  - Create: `path/to/new_file`",
+    "  - Read: `path/to/ref::Symbol`",
+    "  - Sig: `path/to/neighbor`",
+    "  - Проверка: <тест/критерий>.",
     ">>>>>>> " + "END",
 ])
 
@@ -202,30 +211,41 @@ def _render_map_prompt(architect: str, *, fast: bool) -> str:
 
 
 def _render_plan_prompt(architect: str, plan_edges: str, *, fast: bool) -> str:
+    common = [
+        f"{architect} Design the requested change or feature based on the code below.",
+        "",
+        PROMPT_OUTPUT_MARKER,
+        _REPLY_IN_RUSSIAN_RULE,
+        "- Do not write production code or patches.",
+        "- Do not read full `tests/` files; use `SIG`/`GREP`.",
+        _PLAN_STEP_FIELDS_RULE,
+    ]
     if fast:
         return "\n".join([
-            f"{architect} Design the requested change or feature based on the code below.",
-            "",
-            PROMPT_OUTPUT_MARKER,
-            _REPLY_IN_RUSSIAN_RULE,
-            "- Do not write production code or patches in this step.",
-            "- Do not read full files under `tests/` during planning; use `SIG` or `GREP` if test layout matters.",
-            "- Do not ask questions; assume reasonable defaults for obvious details.",
-            "- Immediately output only a concise spec and atomic checklist steps (1–3 files per step total, including affected tests, explicit file paths, and key symbols) in one ```text block:",
+            *common,
+            "- Do not ask questions; assume sensible defaults.",
+            (
+                "- Immediately output only a concise spec and atomic checklist steps "
+                "(1–3 files per step total, including affected tests, explicit file paths, "
+                "and key symbols) in one ```text block:"
+            ),
             PLAN_WRITE_EXAMPLE,
             "",
             PROTOCOL_REQUEST_INSTRUCTIONS,
         ])
     return "\n".join([
-        f"{architect} Design the requested change or feature based on the code below.",
-        "",
-        PROMPT_OUTPUT_MARKER,
-        _REPLY_IN_RUSSIAN_RULE,
-        "- Do not write production code or patches in this step.",
-        "- Do not read full files under `tests/` during planning; use `SIG` or `GREP` if test layout matters.",
-        "- Briefly list key facts about the current code (only what is visible in context).",
-        f"- Propose reasonable defaults (considering: {plan_edges}). Ask up to 3 questions only for genuine ambiguity; if everything is clear, write 'Если дефолты ок — ответь save'.",
-        '- When the user replies with "save", output only a concise spec and atomic checklist steps (1–3 files per step total, including affected tests, explicit file paths, and key symbols) in one ```text block:',
+        *common,
+        "- List key visible facts concisely.",
+        (
+            f"- Propose reasonable defaults (considering: {plan_edges}). "
+            "Ask up to 3 questions only for genuine ambiguity; "
+            "if everything is clear, write 'Если дефолты ок — ответь save'."
+        ),
+        (
+            '- When the user replies with "save", output only a concise spec and '
+            "atomic checklist steps (1–3 files per step total, including affected tests, "
+            "explicit file paths, and key symbols) in one ```text block:"
+        ),
         PLAN_WRITE_EXAMPLE,
         "",
         PROTOCOL_REQUEST_INSTRUCTIONS,
@@ -465,7 +485,11 @@ class _TargetSelection:
     use_stdin: bool = False
     auto_focused_step: bool = False
     auto_focused_map: bool = False
+    explicit_context: bool = False
     step_existing: list[str] = field(default_factory=list)
+    read_files: list[str] = field(default_factory=list)
+    sig_files: list[str] = field(default_factory=list)
+    read_slices_block: str = ""
     paired_tests: list[str] = field(default_factory=list)
     available_paired_tests: list[str] = field(default_factory=list)
     step_new_files: list[str] = field(default_factory=list)
@@ -475,6 +499,7 @@ class _TargetSelection:
 @dataclass(slots=True)
 class _ModeExtras:
     deps_block: str = ""
+    read_slices_block: str = ""
     new_files_block: str = ""
     available_tests_block: str = ""
     sha_block: str = ""
@@ -602,6 +627,74 @@ def _select_last_commit_target(
     return _TargetSelection(stdin_files=last_files, use_stdin=True)
 
 
+def _try_autofocus_explicit_step(
+    repo_root: Path,
+    task_plan: TaskPlan,
+    step: TaskStep,
+    ignore_pattern: str,
+    *,
+    include_tests: bool = False,
+) -> _TargetSelection | None:
+    resolved = resolve_explicit_step_context(repo_root, step, ignore_pattern)
+    for warning in resolved.warnings:
+        print(f"⚠️  {warning}", file=sys.stderr)
+
+    edit_files = list(resolved.edit_files)
+    read_files = list(resolved.read_full_files)
+    sig_files = list(resolved.sig_files)
+    step_new_files = list(resolved.create_files)
+    read_slices_block = format_read_slices_block(resolved.read_slices)
+
+    already_selected = set(edit_files) | set(read_files) | set(sig_files)
+    discovered_paired = [p for p in resolved.paired_tests if p not in already_selected]
+    if include_tests:
+        paired_tests = discovered_paired
+        available_paired_tests: list[str] = []
+    else:
+        paired_tests = []
+        available_paired_tests = discovered_paired
+
+    focused_files = list(dict.fromkeys([*edit_files, *read_files, *sig_files, *paired_tests]))
+    if not focused_files and not step_new_files and not read_slices_block:
+        print(
+            f"❌ В шаге {step.index}/{task_plan.total_steps} (current-task.md) [explicit] "
+            "не осталось валидных файлов или срезов контекста.",
+            file=sys.stderr,
+        )
+        return _TargetSelection(exit_code=1)
+
+    if focused_files:
+        print(
+            f"ℹ️  Автофокус шага {step.index}/{task_plan.total_steps} (current-task.md) [explicit]: "
+            f"{', '.join(focused_files)}",
+            file=sys.stderr,
+        )
+    if resolved.read_slices:
+        slice_labels = ", ".join(f"{sl.path}::{sl.symbol}" for sl in resolved.read_slices)
+        print(f"ℹ️  Срезы шага (Read): {slice_labels}", file=sys.stderr)
+    if available_paired_tests:
+        print(
+            f"ℹ️  Доступные парные тесты (SIG/READ): {', '.join(available_paired_tests)}",
+            file=sys.stderr,
+        )
+    if step_new_files:
+        print(f"ℹ️  Новые файлы шага (WRITE): {', '.join(step_new_files)}", file=sys.stderr)
+
+    return _TargetSelection(
+        stdin_files=focused_files,
+        use_stdin=True,
+        auto_focused_step=True,
+        explicit_context=True,
+        step_existing=edit_files,
+        read_files=read_files,
+        sig_files=sig_files,
+        read_slices_block=read_slices_block,
+        paired_tests=paired_tests,
+        available_paired_tests=available_paired_tests,
+        step_new_files=step_new_files,
+    )
+
+
 def _try_autofocus_step(
     repo_root: Path,
     task_plan: TaskPlan,
@@ -612,6 +705,14 @@ def _try_autofocus_step(
     step = task_plan.active_step
     if step is None:
         return None
+    if step.has_explicit_context:
+        return _try_autofocus_explicit_step(
+            repo_root,
+            task_plan,
+            step,
+            ignore_pattern,
+            include_tests=include_tests,
+        )
     step_paths = extract_step_paths(step.raw_text, repo_root, ignore_pattern=ignore_pattern)
     step_existing = list(dict.fromkeys(step_paths.existing))
     discovered_paired = [
@@ -1200,6 +1301,20 @@ def _split_code_compress_groups(
     )
 
 
+def _split_explicit_pack_groups(
+    selection: _TargetSelection,
+    *,
+    full_tests: bool,
+) -> tuple[list[str], list[str]]:
+    keep_full = set(selection.step_existing) | set(selection.read_files)
+    if full_tests:
+        keep_full.update(selection.paired_tests)
+    return (
+        [p for p in selection.stdin_files if p in keep_full],
+        [p for p in selection.stdin_files if p not in keep_full],
+    )
+
+
 def _split_pack_groups(
     req: _RunRequest,
     selection: _TargetSelection,
@@ -1214,6 +1329,8 @@ def _split_pack_groups(
         return list(files), []
     if req.mode != "code" or args.compress_all:
         return ([], list(files)) if do_compress else (list(files), [])
+    if selection.explicit_context:
+        return _split_explicit_pack_groups(selection, full_tests=bool(args.full_tests))
     if do_compress:
         return _split_code_compress_groups(files, selection, full_tests=bool(args.full_tests))
     if (
@@ -1345,23 +1462,24 @@ def _handle_code_mode(
     new_files_block = ""
     available_tests_block = ""
     if selection.auto_focused_step and task_plan is not None and task_plan.active_step is not None:
-        fallback_dep_rels: list[str] | None = None
-        if selection.step_new_files and len(selection.step_existing) <= 1:
-            fallback_dep_rels = _collect_write_step_seed_rels(
+        if not selection.explicit_context:
+            fallback_dep_rels: list[str] | None = None
+            if selection.step_new_files and len(selection.step_existing) <= 1:
+                fallback_dep_rels = _collect_write_step_seed_rels(
+                    repo_root,
+                    task_plan,
+                    selection,
+                    ignore_pattern=ignore_pattern,
+                )
+            deps_block = build_step_context_block(
                 repo_root,
-                task_plan,
-                selection,
+                selection.stdin_files,
+                task_plan.active_step.raw_text,
                 ignore_pattern=ignore_pattern,
+                git_root=git_root,
+                stack=stack,
+                fallback_dep_rels=fallback_dep_rels,
             )
-        deps_block = build_step_context_block(
-            repo_root,
-            selection.stdin_files,
-            task_plan.active_step.raw_text,
-            ignore_pattern=ignore_pattern,
-            git_root=git_root,
-            stack=stack,
-            fallback_dep_rels=fallback_dep_rels,
-        )
         if selection.step_new_files:
             new_lines = "\n".join(f"- `{p}`" for p in selection.step_new_files)
             new_files_block = f"### New files for this step (WRITE)\n{new_lines}"
@@ -1371,6 +1489,7 @@ def _handle_code_mode(
     meta_line = build_project_meta(repo_root, stack, ignore_pattern=ignore_pattern)
     return _ModeExtras(
         deps_block=deps_block,
+        read_slices_block=selection.read_slices_block,
         new_files_block=new_files_block,
         available_tests_block=available_tests_block,
         sha_block=_build_sha_block(repo_root, sha_files, compress_status=sha_compress_status),
@@ -1513,6 +1632,7 @@ def _assemble_output(
         extras.project_meta_block,
         docs_block,
         packed,
+        extras.read_slices_block,
         extras.deps_block,
         extras.sha_block,
         extras.new_files_block,
@@ -1721,6 +1841,7 @@ def _maybe_print_overhead_report(
         for s in (
             extras.project_meta_block,
             docs_block,
+            extras.read_slices_block,
             extras.deps_block,
             extras.sha_block,
             extras.new_files_block,
@@ -1799,6 +1920,10 @@ def _emit_packed_context(
     if err_rc is not None:
         return err_rc
 
+    if selection.explicit_context:
+        edit_set = set(selection.step_existing)
+        sha_files = [p for p in sha_files if p in edit_set]
+
     extras = _build_mode_extras(
         req.mode,
         req.repo_root,
@@ -1810,7 +1935,9 @@ def _emit_packed_context(
         sha_files=sha_files,
         sha_compress_status=sha_status,
     )
-    secret_target = "\n\n".join(part for part in (packed, extras.deps_block) if part)
+    secret_target = "\n\n".join(
+        part for part in (packed, extras.deps_block, extras.read_slices_block) if part
+    )
     if secret_target and not check_secrets(secret_target, allow_secrets=args.allow_secrets):
         return 2
 

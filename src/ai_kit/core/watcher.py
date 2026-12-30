@@ -36,6 +36,7 @@ from ai_kit.core.request import execute_request_text, parse_request_ops
 from ai_kit.core.task_plan import (
     MAP_FILE_REL,
     TASK_FILE_REL,
+    TaskStep,
     extract_step_paths,
     load_task_plan,
     mark_plan_step_done,
@@ -559,18 +560,34 @@ def _collect_fast_test_targets(repo_root: Path, changed_py: list[str]) -> tuple[
     return targets, bool(targets)
 
 
+def _completed_step_py_paths(
+    step: TaskStep, repo_root: Path, repo_root_resolved: Path
+) -> list[str]:
+    candidates = (
+        _resolve_existing_changed_py(
+            repo_root_resolved, (*step.edit_paths, *step.create_paths)
+        )
+        if step.has_explicit_context
+        else extract_step_paths(f"{step.title}\n{step.body}", repo_root).existing
+    )
+    return [
+        rel
+        for rel in candidates
+        if PurePosixPath(rel.replace("\\", "/")).suffix.casefold() == ".py"
+    ]
+
+
 def _collect_completed_step_test_targets(repo_root: Path) -> list[str]:
     plan = load_task_plan(repo_root)
     if plan is None or not plan.has_checklist:
         return []
+    repo_root_resolved = repo_root.resolve()
     test_files: list[str] = []
     module_files: list[str] = []
     for step in plan.steps:
         if not step.checked:
             continue
-        for rel in extract_step_paths(f"{step.title}\n{step.body}", repo_root).existing:
-            if PurePosixPath(rel.replace("\\", "/")).suffix.casefold() != ".py":
-                continue
+        for rel in _completed_step_py_paths(step, repo_root, repo_root_resolved):
             if _is_python_test_path(rel):
                 test_files.append(rel)
             else:

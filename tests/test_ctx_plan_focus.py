@@ -44,15 +44,16 @@ def test_plan_write_example_is_valid_checklist_for_task_plan() -> None:
 
     content = _extract_write_content(PLAN_WRITE_EXAMPLE)
     assert "- [ ] Шаг 1:" in content
-    assert "- [ ] Шаг 2:" in content
-    assert content.count("1–3 файла суммарно, включая затрагиваемые тесты") == 1
-    assert "`путь/к/файлу`" in content
-    assert "`key_symbol`" in content
+    assert "- Edit: `path/to/file`, `path/to/test`" in content
+    assert "- Create: `path/to/new_file`" in content
+    assert "- Read: `path/to/ref::Symbol`" in content
+    assert "- Sig: `path/to/neighbor`" in content
+    assert "- Проверка:" in content
 
     plan = parse_task_plan(content)
     assert plan.has_checklist is True
     assert plan.is_completed is False
-    assert plan.total_steps == 2
+    assert plan.total_steps == 1
     assert plan.completed_steps == 0
     assert plan.goal
     assert plan.constraints
@@ -60,6 +61,11 @@ def test_plan_write_example_is_valid_checklist_for_task_plan() -> None:
     assert plan.active_step.index == 1
     assert "Шаг 1:" in plan.active_step.title
     assert plan.active_step.body
+    assert plan.active_step.has_explicit_context is True
+    assert plan.active_step.edit_paths == ("path/to/file", "path/to/test")
+    assert plan.active_step.create_paths == ("path/to/new_file",)
+    assert len(plan.active_step.read_specs) == 1
+    assert plan.active_step.sig_paths == ("path/to/neighbor",)
 
 
 @pytest.mark.parametrize("stack", ["python", "android", "generic"])
@@ -1219,3 +1225,319 @@ def test_ctx_code_write_step_seeds_test_only_new_file_and_empty_metadata(
     assert "### New files for this step (WRITE)" in out_empty
     assert "### Active step dependencies and symbols" not in out_empty
     assert "(seed)" not in out_empty
+
+
+def _setup_explicit_step_repo(tmp_path: Path) -> Path:
+    repo = _make_py_repo(tmp_path)
+    _write(
+        repo / "src/demo/read_only_mod.py",
+        "def read_only_fn(val: int) -> int:\n    return val * 10\n",
+    )
+    _write(
+        repo / "src/demo/sig_mod.py",
+        "def sig_fn(name: str) -> str:\n    return f'hi {name}'\n",
+    )
+    _write(
+        repo / "src/demo/prose_only_mod.py",
+        "def prose_only() -> str:\n    return 'should_not_pack'\n",
+    )
+    return repo
+
+
+def test_ctx_code_explicit_first_mixed_fields_and_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _setup_explicit_step_repo(tmp_path)
+    _write(
+        repo / ".ai/current-task.md",
+        """\
+# Task: Explicit
+
+## Goal
+Verify explicit context loading.
+
+## Steps
+- [x] Шаг 1: Готово (`src/demo/done_mod.py`)
+- [ ] Шаг 2: Явный контекст
+  - Упоминание в тексте: `src/demo/prose_only_mod.py`, `src/demo/prose_new.py`
+  - Edit: `src/demo/active_mod.py`
+  - Create: `src/demo/new_mod.py`
+  - Read: `src/demo/read_only_mod.py`, `src/demo/extra_mod.py::_private_target`
+  - Sig: `src/demo/sig_mod.py`
+- [ ] Шаг 3: Будущий (`src/demo/future_mod.py`)
+""",
+    )
+    summaries = _capture_summaries(monkeypatch)
+    rc, out, err = _run_ctx(monkeypatch, capsys, repo, ["code", "--stdout", "-t", "Выполни шаг"])
+    assert rc == 0
+    assert "code | partial" in summaries[-1]
+    assert "task-focus" in summaries[-1]
+    assert "Автофокус шага 2/3 (current-task.md) [explicit]" in err
+    assert "Срезы шага (Read): src/demo/extra_mod.py::_private_target" in err
+
+    # Edit and full Read are unpacked in full; Sig is compressed as AST skeleton.
+    assert "## File: src/demo/active_mod.py" in out
+    assert "return public_helper(x)" in out
+    assert "## File: src/demo/read_only_mod.py" in out
+    assert "return val * 10" in out
+    assert "## File: src/demo/sig_mod.py" in out
+    assert "Python AST skeleton" in out
+    assert "def sig_fn(name: str) -> str:" in out
+    assert "return f'hi {name}'" not in out
+
+    # Only Edit emits Control SHA.
+    sha_block = out.split("### Control SHAs (for ai-apply)", 1)[1].split("### ", 1)[0]
+    assert "src/demo/active_mod.py" in sha_block
+    assert "src/demo/read_only_mod.py" not in sha_block
+    assert "src/demo/sig_mod.py" not in sha_block
+
+    # Read slice, Create list, and paired test hint.
+    assert "### Read-only slices" in out
+    assert "#### `src/demo/extra_mod.py::_private_target` [L1-L2]" in out
+    assert "return 'ok' if flag else 'no'" in out
+    assert "### New files for this step (WRITE)" in out
+    assert "- `src/demo/new_mod.py`" in out
+    assert "prose_new.py" not in out.split("### Current task (.ai/current-task.md)", 1)[0]
+    assert "### Available paired tests (use SIG/READ)" in out
+    assert "- `tests/test_active_mod.py`" in out
+    assert "## File: tests/test_active_mod.py" not in out
+
+    # No 1-hop deps, no write seeds, no prose files.
+    assert "### Active step dependencies and symbols" not in out
+    before_task = out.split("### Current task (.ai/current-task.md)", 1)[0]
+    assert "dep_mod.py" not in before_task
+    assert "done_mod.py" not in before_task
+    assert "prose_only_mod.py" not in before_task
+    assert "future_mod.py" not in out
+
+    # Section order.
+    idx_meta = out.index("### Project metadata")
+    idx_code = out.index("## File: src/demo/active_mod.py")
+    idx_slices = out.index("### Read-only slices")
+    idx_sha = out.index("### Control SHAs (for ai-apply)")
+    idx_new = out.index("### New files for this step (WRITE)")
+    idx_tests = out.index("### Available paired tests (use SIG/READ)")
+    idx_task = out.index("### Current task (.ai/current-task.md)")
+    idx_req = out.index("### User request\nВыполни шаг")
+    assert idx_meta < idx_code < idx_slices < idx_sha < idx_new < idx_tests < idx_task < idx_req
+
+
+def test_ctx_code_explicit_first_cli_flags_and_slice_only_and_warnings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _setup_explicit_step_repo(tmp_path)
+    task_file = repo / ".ai/current-task.md"
+    _write(
+        task_file,
+        """\
+# Task: Explicit Flags
+
+## Steps
+- [ ] Шаг 1: Флаги
+  - Edit: `src/demo/active_mod.py`
+  - Read: `src/demo/read_only_mod.py`
+  - Sig: `src/demo/sig_mod.py`
+""",
+    )
+    summaries = _capture_summaries(monkeypatch)
+
+    # --full unpacks Sig in full, but SHA is still emitted only for Edit.
+    rc_full, out_full, _ = _run_ctx(monkeypatch, capsys, repo, ["code", "--full", "--stdout"])
+    assert rc_full == 0
+    assert "code | full" in summaries[-1]
+    assert "return f'hi {name}'" in out_full
+    sha_full = out_full.split("### Control SHAs (for ai-apply)", 1)[1].split("### ", 1)[0]
+    assert "src/demo/active_mod.py" in sha_full
+    assert "src/demo/read_only_mod.py" not in sha_full
+    assert "src/demo/sig_mod.py" not in sha_full
+
+    # --tests packs paired test compressed; SHA stays Edit-only.
+    rc_tests, out_tests, _ = _run_ctx(monkeypatch, capsys, repo, ["code", "--tests", "--stdout"])
+    assert rc_tests == 0
+    assert "code | partial" in summaries[-1]
+    assert "### Available paired tests (use SIG/READ)" not in out_tests
+    assert "## File: tests/test_active_mod.py" in out_tests
+    assert "def test_run_active() -> None:" in out_tests
+    assert "assert run_active(1) == 2" not in out_tests
+    sha_tests = out_tests.split("### Control SHAs (for ai-apply)", 1)[1].split("### ", 1)[0]
+    assert "src/demo/active_mod.py" in sha_tests
+    assert "tests/test_active_mod.py" not in sha_tests
+
+    # --full-tests packs paired test in full; SHA stays Edit-only.
+    rc_ft, out_ft, _ = _run_ctx(monkeypatch, capsys, repo, ["code", "--full-tests", "--stdout"])
+    assert rc_ft == 0
+    assert "assert run_active(1) == 2" in out_ft
+    sha_ft = out_ft.split("### Control SHAs (for ai-apply)", 1)[1].split("### ", 1)[0]
+    assert "src/demo/active_mod.py" in sha_ft
+    assert "tests/test_active_mod.py" not in sha_ft
+
+    # --compress-all compresses everything and drops SHA.
+    rc_ca, out_ca, _ = _run_ctx(monkeypatch, capsys, repo, ["code", "--compress-all", "--stdout"])
+    assert rc_ca == 0
+    assert "code | compress" in summaries[-1]
+    assert "return public_helper(x)" not in out_ca
+    assert "return val * 10" not in out_ca
+    assert "return f'hi {name}'" not in out_ca
+    assert "### Control SHAs (for ai-apply)" not in out_ca
+
+    # Slice-only step + Create on existing file + missing symbol fallback warning.
+    _write(
+        task_file,
+        """\
+# Task: Slice Only
+
+## Steps
+- [ ] Шаг 1: Только срез
+  - Create: `src/demo/active_mod.py`
+  - Read: `src/demo/extra_mod.py::missing_symbol`
+""",
+    )
+    rc_slice, out_slice, err_slice = _run_ctx(monkeypatch, capsys, repo, ["code", "--stdout"])
+    assert rc_slice == 0
+    assert "### Read-only slices" in out_slice
+    assert "#### `src/demo/extra_mod.py::missing_symbol` (fallback: skeleton" in out_slice
+    assert "## File:" not in out_slice
+    assert "### Control SHAs (for ai-apply)" not in out_slice
+    assert "### New files for this step (WRITE)" not in out_slice
+    assert "### Active step dependencies and symbols" not in out_slice
+    assert "missing_symbol" in err_slice
+    assert "active_mod.py" in err_slice
+
+
+def test_ctx_code_explicit_first_read_only_dedup_and_secret_scan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _setup_explicit_step_repo(tmp_path)
+    task_file = repo / ".ai/current-task.md"
+
+    # Dedup priority: Edit > Read > Sig.
+    _write(
+        task_file,
+        """\
+# Task: Dedup
+
+## Steps
+- [ ] Шаг 1: Дедупликация
+  - Edit: `src/demo/active_mod.py`
+  - Read: `src/demo/active_mod.py`, `src/demo/read_only_mod.py`
+  - Sig: `src/demo/active_mod.py`, `src/demo/read_only_mod.py`
+""",
+    )
+    rc_dedup, out_dedup, _ = _run_ctx(monkeypatch, capsys, repo, ["code", "--stdout"])
+    assert rc_dedup == 0
+    assert out_dedup.count("## File: src/demo/active_mod.py") == 1
+    assert out_dedup.count("## File: src/demo/read_only_mod.py") == 1
+    assert "return public_helper(x)" in out_dedup
+    assert "return val * 10" in out_dedup
+    sha_dedup = out_dedup.split("### Control SHAs (for ai-apply)", 1)[1].split("### ", 1)[0]
+    assert "src/demo/active_mod.py" in sha_dedup
+    assert "src/demo/read_only_mod.py" not in sha_dedup
+
+    # Read-only full file without Edit emits no SHA.
+    _write(
+        task_file,
+        """\
+# Task: Read Only
+
+## Steps
+- [ ] Шаг 1: Только чтение
+  - Read: `src/demo/read_only_mod.py`
+""",
+    )
+    rc_ro, out_ro, _ = _run_ctx(monkeypatch, capsys, repo, ["code", "--stdout"])
+    assert rc_ro == 0
+    assert "## File: src/demo/read_only_mod.py" in out_ro
+    assert "### Control SHAs (for ai-apply)" not in out_ro
+
+    # check_secrets inspects read_slices_block.
+    _write(
+        task_file,
+        """\
+# Task: Secret Slice
+
+## Steps
+- [ ] Шаг 1: Проверка секретов
+  - Read: `src/demo/extra_mod.py::_private_target`
+""",
+    )
+    seen_targets: list[str] = []
+
+    def _fake_check_secrets(
+        text: str,
+        *,
+        allow_secrets: bool = False,
+        git_diff: bool = False,
+    ) -> bool:
+        seen_targets.append(text)
+        return allow_secrets
+
+    monkeypatch.setattr(ctx, "check_secrets", _fake_check_secrets)
+    rc_sec, out_sec, _ = _run_ctx(monkeypatch, capsys, repo, ["code", "--stdout"])
+    assert rc_sec == 2
+    assert out_sec == ""
+    assert any("return 'ok' if flag else 'no'" in t for t in seen_targets)
+
+    rc_allow, out_allow, _ = _run_ctx(
+        monkeypatch, capsys, repo, ["code", "--allow-secrets", "--stdout"]
+    )
+    assert rc_allow == 0
+    assert "### Read-only slices" in out_allow
+
+
+def test_ctx_code_explicit_empty_fields_keep_legacy_autofocus(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _make_py_repo(tmp_path)
+    _write(
+        repo / ".ai/current-task.md",
+        """\
+# Task: Legacy Empty Fields
+
+## Steps
+- [ ] Шаг 1: Активный (`src/demo/active_mod.py`)
+  - Edit:
+  - Create:
+  - Read:
+  - Sig:
+""",
+    )
+    rc, out, err = _run_ctx(monkeypatch, capsys, repo, ["code", "--stdout"])
+    assert rc == 0
+    assert "[explicit]" not in err
+    assert "### Active step dependencies and symbols" in out
+    assert "#### `src/demo/dep_mod.py` (1-hop)" in out
+    assert "### Read-only slices" not in out
+
+
+def test_ctx_code_explicit_all_invalid_fails_without_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _make_py_repo(tmp_path)
+    _write(
+        repo / ".ai/current-task.md",
+        """\
+# Task: Invalid Explicit
+
+## Steps
+- [ ] Шаг 1: Невалидный явный контекст (`src/demo/active_mod.py`)
+  - Edit: `src/demo/does_not_exist.py`
+  - Create: `src/demo/active_mod.py`
+""",
+    )
+    rc, out, err = _run_ctx(monkeypatch, capsys, repo, ["code", "--stdout"])
+    assert rc == 1
+    assert out == ""
+    assert "does_not_exist.py" in err
+    assert "already exists" in err
+    assert "[explicit]" in err
+    assert "не осталось валидных файлов или срезов контекста" in err

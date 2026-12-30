@@ -3,7 +3,8 @@ from __future__ import annotations
 import contextlib
 import re
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from ai_kit.core.android import is_ignored_repo_path
@@ -15,10 +16,18 @@ from ai_kit.core.git_repo import (
     safe_resolve_repo_path,
     walk_repo_files,
 )
+from ai_kit.core.packer import code_fence, lang_for_path
+from ai_kit.core.signatures import (
+    extract_signatures,
+    format_python_skeleton,
+    resolve_python_symbol_range,
+)
 from ai_kit.core.stack import StackKind
-from ai_kit.core.task_plan import extract_step_paths, load_task_plan
+from ai_kit.core.task_plan import TaskStep, extract_step_paths, load_task_plan
 
 _MAX_META_FILE_BYTES = 256_000
+_EXPLICIT_SIG_MAX_LINES = 80
+_UTF8_BOM = "\ufeff"
 _GRADLE_SDK_PATTERNS = {
     "minSdk": re.compile(r"\bminSdk(?:Version)?\s*(?:=\s*|\(\s*|\s+)(\d+)\b"),
     "compileSdk": re.compile(r"\bcompileSdk(?:Version)?\s*(?:=\s*|\(\s*|\s+)(\d+)\b"),
@@ -405,6 +414,285 @@ def collect_paired_tests(
     return result
 
 
+@dataclass(slots=True, frozen=True)
+class ReadSlice:
+    path: str
+    symbol: str
+    start_line: int
+    end_line: int
+    content: str
+    is_fallback: bool = False
+    note: str = ""
+
+
+@dataclass(slots=True, frozen=True)
+class ExplicitStepContext:
+    edit_files: tuple[str, ...]
+    create_files: tuple[str, ...]
+    read_full_files: tuple[str, ...]
+    read_slices: tuple[ReadSlice, ...]
+    sig_files: tuple[str, ...]
+    paired_tests: tuple[str, ...]
+    warnings: tuple[str, ...]
+
+
+def _normalize_source_text(text: str) -> str:
+    if text.startswith(_UTF8_BOM):
+        text = text[1:]
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _resolve_existing_step_path(
+    resolved_root: Path,
+    raw_rel: str,
+    ignore_pattern: str,
+    warnings: list[str],
+    *,
+    field: str,
+) -> tuple[Path, str] | None:
+    resolved = safe_resolve_repo_path(resolved_root, raw_rel, reject_symlinks=True)
+    if resolved is None:
+        warnings.append(
+            f"{field}: skipped '{raw_rel}' (outside repo root, invalid path, or symlink)."
+        )
+        return None
+    target, posix_rel = resolved
+    rel = posix_rel.as_posix()
+    if is_ignored_repo_path(rel, ignore_pattern):
+        warnings.append(f"{field}: skipped '{rel}' (ignored by pattern).")
+        return None
+    if not target.is_file():
+        warnings.append(f"{field}: skipped '{rel}' (file not found).")
+        return None
+    return target, rel
+
+
+def _resolve_create_step_path(
+    resolved_root: Path,
+    raw_rel: str,
+    ignore_pattern: str,
+    warnings: list[str],
+) -> str | None:
+    resolved = safe_resolve_repo_path(resolved_root, raw_rel, reject_symlinks=True)
+    if resolved is None:
+        warnings.append(
+            f"Create: skipped '{raw_rel}' (outside repo root, invalid path, or symlink)."
+        )
+        return None
+    target, posix_rel = resolved
+    rel = posix_rel.as_posix()
+    if is_ignored_repo_path(rel, ignore_pattern):
+        warnings.append(f"Create: skipped '{rel}' (ignored by pattern).")
+        return None
+    if target.exists():
+        warnings.append(f"Create: '{rel}' already exists (skipping from WRITE).")
+        return None
+    return rel
+
+
+def _collect_unique_existing_paths(
+    resolved_root: Path,
+    raw_paths: Sequence[str],
+    ignore_pattern: str,
+    warnings: list[str],
+    *,
+    field: str,
+    exclude: set[str],
+) -> list[str]:
+    result: list[str] = []
+    seen = set(exclude)
+    for raw_rel in raw_paths:
+        res = _resolve_existing_step_path(
+            resolved_root,
+            raw_rel,
+            ignore_pattern,
+            warnings,
+            field=field,
+        )
+        if res is None:
+            continue
+        _, rel = res
+        if rel not in seen:
+            seen.add(rel)
+            result.append(rel)
+    return result
+
+
+def _make_fallback_slice(rel: str, symbol: str, skeleton: str, note: str) -> ReadSlice:
+    line_count = len(skeleton.splitlines()) if skeleton else 0
+    return ReadSlice(
+        path=rel,
+        symbol=symbol,
+        start_line=1 if line_count else 0,
+        end_line=line_count,
+        content=skeleton,
+        is_fallback=True,
+        note=note,
+    )
+
+
+def _build_read_slice(
+    resolved_root: Path,
+    target: Path,
+    rel: str,
+    symbol: str,
+    ignore_pattern: str,
+    warnings: list[str],
+) -> ReadSlice | None:
+    if target.suffix.lower() != ".py":
+        skeleton = extract_signatures(target, max_lines=_EXPLICIT_SIG_MAX_LINES)
+        note = (
+            "Symbol slicing is only supported for Python (.py) files; "
+            "falling back to signatures."
+        )
+        warnings.append(f"Read: '{rel}::{symbol}' -> fallback to signatures ({note})")
+        return _make_fallback_slice(rel, symbol, skeleton, note)
+
+    loaded = read_code_file_safe(resolved_root, rel, ignore_pattern, errors="replace")
+    if loaded is None:
+        warnings.append(f"Read: skipped '{rel}::{symbol}' (unreadable or exceeds size limit).")
+        return None
+    content = _normalize_source_text(loaded[2])
+    span, err = resolve_python_symbol_range(content, symbol)
+    if span is None:
+        note = err or f"Symbol '{symbol}' could not be resolved."
+        skeleton = format_python_skeleton(content, max_lines=_EXPLICIT_SIG_MAX_LINES)
+        warnings.append(f"Read: '{rel}::{symbol}' -> fallback to AST skeleton ({note})")
+        return _make_fallback_slice(rel, symbol, skeleton, note)
+
+    start_line, end_line = span
+    lines = content.splitlines()
+    slice_content = "\n".join(lines[max(0, start_line - 1) : min(len(lines), end_line)])
+    return ReadSlice(
+        path=rel,
+        symbol=symbol,
+        start_line=start_line,
+        end_line=end_line,
+        content=slice_content,
+    )
+
+
+def _collect_read_slices(
+    resolved_root: Path,
+    step: TaskStep,
+    ignore_pattern: str,
+    warnings: list[str],
+    full_covered: set[str],
+) -> list[ReadSlice]:
+    slices: list[ReadSlice] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for spec in step.read_specs:
+        if not spec.symbol:
+            continue
+        res = _resolve_existing_step_path(
+            resolved_root,
+            spec.path,
+            ignore_pattern,
+            warnings,
+            field="Read",
+        )
+        if res is None:
+            continue
+        target, rel = res
+        if rel in full_covered or (rel, spec.symbol) in seen_pairs:
+            continue
+        seen_pairs.add((rel, spec.symbol))
+        built = _build_read_slice(
+            resolved_root,
+            target,
+            rel,
+            spec.symbol,
+            ignore_pattern,
+            warnings,
+        )
+        if built is not None:
+            slices.append(built)
+    return slices
+
+
+def resolve_explicit_step_context(
+    repo_root: Path,
+    step: TaskStep,
+    ignore_pattern: str = "",
+) -> ExplicitStepContext:
+    resolved_root = repo_root.resolve()
+    warnings: list[str] = []
+
+    edit_files = _collect_unique_existing_paths(
+        resolved_root,
+        step.edit_paths,
+        ignore_pattern,
+        warnings,
+        field="Edit",
+        exclude=set(),
+    )
+    create_files: list[str] = []
+    for raw_rel in step.create_paths:
+        rel = _resolve_create_step_path(resolved_root, raw_rel, ignore_pattern, warnings)
+        if rel is not None and rel not in create_files:
+            create_files.append(rel)
+
+    full_read_raw = [spec.path for spec in step.read_specs if not spec.symbol]
+    read_full_files = _collect_unique_existing_paths(
+        resolved_root,
+        full_read_raw,
+        ignore_pattern,
+        warnings,
+        field="Read",
+        exclude=set(edit_files),
+    )
+    full_covered = set(edit_files) | set(read_full_files)
+    read_slices = _collect_read_slices(
+        resolved_root,
+        step,
+        ignore_pattern,
+        warnings,
+        full_covered,
+    )
+    slice_covered = full_covered | {sl.path for sl in read_slices}
+    sig_files = _collect_unique_existing_paths(
+        resolved_root,
+        step.sig_paths,
+        ignore_pattern,
+        warnings,
+        field="Sig",
+        exclude=slice_covered,
+    )
+    paired_tests = collect_paired_tests(
+        resolved_root,
+        [*edit_files, *create_files],
+        ignore_pattern,
+    )
+    return ExplicitStepContext(
+        edit_files=tuple(edit_files),
+        create_files=tuple(create_files),
+        read_full_files=tuple(read_full_files),
+        read_slices=tuple(read_slices),
+        sig_files=tuple(sig_files),
+        paired_tests=tuple(paired_tests),
+        warnings=tuple(warnings),
+    )
+
+
+def _format_single_read_slice(sl: ReadSlice) -> str:
+    label = f"`{sl.path}::{sl.symbol}`"
+    if sl.is_fallback:
+        reason = f" — {sl.note}" if sl.note else ""
+        if not sl.content:
+            return f"#### {label} (fallback: skeleton unavailable{reason})"
+        header = f"#### {label} (fallback: skeleton{reason})"
+    else:
+        header = f"#### {label} [L{sl.start_line}-L{sl.end_line}]"
+    return f"{header}\n{code_fence(sl.content, lang_for_path(Path(sl.path)))}"
+
+
+def format_read_slices_block(slices: Sequence[ReadSlice]) -> str:
+    if not slices:
+        return ""
+    sections = ["### Read-only slices", *(_format_single_read_slice(sl) for sl in slices)]
+    return "\n\n".join(sections)
+
+
 def _append_task_candidates(
     resolved_root: Path,
     candidates: list[str],
@@ -414,11 +702,17 @@ def _append_task_candidates(
     plan = load_task_plan(resolved_root)
     if plan is None or plan.is_completed:
         return False
-    task_source_text = (
-        plan.active_step.raw_text
-        if plan.has_checklist and plan.active_step is not None
-        else plan.raw_text
-    )
+    active_step = plan.active_step if plan.has_checklist else None
+    if active_step is not None and active_step.has_explicit_context:
+        read_paths = [spec.path for spec in active_step.read_specs]
+        return _append_raw_candidates(
+            resolved_root,
+            [*active_step.edit_paths, *read_paths, *active_step.sig_paths],
+            candidates,
+            ignore_pattern,
+            limit,
+        )
+    task_source_text = active_step.raw_text if active_step is not None else plan.raw_text
     step_paths = extract_step_paths(
         task_source_text,
         resolved_root,
@@ -426,11 +720,11 @@ def _append_task_candidates(
     )
     added = False
     for rel in step_paths.existing:
+        if len(candidates) >= limit:
+            break
         if rel not in candidates:
             candidates.append(rel)
             added = True
-            if len(candidates) >= limit:
-                break
     return added
 
 

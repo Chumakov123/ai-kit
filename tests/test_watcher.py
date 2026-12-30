@@ -1326,6 +1326,100 @@ def test_two_tier_verify_includes_completed_step_tests_and_skips_invalid(
     ]
 
 
+def test_two_tier_verify_completed_step_explicit_context_uses_only_edit_and_create(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    outside = tmp_path / "outside.py"
+    outside.write_text("x = 1\n", encoding="utf-8")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    pytest_bin, ruff_bin = _make_py_project(repo)
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    for name in (
+        "a_edit",
+        "b_create",
+        "c_legacy",
+        "read_mod",
+        "sig_mod",
+        "title_mod",
+        "curr",
+    ):
+        (repo / "src" / f"{name}.py").write_text("x = 1\n", encoding="utf-8")
+    for name in (
+        "a_edit",
+        "b_create",
+        "c_legacy",
+        "read_mod",
+        "sig_mod",
+        "title_mod",
+        "curr",
+        "direct",
+    ):
+        (repo / "tests" / f"test_{name}.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+    (repo / "README.md").write_text("# Doc\n", encoding="utf-8")
+
+    link_entry = ""
+    try:
+        (repo / "src" / "link_mod.py").symlink_to(outside)
+        (repo / "tests" / "test_link_mod.py").write_text("def test_l(): pass\n", encoding="utf-8")
+        link_entry = ", `src/link_mod.py`"
+    except (OSError, NotImplementedError):
+        pass
+
+    _write_plan(
+        repo,
+        "# Task\n"
+        "- [x] Шаг 1: Explicit (`src/title_mod.py`)\n"
+        "  - Edit: `src/a_edit.py`, `src/missing.py`, `../outside.py`, `README.md`"
+        f"{link_entry}\n"
+        "  - Create: `src\\b_create.py`, `tests/test_direct.py`\n"
+        "  - Read: `src/read_mod.py`, `src/read_mod.py::fn`\n"
+        "  - Sig: `src/sig_mod.py`\n"
+        "- [x] Шаг 2: Read-only (`src/title_mod.py`)\n"
+        "  - Read: `src/read_mod.py`\n"
+        "  - Sig: `src/sig_mod.py`\n"
+        "- [x] Шаг 3: Legacy (`src/c_legacy.py`)\n"
+        "- [ ] Шаг 4: Current\n"
+        "  - Edit: `src/curr.py`\n"
+        "- [ ] Шаг 5: Next\n",
+    )
+
+    assert watcher_mod._collect_completed_step_test_targets(repo) == [
+        "tests/test_direct.py",
+        "tests/test_a_edit.py",
+        "tests/test_b_create.py",
+        "tests/test_c_legacy.py",
+    ]
+
+    snap_curr = _write_snapshot_manifest(repo, "snap_explicit", ["src/curr.py"])
+    ran: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        ran.append(cmd)
+        if cmd == [str(pytest_bin), "--help"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="usage: pytest [-q]")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert watcher_mod.run_verify(repo, None, undo_snapshot=snap_curr) == 0
+    assert ran == [
+        [str(pytest_bin), "--help"],
+        [str(ruff_bin), "check", "--fix", "src/curr.py"],
+        [
+            str(pytest_bin),
+            "-q",
+            "--tb=short",
+            "tests/test_curr.py",
+            "tests/test_direct.py",
+            "tests/test_a_edit.py",
+            "tests/test_b_create.py",
+            "tests/test_c_legacy.py",
+        ],
+        [str(ruff_bin), "check", "src/curr.py"],
+    ]
+
+
 def test_watch_verify_failure_counter_stop_signal_and_resets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

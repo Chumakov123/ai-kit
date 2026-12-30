@@ -24,6 +24,17 @@ _HEADING_RE = re.compile(r"^([ \t]{0,3})(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
 _MD_LINK_RE = re.compile(r"\[([^\]]*)\]\(([^)]+)\)")
 _BACKTICK_RE = re.compile(r"`([^`\r\n]+)`")
 _TOKEN_RE = re.compile(r"[^\s<>()\[\]{}\"'`,;]+")
+_CONTEXT_TOKEN_SPLIT_RE = re.compile(r"[\s,]+")
+_LIST_ITEM_RE = re.compile(r"^[ \t]*[-*+][ \t]+(.*)$")
+_CONTEXT_FIELD_RE = re.compile(
+    r"^[ \t]*(?:[-*+][ \t]+)?"
+    r"(?:"
+    r"\*\*(?P<bold_label>Edit|Create|Read|Sig)(?::\*\*|\*\*:)"
+    r"|(?P<plain_label>Edit|Create|Read|Sig):"
+    r")"
+    r"(?:[ \t]+(?P<rest>.*)|[ \t]*)$",
+    re.IGNORECASE,
+)
 _URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _SCP_REMOTE_RE = re.compile(r"^[A-Za-z0-9._-]+@[^:/\\]+:")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
@@ -93,6 +104,12 @@ _ARCHIVE_TIMESTAMP_FORMAT = "%Y%m%d-%H%M%S"
 
 
 @dataclass(slots=True, frozen=True)
+class ReadSpec:
+    path: str
+    symbol: str = ""
+
+
+@dataclass(slots=True, frozen=True)
 class TaskStep:
     index: int
     line_index: int
@@ -101,6 +118,14 @@ class TaskStep:
     body: str
     raw_text: str
     indent: int = 0
+    edit_paths: tuple[str, ...] = ()
+    create_paths: tuple[str, ...] = ()
+    read_specs: tuple[ReadSpec, ...] = ()
+    sig_paths: tuple[str, ...] = ()
+
+    @property
+    def has_explicit_context(self) -> bool:
+        return bool(self.edit_paths or self.create_paths or self.read_specs or self.sig_paths)
 
 
 @dataclass(slots=True, frozen=True)
@@ -311,6 +336,123 @@ def _extract_step_body(lines: list[str], start_idx: int, indent: int) -> str:
     return "\n".join(body_lines).rstrip()
 
 
+def _split_context_tokens(raw_value: str) -> list[str]:
+    tokens: list[str] = []
+    pos = 0
+    for match in _BACKTICK_RE.finditer(raw_value):
+        before = raw_value[pos : match.start()].replace("`", " ")
+        tokens.extend(tok for tok in _CONTEXT_TOKEN_SPLIT_RE.split(before) if tok)
+        inside = match.group(1).strip()
+        if inside:
+            tokens.append(inside)
+        pos = match.end()
+    tail = raw_value[pos:].replace("`", " ")
+    tokens.extend(tok for tok in _CONTEXT_TOKEN_SPLIT_RE.split(tail) if tok)
+    return tokens
+
+
+def _clean_context_path(raw: str) -> str | None:
+    norm = _clean_path_candidate(raw)
+    if not norm:
+        return None
+    posix_norm = PurePosixPath(norm).as_posix()
+    if not posix_norm or posix_norm == "." or posix_norm.startswith("/"):
+        return None
+    if ".." in PurePosixPath(posix_norm).parts:
+        return None
+    return posix_norm
+
+
+def _parse_read_spec(raw: str) -> ReadSpec | None:
+    token = raw.strip().strip("\"'")
+    if not token:
+        return None
+    if "::" not in token:
+        path = _clean_context_path(token)
+        return None if path is None else ReadSpec(path=path)
+    raw_path, raw_symbol = token.split("::", 1)
+    if "::" in raw_symbol:
+        return None
+    path = _clean_context_path(raw_path)
+    symbol = raw_symbol.strip().rstrip(".,;:!?)")
+    if path is None or not symbol:
+        return None
+    return ReadSpec(path=path, symbol=symbol)
+
+
+def _record_context_value(
+    field: str,
+    raw_value: str,
+    path_buckets: dict[str, dict[str, None]],
+    read_specs: dict[ReadSpec, None],
+) -> None:
+    for token in _split_context_tokens(raw_value):
+        if field == "read":
+            spec = _parse_read_spec(token)
+            if spec is not None:
+                read_specs[spec] = None
+            continue
+        path = _clean_context_path(token)
+        if path is not None:
+            path_buckets[field][path] = None
+
+
+def _match_context_field(line: str) -> tuple[str, str] | None:
+    match = _CONTEXT_FIELD_RE.match(line)
+    if not match:
+        return None
+    label = (match.group("bold_label") or match.group("plain_label")).casefold()
+    rest = (match.group("rest") or "").strip()
+    return label, rest
+
+
+def _match_nested_item(line: str, active_field: str, active_indent: int) -> str | None:
+    if not active_field or _indent_width(line) <= active_indent:
+        return None
+    match = _LIST_ITEM_RE.match(line)
+    return None if match is None else match.group(1)
+
+
+def _parse_explicit_context(
+    body: str,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[ReadSpec, ...], tuple[str, ...]]:
+    if not body:
+        return (), (), (), ()
+    path_buckets: dict[str, dict[str, None]] = {"edit": {}, "create": {}, "sig": {}}
+    read_specs: dict[ReadSpec, None] = {}
+    fence_char = ""
+    fence_len = 0
+    active_field = ""
+    active_indent = 0
+
+    for raw_line in _split_lines_keepends(body):
+        line = _strip_eol(raw_line)
+        fence_char, fence_len, in_fence = _advance_fence(line, fence_char, fence_len)
+        if in_fence or not line.strip():
+            continue
+        nested = _match_nested_item(line, active_field, active_indent)
+        if nested is not None:
+            _record_context_value(active_field, nested, path_buckets, read_specs)
+            continue
+        active_field = ""
+        parsed = _match_context_field(line)
+        if parsed is None:
+            continue
+        label, rest = parsed
+        if rest:
+            _record_context_value(label, rest, path_buckets, read_specs)
+        else:
+            active_field = label
+            active_indent = _indent_width(line)
+
+    return (
+        tuple(path_buckets["edit"]),
+        tuple(path_buckets["create"]),
+        tuple(read_specs),
+        tuple(path_buckets["sig"]),
+    )
+
+
 def _parse_steps(lines: list[str]) -> tuple[TaskStep, ...]:
     candidates = _collect_checkbox_candidates(lines)
     if not candidates:
@@ -322,6 +464,7 @@ def _parse_steps(lines: list[str]) -> tuple[TaskStep, ...]:
     steps: list[TaskStep] = []
     for pos, item in enumerate(top_level, start=1):
         body_text = _extract_step_body(lines, item.line_index, item.indent)
+        edit_paths, create_paths, read_specs, sig_paths = _parse_explicit_context(body_text)
         raw_step = f"{item.first_line}\n{body_text}" if body_text else item.first_line
         steps.append(
             TaskStep(
@@ -332,6 +475,10 @@ def _parse_steps(lines: list[str]) -> tuple[TaskStep, ...]:
                 body=body_text,
                 raw_text=raw_step,
                 indent=item.indent,
+                edit_paths=edit_paths,
+                create_paths=create_paths,
+                read_specs=read_specs,
+                sig_paths=sig_paths,
             )
         )
     return tuple(steps)

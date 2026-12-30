@@ -9,6 +9,7 @@ import pytest
 from ai_kit.core.config import read_current_task
 from ai_kit.core.task_plan import (
     MAP_FILE_REL,
+    ReadSpec,
     archive_plan,
     clear_context_map,
     extract_step_paths,
@@ -872,3 +873,84 @@ def test_extract_step_paths_filters_matching_basenames_from_missing(tmp_path: Pa
     res = extract_step_paths(step_text, tmp_path)
     assert res.existing == ("src/app.py",)
     assert res.missing == ("other/app.py", "helper.py")
+
+
+def test_parse_explicit_context_all_fields_and_formats() -> None:
+    text = (
+        "# Task: Explicit context\n"
+        "\n"
+        "## Steps\n"
+        "- [ ] Шаг 1: Все поля\n"
+        "  - Edit: `src\\a.py`, ./src/b.py src/a.py\n"
+        "  - **Create:** `src/new_mod.py`, `docs/my notes.md`\n"
+        "  - **Read**: `src/mod.py::MyClass.method`, src/plain.py\n"
+        "  - sig:\n"
+        "    - `src/sig_a.py`\n"
+        "    * src/sig_b.py\n"
+        "    + `src/sig_a.py`\n"
+        "  - Note: `src/ignored.py`\n"
+        "    - `src/also_ignored.py`\n"
+        "  Read:\n"
+        "    - `src/other.py::helper`\n"
+        "- [ ] Шаг 2: Legacy шаг\n"
+        "  Обычное описание без полей.\n"
+    )
+    plan = parse_task_plan(text)
+    assert plan.total_steps == 2
+
+    step1, step2 = plan.steps
+    assert step1.has_explicit_context
+    assert step1.edit_paths == ("src/a.py", "src/b.py")
+    assert step1.create_paths == ("src/new_mod.py", "docs/my notes.md")
+    assert step1.read_specs == (
+        ReadSpec(path="src/mod.py", symbol="MyClass.method"),
+        ReadSpec(path="src/plain.py", symbol=""),
+        ReadSpec(path="src/other.py", symbol="helper"),
+    )
+    assert step1.sig_paths == ("src/sig_a.py", "src/sig_b.py")
+
+    assert not step2.has_explicit_context
+    assert step2.edit_paths == ()
+    assert step2.create_paths == ()
+    assert step2.read_specs == ()
+    assert step2.sig_paths == ()
+
+
+def test_parse_explicit_context_empty_fences_crlf_bom_and_invalid_read() -> None:
+    text = (
+        "\ufeff- [ ] Шаг 1: Проверка edge-cases\r\n"
+        "  - Edit:\r\n"
+        "    ```markdown\r\n"
+        "    - `src/fake_edit.py`\r\n"
+        "    ```\r\n"
+        "    - `src/real_edit.py`\r\n"
+        "  - Create: ``   \r\n"
+        "  - Read: ::NoPath, `  ::SpacePath`, src/a.py::, `src/a.py::   `, "
+        "src/a.py::A::B, `src/a.py::A::`, src/a.py::::B, ../out.py::fn, "
+        "/etc/passwd::root, https://example.com/a.py, `src/ok.py::Cls.run`\r\n"
+        "  ~~~text\r\n"
+        "  - Sig: `src/fake_sig.py`\r\n"
+        "  - Edit: `src/fake_edit_2.py`\r\n"
+        "  ~~~\r\n"
+        "  - Sig:\r\n"
+        "- [ ] Шаг 2: Только пустые поля\r\n"
+        "  - Edit:\r\n"
+        "  - Create:\r\n"
+        "  - Read: ``\r\n"
+        "  - Sig:   \r\n"
+    )
+    plan = parse_task_plan(text)
+    assert plan.total_steps == 2
+
+    step1, step2 = plan.steps
+    assert step1.has_explicit_context
+    assert step1.edit_paths == ("src/real_edit.py",)
+    assert step1.create_paths == ()
+    assert step1.read_specs == (ReadSpec(path="src/ok.py", symbol="Cls.run"),)
+    assert step1.sig_paths == ()
+
+    assert not step2.has_explicit_context
+    assert step2.edit_paths == ()
+    assert step2.create_paths == ()
+    assert step2.read_specs == ()
+    assert step2.sig_paths == ()
