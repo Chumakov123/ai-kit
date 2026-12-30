@@ -9,8 +9,15 @@ from ai_kit.core.contracts import (
     BLOCK_SEP_MARKER,
     CONTENT_END_MARKER,
     CONTENT_START_MARKER,
+    DELETE_DIRECTIVE_RE,
+    MOVE_DIRECTIVE_RE,
+    PROMPT_OUTPUT_MARKER,
+    REQUEST_RESPONSE_MARKER,
     SEARCH_END_MARKER,
     SEARCH_START_MARKER,
+    is_outgoing_prompt,
+    is_patch_payload,
+    is_request_payload,
 )
 from ai_kit.core.git_repo import norm_sha8
 from ai_kit.core.patcher import (
@@ -1172,3 +1179,970 @@ def test_partial_in_memory_miss_hint_when_block1_empties_file(tmp_path: Path):
     assert target.read_text(encoding="utf-8") == original
     assert len(errors) == 1
     assert errors[0].hint == ""
+
+
+# ---------------------------------------------------------------------------
+# MOVE: / DELETE: contract detection
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "MOVE: src/a.py -> src/b.py\n",
+        "DELETE: src/a.py\n",
+        "MOVE: src/a.py -> src/b.py",
+        "DELETE: src/a.py",
+        "MOVE: src/a.py -> src/b.py [sha:abcdef12]\n",
+        "DELETE: src/a.py [sha:ABCDEF12]\n",
+        "MOVE: `src/a.py` -> `src/b.py`\n",
+        "MOVE: `src/a b.py` -> `src/c d.py` [sha:1234567]\n",
+        "DELETE: `src/a.py` [sha:12345678]\n",
+        "MOVE: src/a.py -> src/b.py [sha:abcdef12]  \t\r\n",
+        "DELETE: `src/a.py`  \r\n",
+    ],
+)
+def test_is_patch_payload_detects_move_and_delete(payload: str):
+    assert is_patch_payload(payload)
+    assert not is_request_payload(payload)
+    assert not is_outgoing_prompt(payload)
+
+
+def test_move_and_delete_regex_groups():
+    m = MOVE_DIRECTIVE_RE.match("MOVE: `src/a.py` -> `src/b.py` [sha:ABCDEF12]")
+    assert m is not None
+    assert m.group("src") == "`src/a.py`"
+    assert m.group("dst") == "`src/b.py`"
+    assert m.group("sha") == "ABCDEF12"
+
+    d = DELETE_DIRECTIVE_RE.match("DELETE: src/old.py [sha:1234567]")
+    assert d is not None
+    assert d.group("path") == "src/old.py"
+    assert d.group("sha") == "1234567"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "MOVE: only_one.py\n",
+        "MOVE: a.py ->\n",
+        "MOVE: a.py ->   \n",
+        "DELETE:\n",
+        "DELETE:   \n",
+        "  MOVE: a.py -> b.py\n",
+        "  DELETE: a.py\n",
+        "Note: DELETE: a.py\n",
+        f"FILE: a.py\n{SEARCH_START_MARKER}\nDELETE: b.py\n",
+        "<<<<<<< REQUEST\nMOVE: a.py -> b.py\nDELETE: c.py\n>>>>>>> END\n",
+    ],
+)
+def test_is_patch_payload_ignores_invalid_or_nested_move_and_delete(payload: str):
+    assert not is_patch_payload(payload)
+
+
+def test_move_and_delete_inside_blocks_prompts_and_mixed_request():
+    in_search = (
+        f"FILE: a.py\n{SEARCH_START_MARKER}\n"
+        "DELETE: b.py\nMOVE: x.py -> y.py\n"
+        f"{BLOCK_SEP_MARKER}\npass\n{SEARCH_END_MARKER}\n"
+    )
+    assert is_patch_payload(in_search)
+    assert not is_outgoing_prompt(in_search)
+
+    in_content = (
+        f"WRITE: doc.md\n{CONTENT_START_MARKER}\n"
+        "MOVE: a.py -> b.py\nDELETE: c.py\n"
+        f"{CONTENT_END_MARKER}\n"
+    )
+    assert is_patch_payload(in_content)
+    assert not is_outgoing_prompt(in_content)
+
+    for prompt_payload in (
+        f"{PROMPT_OUTPUT_MARKER}\n\nMOVE: a.py -> b.py\n",
+        f"{PROMPT_OUTPUT_MARKER}\n\nDELETE: a.py [sha:abcdef12]\n",
+        f"{REQUEST_RESPONSE_MARKER}\n\nMOVE: a.py -> b.py\n",
+        f"{REQUEST_RESPONSE_MARKER}\n\nDELETE: a.py\n",
+    ):
+        assert is_outgoing_prompt(prompt_payload)
+        assert not is_patch_payload(prompt_payload)
+
+    mixed = "<<<<<<< REQUEST\nREAD: a.py\n>>>>>>> END\nDELETE: b.py\n"
+    assert is_request_payload(mixed)
+    assert is_patch_payload(mixed)
+    assert not is_outgoing_prompt(mixed)
+
+
+# ---------------------------------------------------------------------------
+# parse_patch_ops: MOVE: / DELETE:
+# ---------------------------------------------------------------------------
+
+
+def test_parse_patch_ops_move_and_delete_valid_standalone():
+    raw = (
+        "MOVE: src/a.py -> src/b.py\r\n"
+        "MOVE: `src/old name.py` -> `src/new name.py` [sha:ABCDEF12]  \t\r\n"
+        "DELETE: src/drop.py\n"
+        "DELETE: `src/other drop.py` [sha:1234567]  \n"
+    )
+    ops = parse_patch_ops(raw)
+    assert len(ops) == 4
+
+    assert ops[0].op_type == "MOVE"
+    assert ops[0].directive == "MOVE"
+    assert ops[0].rel_path == "src/a.py"
+    assert ops[0].dst_path == "src/b.py"
+    assert ops[0].expected_sha is None
+    assert ops[0].line_no == 1
+
+    assert ops[1].op_type == "MOVE"
+    assert ops[1].rel_path == "src/old name.py"
+    assert ops[1].dst_path == "src/new name.py"
+    assert ops[1].expected_sha == "abcdef12"
+    assert ops[1].line_no == 2
+
+    assert ops[2].op_type == "DELETE"
+    assert ops[2].directive == "DELETE"
+    assert ops[2].rel_path == "src/drop.py"
+    assert ops[2].dst_path is None
+    assert ops[2].expected_sha is None
+    assert ops[2].line_no == 3
+
+    assert ops[3].op_type == "DELETE"
+    assert ops[3].rel_path == "src/other drop.py"
+    assert ops[3].dst_path is None
+    assert ops[3].expected_sha == "1234567"
+    assert ops[3].line_no == 4
+
+
+@pytest.mark.parametrize(
+    ("bad_line", "expected_directive"),
+    [
+        ("MOVE:", "MOVE"),
+        ("MOVE:   ", "MOVE"),
+        ("MOVE: a.py", "MOVE"),
+        ("MOVE: -> b.py", "MOVE"),
+        ("MOVE: a.py ->", "MOVE"),
+        ("MOVE: a.py ->   ", "MOVE"),
+        ("MOVE: `   ` -> b.py", "MOVE"),
+        ("MOVE: a.py -> `   `", "MOVE"),
+        ("MOVE: a.py -> b.py -> c.py", "MOVE"),
+        ("DELETE:", "DELETE"),
+        ("DELETE:   ", "DELETE"),
+        ("DELETE: `   `", "DELETE"),
+    ],
+)
+def test_parse_patch_ops_move_and_delete_malformed_emit_error(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    bad_line: str,
+    expected_directive: str,
+):
+    ops = parse_patch_ops(f"{bad_line}\n")
+    assert len(ops) == 1
+    assert ops[0].op_type == "ERROR"
+    assert ops[0].directive == expected_directive
+    assert ops[0].rel_path is None
+    assert ops[0].dst_path is None
+    assert ops[0].line_no == 1
+    assert f"> 1 | {bad_line}" in ops[0].hint
+
+    errors: list[PatchFailure] = []
+    assert apply_patch_text(f"{bad_line}\n", tmp_path, out_errors=errors) == 1
+    assert len(errors) == 1
+    assert errors[0].reason.startswith(f"{expected_directive}: (line 1): ")
+    assert "без активного FILE:/WRITE:" not in errors[0].reason
+    assert errors[0].reason in capsys.readouterr().err
+
+
+def test_parse_patch_ops_move_and_delete_chains():
+    raw = (
+        "MOVE: old.py -> new.py [sha:abcdef12]\n"
+        + _patch_block("new.py", "a = 1", "a = 2")
+        + "DELETE: obsolete.py\n"
+        + _write_block("replacement.py", "print('ok')")
+    )
+    ops = parse_patch_ops(raw)
+    assert [op.op_type for op in ops] == ["MOVE", "PATCH", "DELETE", "WRITE"]
+    assert ops[0].rel_path == "old.py"
+    assert ops[0].dst_path == "new.py"
+    assert ops[0].expected_sha == "abcdef12"
+    assert ops[1].rel_path == "new.py"
+    assert ops[1].dst_path is None
+    assert ops[2].rel_path == "obsolete.py"
+    assert ops[3].rel_path == "replacement.py"
+
+
+def test_parse_patch_ops_move_delete_pending_and_stray_block():
+    raw = (
+        "FILE: orphan.py\n"
+        "MOVE: a.py -> b.py\n"
+        f"{SEARCH_START_MARKER}\n"
+        "x\n"
+        f"{BLOCK_SEP_MARKER}\n"
+        "y\n"
+        f"{SEARCH_END_MARKER}\n"
+    )
+    ops = parse_patch_ops(raw)
+    assert [op.op_type for op in ops] == ["ERROR", "MOVE", "PATCH"]
+    assert ops[0].rel_path == "orphan.py"
+    assert ops[1].rel_path == "a.py"
+    assert ops[1].dst_path == "b.py"
+    assert ops[2].rel_path is None
+
+
+def test_parse_patch_ops_move_and_delete_inside_blocks_are_data():
+    raw = (
+        "FILE: outer.py\n"
+        f"{SEARCH_START_MARKER}\n"
+        "MOVE: s1.py -> s2.py\n"
+        "DELETE: s3.py\n"
+        f"{BLOCK_SEP_MARKER}\n"
+        "MOVE: r1.py -> r2.py\n"
+        "DELETE: r3.py\n"
+        f"{SEARCH_END_MARKER}\n"
+        "WRITE: doc.md\n"
+        f"{CONTENT_START_MARKER}\n"
+        "MOVE: c1.py -> c2.py\n"
+        "DELETE: c3.py\n"
+        f"{CONTENT_END_MARKER}\n"
+    )
+    ops = parse_patch_ops(raw)
+    assert [op.op_type for op in ops] == ["PATCH", "WRITE"]
+    assert ops[0].search_block == "MOVE: s1.py -> s2.py\nDELETE: s3.py"
+    assert ops[0].replace_block == "MOVE: r1.py -> r2.py\nDELETE: r3.py"
+    assert ops[1].replace_block == "MOVE: c1.py -> c2.py\nDELETE: c3.py"
+
+
+def test_replace_content_end_fallback_before_move_and_delete(
+    capsys: pytest.CaptureFixture[str],
+):
+    for single in ("MOVE: b.py -> c.py", "DELETE: b.py"):
+        payload = (
+            "FILE: a.py\n"
+            f"{SEARCH_START_MARKER}\n"
+            "old\n"
+            f"{BLOCK_SEP_MARKER}\n"
+            "new\n"
+            f"{CONTENT_END_MARKER}\n"
+            "\n"
+            f"{single}\n"
+        )
+        ops = parse_patch_ops(payload)
+        assert [op.op_type for op in ops] == ["PATCH", single.split(":", 1)[0]]
+        assert "a.py" in capsys.readouterr().err
+
+
+def test_apply_patch_text_messages_and_patch_op_default_dst_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    op = PatchOp("ERROR", "FILE", "x.py", None, "", "", error="err")
+    assert op.dst_path is None
+
+    assert apply_patch_text("", tmp_path) == 1
+    assert "MOVE/DELETE" in capsys.readouterr().err
+
+    mixed = "<<<<<<< REQUEST\nREAD: a.py\n>>>>>>> END\nMOVE: a.py -> b.py\n"
+    assert apply_patch_text(mixed, tmp_path) == 1
+    err = capsys.readouterr().err
+    assert "Смешанный" in err
+    assert "MOVE:/DELETE:" in err
+
+    errors: list[PatchFailure] = []
+    assert apply_patch_text("MOVE: a.py -> b.py\n", tmp_path, out_errors=errors) == 1
+    assert len(errors) == 1
+    assert "не найден" in errors[0].reason
+
+
+# ---------------------------------------------------------------------------
+# apply_patch_text: DELETE:
+# ---------------------------------------------------------------------------
+
+
+def test_file_state_defaults_for_delete_and_move():
+    st = patcher_mod.FileState(content="", orig=None, eol="\n", existed=False, written=False)
+    assert st.deleted is False
+    assert st.out_bytes is None
+
+
+def test_apply_delete_utf8_and_cleans_empty_parent_dirs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    repo = tmp_path / "repo"
+    nested = repo / "src" / "pkg" / "deep"
+    nested.mkdir(parents=True)
+    target = nested / "obsolete.py"
+    target.write_text("x = 1\ny = 2\n", encoding="utf-8")
+    keep = repo / "src" / "keep.py"
+    keep.write_text("k = 1\n", encoding="utf-8")
+
+    assert apply_patch_text("DELETE: src/pkg/deep/obsolete.py\n", repo) == 0
+    assert not target.exists()
+    assert not nested.exists()
+    assert not (repo / "src" / "pkg").exists()
+    assert (repo / "src").exists()
+    assert keep.exists()
+
+    out = capsys.readouterr().out
+    assert "удалён src/pkg/deep/obsolete.py" in out
+    assert "deleted/src/pkg/deep/obsolete.py" in out
+    assert "-x = 1" in out
+
+
+def test_apply_delete_binary_and_sha_handling(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    raw_bin = b"\xff\xfe\x00\x80\x01\r\n"
+    bin_file = tmp_path / "blob.bin"
+    bin_file.write_bytes(raw_bin)
+    captured: list[tuple[Path, Path, patcher_mod.FileState, bytes]] = []
+
+    def snap_writer(root: Path, pending: list[object]) -> Path:
+        assert bin_file.exists()
+        captured.extend(pending)  # type: ignore[arg-type]
+        return root / ".ai" / "undo" / "s1"
+
+    # With [sha:] on binary fails without --ignore-sha
+    errors: list[PatchFailure] = []
+    assert (
+        apply_patch_text(
+            "DELETE: blob.bin [sha:deadbeef]\n", tmp_path, out_errors=errors
+        )
+        == 1
+    )
+    assert bin_file.exists()
+    assert errors[0].is_security is False
+    assert "бинарного" in errors[0].reason
+
+    # Without [sha:] deletes cleanly without UTF-8 decoding
+    assert apply_patch_text("DELETE: blob.bin\n", tmp_path, snapshot_writer=snap_writer) == 0
+    assert not bin_file.exists()
+    assert len(captured) == 1
+    assert captured[0][2].deleted is True
+    assert captured[0][2].existed is True
+    assert captured[0][2].orig_bytes == raw_bin
+    assert captured[0][3] == b""
+    assert "бинарный файл" in capsys.readouterr().out
+
+    # With --ignore-sha also deletes binary file
+    bin2 = tmp_path / "blob2.bin"
+    bin2.write_bytes(raw_bin)
+    assert apply_patch_text("DELETE: blob2.bin [sha:deadbeef]\n", tmp_path, ignore_sha=True) == 0
+    assert not bin2.exists()
+
+
+def test_apply_delete_crlf_and_sha_ok_drift_ignore(tmp_path: Path):
+    target = tmp_path / "win.txt"
+    raw = b"line1\r\nline2\r\n"
+    target.write_bytes(raw)
+    expected_sha = norm_sha8("line1\nline2\n")
+    captured: list[tuple[Path, Path, patcher_mod.FileState, bytes]] = []
+
+    def snap_writer(root: Path, pending: list[object]) -> Path:
+        captured.extend(pending)  # type: ignore[arg-type]
+        return root / ".ai" / "undo" / "s1"
+
+    # Drift fails atomically
+    drift_errors: list[PatchFailure] = []
+    assert (
+        apply_patch_text(
+            "DELETE: win.txt [sha:deadbeef]\n", tmp_path, out_errors=drift_errors
+        )
+        == 1
+    )
+    assert target.exists()
+    assert drift_errors[0].is_security is False
+    assert drift_errors[0].actual_sha == expected_sha
+
+    # Matching normalized SHA deletes and preserves CRLF orig_bytes & eol
+    assert (
+        apply_patch_text(
+            f"DELETE: win.txt [sha:{expected_sha}]\n", tmp_path, snapshot_writer=snap_writer
+        )
+        == 0
+    )
+    assert not target.exists()
+    assert captured[0][2].eol == "\r\n"
+    assert captured[0][2].orig_bytes == raw
+
+    # --ignore-sha bypasses drift
+    target.write_bytes(raw)
+    assert apply_patch_text("DELETE: win.txt [sha:deadbeef]\n", tmp_path, ignore_sha=True) == 0
+    assert not target.exists()
+
+
+def test_apply_delete_security_rejections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+
+    (repo / ".ai" / "undo" / "s1").mkdir(parents=True)
+    (repo / ".ai" / "current-task.md").write_text("task", encoding="utf-8")
+    (repo / ".ai" / "undo" / "s1" / "f.txt").write_text("snap", encoding="utf-8")
+    (repo / ".git").mkdir()
+    (repo / ".git" / "config").write_text("cfg", encoding="utf-8")
+    (repo / "subdir").mkdir()
+    (repo / "a.py").write_text("a = 1\n", encoding="utf-8")
+    (repo / "big.txt").write_text("0123456789" * 4, encoding="utf-8")
+    link = repo / "link.py"
+    _try_symlink(link, outside)
+
+    link_dir = repo / "linkdir"
+    outside_dir = tmp_path / "odir"
+    outside_dir.mkdir()
+    (outside_dir / "x.py").write_text("x", encoding="utf-8")
+    _try_symlink(link_dir, outside_dir)
+
+    monkeypatch.setattr(patcher_mod, "MAX_PATCH_FILE_BYTES", 16)
+
+    cases = [
+        "DELETE: .ai/current-task.md\n",
+        "DELETE: .AI/current-task.md\n",
+        "DELETE: ./.ai/current-task.md\n",
+        "DELETE: .ai/undo/s1/f.txt\n",
+        "DELETE: .git/config\n",
+        "DELETE: ../outside.txt\n",
+        "DELETE: *.py\n",
+        "DELETE: a?.py\n",
+        "DELETE: [a].py\n",
+        "DELETE: subdir\n",
+        "DELETE: link.py\n",
+        "DELETE: linkdir/x.py\n",
+        "DELETE: big.txt\n",
+    ]
+    for payload in cases:
+        errors: list[PatchFailure] = []
+        assert apply_patch_text(payload, repo, out_errors=errors) == 1
+        assert len(errors) == 1
+        assert errors[0].is_security is True
+        assert errors[0].hint == ""
+        assert errors[0].actual_sha is None
+
+    assert (repo / ".ai" / "current-task.md").exists()
+    assert (repo / ".git" / "config").exists()
+    assert outside.exists()
+
+
+def test_apply_delete_rejects_junction_component(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    repo = tmp_path / "repo"
+    jdir = repo / "jdir"
+    jdir.mkdir(parents=True)
+    target = jdir / "file.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        Path,
+        "is_junction",
+        lambda self: self == jdir.resolve(),
+        raising=False,
+    )
+    errors: list[PatchFailure] = []
+    assert apply_patch_text("DELETE: jdir/file.py\n", repo, out_errors=errors) == 1
+    assert errors[0].is_security is True
+    assert "junction" in errors[0].reason
+    assert target.exists()
+
+
+def test_apply_delete_atomic_rollback_dry_run_and_snapshot_failure(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    a = tmp_path / "a.py"
+    a.write_text("a = 1\n", encoding="utf-8")
+
+    # Atomic rollback on later error
+    assert apply_patch_text("DELETE: a.py\nDELETE: missing.py\n", tmp_path) == 1
+    assert a.exists()
+
+    # dry_run does not delete
+    assert apply_patch_text("DELETE: a.py\n", tmp_path, dry_run=True) == 0
+    assert a.exists()
+    assert "Dry-run OK [DELETE]: a.py" in capsys.readouterr().out
+
+    # snapshot_writer OSError aborts before unlink
+    def fail_snap(root: Path, pending: list[object]) -> Path:
+        raise OSError("disk full")
+
+    errors: list[PatchFailure] = []
+    assert (
+        apply_patch_text(
+            "DELETE: a.py\n", tmp_path, snapshot_writer=fail_snap, out_errors=errors
+        )
+        == 1
+    )
+    assert a.exists()
+    assert errors[0].is_security is True
+
+
+def test_apply_delete_interactions_with_patch_write_and_double_delete(tmp_path: Path):
+    f1 = tmp_path / "f1.py"
+    f1.write_text("old = 1\n", encoding="utf-8")
+
+    # FILE: after DELETE: fails
+    errors: list[PatchFailure] = []
+    payload = "DELETE: f1.py\n" + _patch_block("f1.py", "old = 1", "new = 2")
+    assert apply_patch_text(payload, tmp_path, out_errors=errors) == 1
+    assert "удалён" in errors[0].reason
+    assert f1.exists()
+
+    # Double DELETE: fails
+    dup_errors: list[PatchFailure] = []
+    assert apply_patch_text("DELETE: f1.py\nDELETE: f1.py\n", tmp_path, out_errors=dup_errors) == 1
+    assert "уже удалён" in dup_errors[0].reason
+    assert f1.exists()
+
+    # WRITE: after DELETE: succeeds without --force-write and preserves existed/orig_bytes
+    captured: list[tuple[Path, Path, patcher_mod.FileState, bytes]] = []
+
+    def snap_writer(root: Path, pending: list[object]) -> Path:
+        captured.extend(pending)  # type: ignore[arg-type]
+        return root / ".ai" / "undo" / "s1"
+
+    rewrite = "DELETE: f1.py\n" + _write_block("f1.py", "new = 2")
+    assert apply_patch_text(rewrite, tmp_path, snapshot_writer=snap_writer) == 0
+    assert f1.read_text(encoding="utf-8") == "new = 2\n"
+    assert len(captured) == 1
+    assert captured[0][2].existed is True
+    assert captured[0][2].orig_bytes == b"old = 1\n"
+    assert captured[0][2].deleted is False
+
+    # DELETE: binary then WRITE: text succeeds without crashing diff summary
+    binf = tmp_path / "data.dat"
+    binf.write_bytes(b"\xff\xfe\x00")
+    assert apply_patch_text("DELETE: data.dat\n" + _write_block("data.dat", "text"), tmp_path) == 0
+    assert binf.read_text(encoding="utf-8") == "text\n"
+
+    # NEW_FILE: then DELETE: in same patch -> no disk write/unlink and no snapshot call
+    called = False
+
+    def no_snap(root: Path, pending: list[object]) -> Path:
+        nonlocal called
+        called = True
+        return root / ".ai" / "undo" / "s1"
+
+    ephemeral = _write_block("temp.py", "tmp = 1", directive="NEW_FILE") + "DELETE: temp.py\n"
+    assert apply_patch_text(ephemeral, tmp_path, snapshot_writer=no_snap) == 0
+    assert not (tmp_path / "temp.py").exists()
+    assert called is False
+
+    # FILE: patch then DELETE: checks SHA against disk original and deletes
+    f2 = tmp_path / "f2.py"
+    f2.write_text("v = 1\n", encoding="utf-8")
+    f2_sha = norm_sha8("v = 1\n")
+    patch_then_del = _patch_block("f2.py", "v = 1", "v = 2") + f"DELETE: f2.py [sha:{f2_sha}]\n"
+    assert apply_patch_text(patch_then_del, tmp_path) == 0
+    assert not f2.exists()
+
+
+# ---------------------------------------------------------------------------
+# apply_patch_text: MOVE:
+# ---------------------------------------------------------------------------
+
+
+def test_apply_move_simple_cleans_empty_parent_dirs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    repo = tmp_path / "repo"
+    old_dir = repo / "src" / "old_pkg" / "deep"
+    old_dir.mkdir(parents=True)
+    src = old_dir / "mod.py"
+    src.write_text("x = 1\n", encoding="utf-8")
+    (repo / "src" / "keep.py").write_text("k = 1\n", encoding="utf-8")
+
+    assert apply_patch_text("MOVE: src/old_pkg/deep/mod.py -> src/new/mod.py\n", repo) == 0
+    assert not src.exists()
+    assert not old_dir.exists()
+    assert not (repo / "src" / "old_pkg").exists()
+    assert (repo / "src").exists()
+    dst = repo / "src" / "new" / "mod.py"
+    assert dst.read_text(encoding="utf-8") == "x = 1\n"
+
+    out = capsys.readouterr().out
+    assert "перенесён src/old_pkg/deep/mod.py -> src/new/mod.py" in out
+    assert "deleted/src/old_pkg/deep/mod.py" in out
+    assert "new/src/new/mod.py" in out
+    assert "+x = 1" in out
+
+
+def test_apply_move_binary_and_patch_dst_fails(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    raw_bin = b"\xff\xfe\x00\x80\x01\r\n"
+    src = tmp_path / "a.bin"
+    src.write_bytes(raw_bin)
+    captured: list[tuple[Path, Path, patcher_mod.FileState, bytes]] = []
+
+    def snap_writer(root: Path, pending: list[object]) -> Path:
+        captured.extend(pending)  # type: ignore[arg-type]
+        return root / ".ai" / "undo" / "s1"
+
+    assert (
+        apply_patch_text("MOVE: a.bin -> b.bin\n", tmp_path, snapshot_writer=snap_writer) == 0
+    )
+    dst = tmp_path / "b.bin"
+    assert not src.exists()
+    assert dst.read_bytes() == raw_bin
+    assert len(captured) == 2
+    by_path = {p: (st, data) for p, _, st, data in captured}
+    assert by_path[src.resolve()][0].deleted is True
+    assert by_path[src.resolve()][0].orig_bytes == raw_bin
+    assert by_path[dst.resolve()][0].deleted is False
+    assert by_path[dst.resolve()][0].existed is False
+    assert by_path[dst.resolve()][1] == raw_bin
+    assert "бинарный файл" in capsys.readouterr().out
+
+    # MOVE binary then FILE patch fails with UTF-8 decode error
+    errors: list[PatchFailure] = []
+    payload = "MOVE: b.bin -> c.bin\n" + _patch_block("c.bin", "a", "b")
+    assert apply_patch_text(payload, tmp_path, out_errors=errors) == 1
+    assert dst.exists()
+    assert not (tmp_path / "c.bin").exists()
+    assert errors[0].is_security is True
+    assert "UTF-8" in errors[0].reason
+
+
+def test_apply_move_crlf_and_follow_up_file_patch_and_old_path_error(tmp_path: Path):
+    src = tmp_path / "win.py"
+    raw = b"a = 1\r\nb = 2\r\n"
+    src.write_bytes(raw)
+    src_sha = norm_sha8("a = 1\nb = 2\n")
+
+    # MOVE + FILE new_path with same SHA succeeds and preserves CRLF
+    payload = (
+        f"MOVE: win.py -> moved.py [sha:{src_sha}]\n"
+        + _patch_block("moved.py", "a = 1", "a = 10", sha=src_sha)
+    )
+    assert apply_patch_text(payload, tmp_path) == 0
+    dst = tmp_path / "moved.py"
+    assert not src.exists()
+    assert dst.read_bytes() == b"a = 10\r\nb = 2\r\n"
+
+    # MOVE + FILE old_path fails atomically
+    errors: list[PatchFailure] = []
+    bad = (
+        "MOVE: moved.py -> again.py\n"
+        + _patch_block("moved.py", "a = 10", "a = 20")
+    )
+    assert apply_patch_text(bad, tmp_path, out_errors=errors) == 1
+    assert dst.exists()
+    assert not (tmp_path / "again.py").exists()
+    assert "удалён" in errors[0].reason
+
+
+def test_apply_move_chain_and_swap_via_temp(tmp_path: Path):
+    a = tmp_path / "a.py"
+    b = tmp_path / "b.py"
+    a.write_text("val = 'A'\n", encoding="utf-8")
+    b.write_text("val = 'B'\n", encoding="utf-8")
+
+    # Chain MOVE: a -> mid -> final (mid never written or snapshotted)
+    captured_chain: list[Path] = []
+
+    def chain_snap(root: Path, pending: list[object]) -> Path:
+        captured_chain.extend(rel for _, rel, _, _ in pending)  # type: ignore[misc]
+        return root / ".ai" / "undo" / "s1"
+
+    chain = "MOVE: a.py -> mid.py\nMOVE: mid.py -> final.py\n"
+    assert apply_patch_text(chain, tmp_path, snapshot_writer=chain_snap) == 0
+    assert not a.exists()
+    assert not (tmp_path / "mid.py").exists()
+    assert (tmp_path / "final.py").read_text(encoding="utf-8") == "val = 'A'\n"
+    assert set(captured_chain) == {Path("a.py"), Path("final.py")}
+
+    # Swap via temp: final <-> b (tmp never written or snapshotted)
+    captured_swap: list[tuple[Path, patcher_mod.FileState, bytes]] = []
+
+    def swap_snap(root: Path, pending: list[object]) -> Path:
+        captured_swap.extend((rel, st, data) for _, rel, st, data in pending)  # type: ignore[misc]
+        return root / ".ai" / "undo" / "s2"
+
+    swap = (
+        "MOVE: final.py -> tmp.py\n"
+        "MOVE: b.py -> final.py\n"
+        "MOVE: tmp.py -> b.py\n"
+    )
+    assert apply_patch_text(swap, tmp_path, snapshot_writer=swap_snap) == 0
+    assert not (tmp_path / "tmp.py").exists()
+    assert (tmp_path / "final.py").read_text(encoding="utf-8") == "val = 'B'\n"
+    assert b.read_text(encoding="utf-8") == "val = 'A'\n"
+    by_rel = {rel: (st, data) for rel, st, data in captured_swap}
+    assert set(by_rel) == {Path("final.py"), Path("b.py")}
+    assert by_rel[Path("final.py")][0].orig_bytes == b"val = 'A'\n"
+    assert by_rel[Path("final.py")][1] == b"val = 'B'\n"
+    assert by_rel[Path("b.py")][0].orig_bytes == b"val = 'B'\n"
+    assert by_rel[Path("b.py")][1] == b"val = 'A'\n"
+
+
+def test_apply_move_after_delete_preserves_dst_orig_bytes(tmp_path: Path):
+    a = tmp_path / "a.py"
+    b = tmp_path / "b.py"
+    a.write_text("from_a = 1\n", encoding="utf-8")
+    b.write_text("old_b = 2\n", encoding="utf-8")
+    captured: dict[Path, tuple[patcher_mod.FileState, bytes]] = {}
+
+    def snap_writer(root: Path, pending: list[object]) -> Path:
+        for _, rel, st, data in pending:  # type: ignore[misc]
+            captured[rel] = (st, data)
+        return root / ".ai" / "undo" / "s1"
+
+    payload = "DELETE: b.py\nMOVE: a.py -> b.py\n"
+    assert apply_patch_text(payload, tmp_path, snapshot_writer=snap_writer) == 0
+    assert not a.exists()
+    assert b.read_text(encoding="utf-8") == "from_a = 1\n"
+    assert captured[Path("a.py")][0].deleted is True
+    assert captured[Path("a.py")][0].orig_bytes == b"from_a = 1\n"
+    assert captured[Path("b.py")][0].deleted is False
+    assert captured[Path("b.py")][0].existed is True
+    assert captured[Path("b.py")][0].orig_bytes == b"old_b = 2\n"
+    assert captured[Path("b.py")][1] == b"from_a = 1\n"
+
+
+def test_apply_move_dst_collision_and_same_target_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    a = tmp_path / "Foo.py"
+    b = tmp_path / "bar.py"
+    d = tmp_path / "dir"
+    a.write_text("a = 1\n", encoding="utf-8")
+    b.write_text("b = 2\n", encoding="utf-8")
+    d.mkdir()
+
+    # Collision with existing dst file
+    errors: list[PatchFailure] = []
+    assert apply_patch_text("MOVE: Foo.py -> bar.py\n", tmp_path, out_errors=errors) == 1
+    assert errors[0].is_security is True
+    assert "уже существует" in errors[0].reason
+    assert a.exists() and b.exists()
+
+    # Collision with dst directory
+    dir_errors: list[PatchFailure] = []
+    assert apply_patch_text("MOVE: Foo.py -> dir\n", tmp_path, out_errors=dir_errors) == 1
+    assert dir_errors[0].is_security is True
+    assert "директорией" in dir_errors[0].reason
+
+    # Exact src == dst
+    same_errors: list[PatchFailure] = []
+    assert apply_patch_text("MOVE: Foo.py -> Foo.py\n", tmp_path, out_errors=same_errors) == 1
+    assert same_errors[0].is_security is False
+    assert "совпадают" in same_errors[0].reason
+
+    # Collision with in-memory WRITE dst
+    mem_errors: list[PatchFailure] = []
+    mem_payload = _write_block("mem.py", "m = 1") + "MOVE: Foo.py -> mem.py\n"
+    assert apply_patch_text(mem_payload, tmp_path, out_errors=mem_errors) == 1
+    assert mem_errors[0].is_security is True
+    assert "уже существует" in mem_errors[0].reason
+
+    # Case-only collision via mocked samefile (simulates NTFS / APFS)
+    real_samefile = patcher_mod.os.path.samefile
+
+    def mock_samefile(p1: object, p2: object) -> bool:
+        n1, n2 = Path(p1).name, Path(p2).name  # type: ignore[arg-type]
+        if {n1, n2} == {"Foo.py", "foo.py"}:
+            return True
+        return real_samefile(p1, p2)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(patcher_mod.os.path, "samefile", mock_samefile)
+    case_errors: list[PatchFailure] = []
+    assert apply_patch_text("MOVE: Foo.py -> foo.py\n", tmp_path, out_errors=case_errors) == 1
+    assert case_errors[0].is_security is False
+    assert "2 шага" in case_errors[0].reason
+
+    # Samefile for differently named paths (hardlink / NFC-NFD)
+    def mock_hardlink(p1: object, p2: object) -> bool:
+        n1, n2 = Path(p1).name, Path(p2).name  # type: ignore[arg-type]
+        if {n1, n2} == {"Foo.py", "alias.py"}:
+            return True
+        return real_samefile(p1, p2)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(patcher_mod.os.path, "samefile", mock_hardlink)
+    hl_errors: list[PatchFailure] = []
+    assert apply_patch_text("MOVE: Foo.py -> alias.py\n", tmp_path, out_errors=hl_errors) == 1
+    assert hl_errors[0].is_security is False
+    assert "один и тот же файл" in hl_errors[0].reason
+
+
+def test_apply_move_two_step_case_rename_with_samefile_mock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    src = tmp_path / "Foo.py"
+    src.write_text("x = 1\n", encoding="utf-8")
+    real_samefile = patcher_mod.os.path.samefile
+
+    def mock_samefile(p1: object, p2: object) -> bool:
+        n1, n2 = Path(p1).name, Path(p2).name  # type: ignore[arg-type]
+        if {n1, n2} == {"Foo.py", "foo.py"}:
+            return True
+        return real_samefile(p1, p2)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(patcher_mod.os.path, "samefile", mock_samefile)
+    payload = "MOVE: Foo.py -> Foo.tmp\nMOVE: Foo.tmp -> foo.py\n"
+    assert apply_patch_text(payload, tmp_path) == 0
+    assert not (tmp_path / "Foo.tmp").exists()
+    assert (tmp_path / "foo.py").read_text(encoding="utf-8") == "x = 1\n"
+
+
+def test_apply_move_sha_drift_atomicity_and_dry_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    a = tmp_path / "a.py"
+    b = tmp_path / "b.py"
+    a.write_text("a = 1\n", encoding="utf-8")
+    b.write_text("b = 1\n", encoding="utf-8")
+    a_sha = norm_sha8("a = 1\n")
+
+    # SHA drift aborts atomically
+    drift_errors: list[PatchFailure] = []
+    drift_payload = (
+        "MOVE: b.py -> b2.py\n"
+        "MOVE: a.py -> a2.py [sha:deadbeef]\n"
+    )
+    assert apply_patch_text(drift_payload, tmp_path, out_errors=drift_errors) == 1
+    assert a.exists() and b.exists()
+    assert not (tmp_path / "a2.py").exists()
+    assert not (tmp_path / "b2.py").exists()
+    assert drift_errors[0].is_security is False
+    assert drift_errors[0].actual_sha == a_sha
+
+    # dry_run validates without touching disk
+    assert (
+        apply_patch_text(f"MOVE: a.py -> a2.py [sha:{a_sha}]\n", tmp_path, dry_run=True) == 0
+    )
+    assert a.exists() and not (tmp_path / "a2.py").exists()
+    assert "Dry-run OK [MOVE]: a.py -> a2.py" in capsys.readouterr().out
+
+    # --ignore-sha bypasses drift
+    assert (
+        apply_patch_text("MOVE: a.py -> a2.py [sha:deadbeef]\n", tmp_path, ignore_sha=True) == 0
+    )
+    assert not a.exists() and (tmp_path / "a2.py").read_text(encoding="utf-8") == "a = 1\n"
+
+
+def test_apply_move_security_rejections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+
+    (repo / ".ai" / "undo" / "s1").mkdir(parents=True)
+    (repo / ".ai" / "current-task.md").write_text("task", encoding="utf-8")
+    (repo / "a.py").write_text("a = 1\n", encoding="utf-8")
+    (repo / "big.txt").write_text("0123456789" * 4, encoding="utf-8")
+    (repo / "subdir").mkdir()
+    link = repo / "link.py"
+    _try_symlink(link, outside)
+    monkeypatch.setattr(patcher_mod, "MAX_PATCH_FILE_BYTES", 16)
+
+    cases = [
+        "MOVE: .ai/current-task.md -> out.md\n",
+        "MOVE: a.py -> .AI/copy.py\n",
+        "MOVE: a.py -> .ai/undo/s1/x.py\n",
+        "MOVE: a.py -> ../escape.py\n",
+        "MOVE: ../outside.txt -> inside.txt\n",
+        "MOVE: *.py -> b.py\n",
+        "MOVE: a.py -> b?.py\n",
+        "MOVE: subdir -> other\n",
+        "MOVE: link.py -> dest.py\n",
+        "MOVE: big.txt -> small.txt\n",
+    ]
+    for payload in cases:
+        errors: list[PatchFailure] = []
+        assert apply_patch_text(payload, repo, out_errors=errors) == 1
+        assert len(errors) == 1
+        assert errors[0].is_security is True
+        assert errors[0].hint == ""
+        assert errors[0].actual_sha is None
+
+
+def test_apply_move_case_only_nt_in_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(patcher_mod.os, "name", "nt")
+    payload = _write_block("File.py", "x = 1") + "MOVE: File.py -> file.py\n"
+    errors: list[PatchFailure] = []
+    assert apply_patch_text(payload, tmp_path, out_errors=errors) == 1
+    assert errors[0].is_security is False
+    assert "2 шага" in errors[0].reason
+
+
+def test_apply_move_two_step_case_rename_nt_distinct_states_and_unlink_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    src = tmp_path / "Foo.py"
+    src.write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setattr(patcher_mod.os, "name", "nt")
+
+    captured: list[tuple[Path, Path, patcher_mod.FileState, bytes]] = []
+
+    def snap_writer(root: Path, pending: list[object]) -> Path:
+        captured.extend(pending)  # type: ignore[arg-type]
+        return root / ".ai" / "undo" / "s_nt"
+
+    events: list[tuple[str, str]] = []
+    orig_unlink = Path.unlink
+    orig_write_bytes = Path.write_bytes
+
+    def tracked_unlink(self: Path, missing_ok: bool = False) -> None:
+        events.append(("unlink", self.name))
+        orig_unlink(self, missing_ok=missing_ok)
+
+    def tracked_write_bytes(self: Path, data: bytes) -> int:
+        events.append(("write", self.name))
+        return orig_write_bytes(self, data)
+
+    monkeypatch.setattr(Path, "unlink", tracked_unlink)
+    monkeypatch.setattr(Path, "write_bytes", tracked_write_bytes)
+
+    payload = "MOVE: Foo.py -> Foo.tmp\nMOVE: Foo.tmp -> foo.py\n"
+    assert apply_patch_text(payload, tmp_path, snapshot_writer=snap_writer) == 0
+    assert len(captured) == 2
+    by_rel = {rel.as_posix(): (st, data) for _, rel, st, data in captured}
+    assert set(by_rel) == {"Foo.py", "foo.py"}
+    assert by_rel["Foo.py"][0].deleted is True
+    assert by_rel["Foo.py"][0].existed is True
+    assert by_rel["foo.py"][0].deleted is False
+    assert by_rel["foo.py"][0].existed is False
+    assert events == [("unlink", "Foo.py"), ("write", "foo.py")]
+    assert not src.exists()
+    assert (tmp_path / "foo.py").read_text(encoding="utf-8") == "x = 1\n"
+
+    # Active case-collision must still reject restoring old case while new case is active
+    other = tmp_path / "other.py"
+    other.write_text("o = 1\n", encoding="utf-8")
+    col_payload = (
+        "MOVE: foo.py -> foo.tmp\n"
+        "MOVE: foo.tmp -> Foo.py\n"
+        "MOVE: other.py -> foo.py\n"
+    )
+    col_errors: list[PatchFailure] = []
+    assert apply_patch_text(col_payload, tmp_path, out_errors=col_errors) == 1
+    assert col_errors[0].is_security is True
+    assert "уже существует" in col_errors[0].reason
+
+
+def test_apply_delete_file_then_write_or_move_inside_same_named_dir(tmp_path: Path):
+    file_as_dir = tmp_path / "foo"
+    file_as_dir.write_text("old file\n", encoding="utf-8")
+
+    write_payload = "DELETE: foo\n" + _write_block("foo/bar.py", "x = 1")
+    assert apply_patch_text(write_payload, tmp_path) == 0
+    assert (tmp_path / "foo").is_dir()
+    assert (tmp_path / "foo" / "bar.py").read_text(encoding="utf-8") == "x = 1\n"
+
+    # Reset foo back to a regular file and test DELETE: foo + MOVE: baz.py -> foo/bar.py
+    (tmp_path / "foo" / "bar.py").unlink()
+    (tmp_path / "foo").rmdir()
+    file_as_dir.write_text("old file\n", encoding="utf-8")
+    baz = tmp_path / "baz.py"
+    baz.write_text("z = 9\n", encoding="utf-8")
+
+    move_payload = "DELETE: foo\nMOVE: baz.py -> foo/bar.py\n"
+    assert apply_patch_text(move_payload, tmp_path) == 0
+    assert not baz.exists()
+    assert (tmp_path / "foo").is_dir()
+    assert (tmp_path / "foo" / "bar.py").read_text(encoding="utf-8") == "z = 9\n"

@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from ai_kit.commands.apply import apply_patch_text
+from ai_kit.core import undo as undo_mod
 from ai_kit.core.contracts import (
     BLOCK_SEP_MARKER,
     CONTENT_END_MARKER,
@@ -378,3 +379,303 @@ def test_create_snapshot_errors_dir_target_gone_file_and_sha_sync(tmp_path: Path
         tmp_path, {"version": 1, "entries": [_e("already_gone.txt")]}, name="20260101T000000000003Z-00000004"
     )
     assert undo_last_patch(tmp_path, ignore_sha=True) == 0
+
+
+def test_undo_delete_restores_binary_and_nested_empty_dirs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    raw_bin = b"\x00\xff\x80\r\nbinary\x01"
+    rel = Path("nested/dir/file.bin")
+    target = tmp_path / rel
+    st = FileState(
+        content="",
+        orig=None,
+        eol="\n",
+        existed=True,
+        written=True,
+        orig_bytes=raw_bin,
+        deleted=True,
+    )
+    snap = create_undo_snapshot(tmp_path, [(target, rel, st, b"")])
+    manifest = json.loads((snap / UNDO_MANIFEST_NAME).read_text(encoding="utf-8"))
+    assert manifest["version"] == 1
+    assert manifest["entries"] == [
+        {
+            "rel_path": "nested/dir/file.bin",
+            "existed": True,
+            "blob": "blobs/0001.bin",
+            "after_sha8": None,
+            "deleted": True,
+        }
+    ]
+    assert (snap / "blobs/0001.bin").read_bytes() == raw_bin
+    assert not target.parent.exists()
+
+    assert undo_last_patch(tmp_path, dry_run=True) == 0
+    out = capsys.readouterr().out
+    assert "RESTORE" in out and "nested/dir/file.bin" in out
+    assert not target.exists()
+
+    assert undo_last_patch(tmp_path) == 0
+    assert target.read_bytes() == raw_bin
+    assert _list_snapshots(tmp_path) == []
+
+
+def test_undo_delete_drift_when_file_recreated(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    rel = Path("gone.txt")
+    target = tmp_path / rel
+    st = FileState(
+        content="", orig=None, eol="\n", existed=True, written=True, orig_bytes=b"orig\n", deleted=True
+    )
+    create_undo_snapshot(tmp_path, [(target, rel, st, b"")])
+    target.write_bytes(b"recreated\n")
+    assert undo_last_patch(tmp_path) == 1
+    assert capsys.readouterr().err
+    assert target.read_bytes() == b"recreated\n"
+    assert len(_list_snapshots(tmp_path)) == 1
+
+    assert undo_last_patch(tmp_path, ignore_sha=True) == 0
+    assert target.read_bytes() == b"orig\n"
+
+    create_undo_snapshot(tmp_path, [(target, rel, st, b"")])
+    target.write_bytes(b"recreated2\n")
+    assert undo_last_patch(tmp_path, force_write=True) == 0
+    assert target.read_bytes() == b"orig\n"
+
+
+def test_undo_move_and_move_plus_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    old_rel = Path("old/src.txt")
+    new_rel = Path("new/sub/dst.txt")
+    old_path = tmp_path / old_rel
+    new_path = tmp_path / new_rel
+    orig_bytes = b"hello\r\nworld\r\n"
+    new_path.parent.mkdir(parents=True)
+    new_path.write_bytes(orig_bytes)
+    st_old = FileState(
+        content="", orig=None, eol="\r\n", existed=True, written=True, orig_bytes=orig_bytes, deleted=True
+    )
+    st_new = FileState(
+        content="", orig=None, eol="\r\n", existed=False, written=True, orig_bytes=None, out_bytes=orig_bytes
+    )
+    create_undo_snapshot(
+        tmp_path,
+        [(old_path, old_rel, st_old, b""), (new_path, new_rel, st_new, orig_bytes)],
+    )
+    assert undo_last_patch(tmp_path, dry_run=True) == 0
+    out = capsys.readouterr().out
+    assert "RESTORE" in out and "old/src.txt" in out
+    assert "DELETE" in out and "new/sub/dst.txt" in out
+    assert undo_last_patch(tmp_path) == 0
+    assert old_path.read_bytes() == orig_bytes
+    assert not new_path.exists()
+    assert not (tmp_path / "new").exists()
+
+    # MOVE + FILE:
+    a_rel = Path("a.py")
+    b_rel = Path("pkg/b.py")
+    a_path = tmp_path / a_rel
+    b_path = tmp_path / b_rel
+    b_path.parent.mkdir(parents=True)
+    b_path.write_bytes(b"x = 2\n")
+    st_a = FileState(
+        content="x = 1\n", orig="x = 1\n", eol="\n", existed=True, written=True, orig_bytes=b"x = 1\n", deleted=True
+    )
+    st_b = FileState(content="x = 2\n", orig=None, eol="\n", existed=False, written=True, orig_bytes=None)
+    create_undo_snapshot(tmp_path, [(a_path, a_rel, st_a, b""), (b_path, b_rel, st_b, b"x = 2\n")])
+    assert undo_last_patch(tmp_path) == 0
+    assert a_path.read_bytes() == b"x = 1\n"
+    assert not b_path.exists()
+    assert not (tmp_path / "pkg").exists()
+
+
+def test_undo_delete_then_move_overwrite(tmp_path: Path):
+    a_rel = Path("a.txt")
+    b_rel = Path("b.txt")
+    a_path = tmp_path / a_rel
+    b_path = tmp_path / b_rel
+    b_path.write_bytes(b"from a\n")
+    st_a = FileState(
+        content="", orig=None, eol="\n", existed=True, written=True, orig_bytes=b"from a\n", deleted=True
+    )
+    st_b = FileState(
+        content="",
+        orig=None,
+        eol="\n",
+        existed=True,
+        written=True,
+        orig_bytes=b"from b\n",
+        out_bytes=b"from a\n",
+    )
+    create_undo_snapshot(tmp_path, [(a_path, a_rel, st_a, b""), (b_path, b_rel, st_b, b"from a\n")])
+    assert undo_last_patch(tmp_path) == 0
+    assert a_path.read_bytes() == b"from a\n"
+    assert b_path.read_bytes() == b"from b\n"
+
+
+@pytest.mark.parametrize(
+    ("manifest", "blobs"),
+    [
+        (
+            {
+                "version": 1,
+                "entries": [
+                    {
+                        "rel_path": "a.txt",
+                        "existed": True,
+                        "blob": "blobs/0001.bin",
+                        "after_sha8": None,
+                        "deleted": "yes",
+                    }
+                ],
+            },
+            {"blobs/0001.bin": b"old\n"},
+        ),
+        (
+            {
+                "version": 1,
+                "entries": [
+                    {
+                        "rel_path": "a.txt",
+                        "existed": False,
+                        "blob": None,
+                        "after_sha8": None,
+                        "deleted": True,
+                    }
+                ],
+            },
+            {},
+        ),
+        (
+            {
+                "version": 1,
+                "entries": [
+                    {
+                        "rel_path": "a.txt",
+                        "existed": True,
+                        "blob": "blobs/0001.bin",
+                        "after_sha8": "00000000",
+                        "deleted": True,
+                    }
+                ],
+            },
+            {"blobs/0001.bin": b"old\n"},
+        ),
+    ],
+)
+def test_undo_rejects_invalid_deleted_entries(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], manifest: object, blobs: dict[str, bytes]
+):
+    _make_raw_snapshot(tmp_path, manifest, blobs=blobs)
+    assert undo_last_patch(tmp_path, ignore_sha=True) == 1
+    assert capsys.readouterr().err
+
+
+def test_undo_backward_compatible_manifest_without_deleted_key(tmp_path: Path):
+    target = tmp_path / "legacy.txt"
+    after_bytes = b"after\n"
+    target.write_bytes(after_bytes)
+    after_sha8 = hashlib.sha256(after_bytes).hexdigest()[:8]
+    _make_raw_snapshot(
+        tmp_path,
+        {
+            "version": 1,
+            "entries": [
+                {
+                    "rel_path": "legacy.txt",
+                    "existed": True,
+                    "blob": "blobs/0001.bin",
+                    "after_sha8": after_sha8,
+                }
+            ],
+        },
+        blobs={"blobs/0001.bin": b"before\n"},
+    )
+    assert undo_last_patch(tmp_path) == 0
+    assert target.read_bytes() == b"before\n"
+
+
+def test_undo_two_step_case_rename_on_case_insensitive_fs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    old_rel = Path("Foo.py")
+    new_rel = Path("foo.py")
+    old_path = tmp_path / old_rel
+    new_path = tmp_path / new_rel
+    orig_bytes = b"x = 1\n"
+    new_path.write_bytes(orig_bytes)
+
+    st_old = FileState(
+        content="", orig=None, eol="\n", existed=True, written=True, orig_bytes=orig_bytes, deleted=True
+    )
+    st_new = FileState(
+        content="", orig=None, eol="\n", existed=False, written=True, orig_bytes=None, out_bytes=orig_bytes
+    )
+    create_undo_snapshot(
+        tmp_path,
+        [(old_path, old_rel, st_old, b""), (new_path, new_rel, st_new, orig_bytes)],
+    )
+
+    real_samefile = undo_mod.os.path.samefile
+
+    def mock_samefile(p1: object, p2: object) -> bool:
+        n1, n2 = Path(p1).name, Path(p2).name  # type: ignore[arg-type]
+        if {n1, n2} == {"Foo.py", "foo.py"}:
+            return True
+        return real_samefile(p1, p2)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(undo_mod.os.path, "samefile", mock_samefile)
+    monkeypatch.setattr(Path, "exists", lambda self: True if self == old_path and new_path.is_file() else self.is_file() or self.is_dir())
+
+    events: list[tuple[str, str]] = []
+    orig_unlink = Path.unlink
+    orig_write_bytes = Path.write_bytes
+
+    def tracked_unlink(self: Path, missing_ok: bool = False) -> None:
+        events.append(("unlink", self.name))
+        orig_unlink(self, missing_ok=missing_ok)
+
+    def tracked_write_bytes(self: Path, data: bytes) -> int:
+        events.append(("write", self.name))
+        return orig_write_bytes(self, data)
+
+    monkeypatch.setattr(Path, "unlink", tracked_unlink)
+    monkeypatch.setattr(Path, "write_bytes", tracked_write_bytes)
+
+    assert undo_last_patch(tmp_path) == 0
+    assert events == [("unlink", "foo.py"), ("write", "Foo.py")]
+    assert old_path.read_bytes() == orig_bytes
+    assert not new_path.is_file()
+
+    # If new_path was modified after patch, drift check must still reject
+    old_path.unlink()
+    new_path.write_bytes(b"tampered\n")
+    create_undo_snapshot(
+        tmp_path,
+        [(old_path, old_rel, st_old, b""), (new_path, new_rel, st_new, orig_bytes)],
+    )
+    assert undo_last_patch(tmp_path) == 1
+    assert new_path.read_bytes() == b"tampered\n"
+
+
+def test_undo_delete_file_then_write_nested_file(tmp_path: Path):
+    old_rel = Path("foo")
+    new_rel = Path("foo/bar.py")
+    old_path = tmp_path / old_rel
+    new_path = tmp_path / new_rel
+    new_path.parent.mkdir(parents=True)
+    new_path.write_bytes(b"x = 1\n")
+
+    st_old = FileState(
+        content="", orig=None, eol="\n", existed=True, written=True, orig_bytes=b"old file\n", deleted=True
+    )
+    st_new = FileState(
+        content="x = 1\n", orig=None, eol="\n", existed=False, written=True, orig_bytes=None
+    )
+    create_undo_snapshot(
+        tmp_path,
+        [(old_path, old_rel, st_old, b""), (new_path, new_rel, st_new, b"x = 1\n")],
+    )
+
+    assert undo_last_patch(tmp_path) == 0
+    assert old_path.is_file()
+    assert old_path.read_bytes() == b"old file\n"

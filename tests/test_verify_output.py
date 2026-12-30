@@ -19,6 +19,7 @@ from ai_kit.core.verify_output import (
     check_python_syntax,
     collect_snapshot_files,
     collect_snapshot_py_files,
+    collect_snapshot_removed_files,
     compact_verify_error,
     format_search_miss_hint,
     should_skip_verify_for_snapshot,
@@ -311,6 +312,163 @@ def test_should_skip_verify_for_snapshot_allowlist_and_exclusions(tmp_path: Path
     ):
         _write_entries(["README.md", excluded])
         assert not should_skip_verify_for_snapshot(tmp_path, snap), excluded
+
+
+def test_collect_snapshot_removed_files_and_existing_filtering(tmp_path: Path):
+    assert collect_snapshot_removed_files(tmp_path, None) == []
+
+    snap = tmp_path / ".ai" / "undo" / "s_removed"
+    snap.mkdir(parents=True)
+    assert collect_snapshot_removed_files(tmp_path, snap) == []
+
+    manifest = snap / "manifest.json"
+    manifest.write_text("{bad json", encoding="utf-8")
+    assert collect_snapshot_removed_files(tmp_path, snap) == []
+
+    manifest.write_text(json.dumps(["not-a-dict"]), encoding="utf-8")
+    assert collect_snapshot_removed_files(tmp_path, snap) == []
+    assert collect_snapshot_files(tmp_path, snap) == []
+
+    manifest.write_text(json.dumps({"entries": "not-a-list"}), encoding="utf-8")
+    assert collect_snapshot_removed_files(tmp_path, snap) == []
+
+    existing = tmp_path / "README.md"
+    existing.write_text("# readme\n", encoding="utf-8")
+
+    entries = [
+        "not-a-dict",
+        {"rel_path": "README.md", "existed": True, "blob": "blobs/0001.bin"},
+        {"rel_path": "legacy_missing.py", "existed": True, "blob": "blobs/0002.bin"},
+        {"rel_path": "truthy_int.py", "deleted": 1},
+        {"rel_path": "truthy_str.py", "deleted": "true"},
+        {"rel_path": 123, "deleted": True},
+        {"rel_path": "../escape.py", "deleted": True},
+        {"rel_path": ".ai/undo/snap/manifest.json", "deleted": True},
+        {"rel_path": "a.py", "existed": True, "blob": "blobs/0003.bin", "deleted": True},
+        {"rel_path": "docs\\old.md", "existed": True, "blob": "blobs/0004.bin", "deleted": True},
+        {"rel_path": "docs/old.md", "existed": True, "blob": "blobs/0004.bin", "deleted": True},
+    ]
+    manifest.write_text(json.dumps({"version": 1, "entries": entries}), encoding="utf-8")
+
+    assert collect_snapshot_files(tmp_path, snap) == ["README.md"]
+    assert collect_snapshot_removed_files(tmp_path, snap) == ["a.py", "docs/old.md"]
+
+    # Custom manifest name support
+    custom = snap / "custom.json"
+    custom.write_text(
+        json.dumps({"version": 1, "entries": [{"rel_path": "docs/old.md", "deleted": True}]}),
+        encoding="utf-8",
+    )
+    assert collect_snapshot_removed_files(tmp_path, snap, manifest_name="custom.json") == [
+        "docs/old.md"
+    ]
+
+    # Symlinked path must be ignored
+    outside = tmp_path.parent / f"{tmp_path.name}_outside.py"
+    link_path = tmp_path / "linked.py"
+    try:
+        link_path.symlink_to(outside)
+    except OSError:
+        return
+    manifest.write_text(
+        json.dumps({"version": 1, "entries": [{"rel_path": "linked.py", "deleted": True}]}),
+        encoding="utf-8",
+    )
+    assert collect_snapshot_removed_files(tmp_path, snap) == []
+
+
+def test_should_skip_verify_for_snapshot_handles_removed_files(tmp_path: Path):
+    snap = tmp_path / ".ai" / "undo" / "s_skip_removed"
+    snap.mkdir(parents=True)
+    manifest = snap / "manifest.json"
+    (tmp_path / "README.md").write_text("# readme\n", encoding="utf-8")
+
+    # DELETE: a.py + WRITE: README.md -> must NOT skip verify
+    manifest.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "entries": [
+                    {"rel_path": "README.md", "existed": True, "blob": "blobs/0001.bin"},
+                    {"rel_path": "a.py", "existed": True, "blob": "blobs/0002.bin", "deleted": True},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert not should_skip_verify_for_snapshot(tmp_path, snap)
+
+    # DELETE: a.py alone -> must NOT skip verify
+    manifest.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "entries": [
+                    {"rel_path": "a.py", "existed": True, "blob": "blobs/0002.bin", "deleted": True},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert not should_skip_verify_for_snapshot(tmp_path, snap)
+
+    # DELETE: docs/old.md alone -> may skip verify
+    manifest.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "entries": [
+                    {
+                        "rel_path": "docs/old.md",
+                        "existed": True,
+                        "blob": "blobs/0003.bin",
+                        "deleted": True,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert should_skip_verify_for_snapshot(tmp_path, snap)
+
+    # DELETE: docs/old.md + WRITE: README.md -> may skip verify
+    manifest.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "entries": [
+                    {"rel_path": "README.md", "existed": True, "blob": "blobs/0001.bin"},
+                    {
+                        "rel_path": "docs/old.md",
+                        "existed": True,
+                        "blob": "blobs/0003.bin",
+                        "deleted": True,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert should_skip_verify_for_snapshot(tmp_path, snap)
+
+    # DELETE: pyproject.toml -> must NOT skip verify
+    manifest.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "entries": [
+                    {
+                        "rel_path": "pyproject.toml",
+                        "existed": True,
+                        "blob": "blobs/0004.bin",
+                        "deleted": True,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert not should_skip_verify_for_snapshot(tmp_path, snap)
 
 
 def test_check_python_syntax_caret_and_unreadable_file(

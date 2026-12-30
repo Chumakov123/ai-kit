@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from ai_kit.core.toolchains import (
+from ai_kit.core.foundation.toolchains import (
     find_gradle_runner,
     gradle_wrapper_name,
     resolve_venv_bin,

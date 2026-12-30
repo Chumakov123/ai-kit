@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from ai_kit.core import android
+from ai_kit.core.foundation import android
 
 
 @pytest.mark.parametrize(

@@ -115,25 +115,10 @@ def _stdlib_dirs() -> tuple[Path, ...]:
     return tuple(dict.fromkeys(dirs))
 
 
-def _resolve_snapshot_rel(repo_root: Path, entry: object) -> str | None:
-    if not isinstance(entry, dict):
-        return None
-    raw_rel = entry.get("rel_path")
-    if not isinstance(raw_rel, str):
-        return None
-    resolved = safe_resolve_repo_path(repo_root, raw_rel, reject_symlinks=True)
-    if resolved is None:
-        return None
-    target, posix_rel = resolved
-    return posix_rel.as_posix() if target.is_file() else None
-
-
-def collect_snapshot_files(
-    repo_root: Path,
+def _load_manifest_entries(
     undo_snapshot: Path | None,
-    *,
-    manifest_name: str = UNDO_MANIFEST_NAME,
-) -> list[str]:
+    manifest_name: str,
+) -> list[object]:
     if undo_snapshot is None:
         return []
     manifest_path = undo_snapshot / manifest_name
@@ -143,18 +128,64 @@ def collect_snapshot_files(
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return []
-    entries = data.get("entries")
-    if not isinstance(entries, list):
+    if not isinstance(data, dict):
         return []
+    entries = data.get("entries")
+    return entries if isinstance(entries, list) else []
 
+
+def _resolve_snapshot_rel(
+    repo_root: Path,
+    entry: object,
+    *,
+    require_file: bool = True,
+) -> str | None:
+    if not isinstance(entry, dict):
+        return None
+    raw_rel = entry.get("rel_path")
+    if not isinstance(raw_rel, str):
+        return None
+    resolved = safe_resolve_repo_path(repo_root, raw_rel, reject_symlinks=True)
+    if resolved is None:
+        return None
+    target, posix_rel = resolved
+    if require_file and not target.is_file():
+        return None
+    return posix_rel.as_posix()
+
+
+def collect_snapshot_files(
+    repo_root: Path,
+    undo_snapshot: Path | None,
+    *,
+    manifest_name: str = UNDO_MANIFEST_NAME,
+) -> list[str]:
     seen: set[str] = set()
     files: list[str] = []
-    for entry in entries:
+    for entry in _load_manifest_entries(undo_snapshot, manifest_name):
         rel_str = _resolve_snapshot_rel(repo_root, entry)
         if rel_str is not None and rel_str not in seen:
             seen.add(rel_str)
             files.append(rel_str)
     return files
+
+
+def collect_snapshot_removed_files(
+    repo_root: Path,
+    undo_snapshot: Path | None,
+    *,
+    manifest_name: str = UNDO_MANIFEST_NAME,
+) -> list[str]:
+    seen: set[str] = set()
+    removed: list[str] = []
+    for entry in _load_manifest_entries(undo_snapshot, manifest_name):
+        if not isinstance(entry, dict) or entry.get("deleted") is not True:
+            continue
+        rel_str = _resolve_snapshot_rel(repo_root, entry, require_file=False)
+        if rel_str is not None and rel_str not in seen:
+            seen.add(rel_str)
+            removed.append(rel_str)
+    return removed
 
 
 def collect_snapshot_py_files(
@@ -197,9 +228,13 @@ def should_skip_verify_for_snapshot(
     if undo_snapshot is None:
         return False
     files = collect_snapshot_files(repo_root, undo_snapshot, manifest_name=manifest_name)
-    if not files:
+    removed = collect_snapshot_removed_files(
+        repo_root, undo_snapshot, manifest_name=manifest_name
+    )
+    all_files = [*files, *removed]
+    if not all_files:
         return False
-    return all(_is_verify_skip_allowed(rel) for rel in files)
+    return all(_is_verify_skip_allowed(rel) for rel in all_files)
 
 
 def _format_syntax_error(rel_posix: str, exc: SyntaxError) -> str:

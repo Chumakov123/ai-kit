@@ -895,13 +895,22 @@ def _write_plan(tmp_path: Path, body: str) -> None:
     (ai_dir / "current-task.md").write_text(body, encoding="utf-8")
 
 
-def _write_snapshot_manifest(tmp_path: Path, name: str, rel_paths: list[str]) -> Path:
+def _write_snapshot_manifest(
+    tmp_path: Path,
+    name: str,
+    rel_paths: list[str],
+    *,
+    removed_paths: list[str] | None = None,
+) -> Path:
     import json
 
     snap = tmp_path / ".ai" / "undo" / name
     snap.mkdir(parents=True, exist_ok=True)
+    entries = [{"rel_path": rel} for rel in rel_paths]
+    if removed_paths:
+        entries.extend({"rel_path": rel, "deleted": True} for rel in removed_paths)
     (snap / "manifest.json").write_text(
-        json.dumps({"entries": [{"rel_path": rel} for rel in rel_paths]}),
+        json.dumps({"entries": entries}),
         encoding="utf-8",
     )
     return snap
@@ -2053,6 +2062,8 @@ def test_watch_loop_and_gate_forward_verify_two_tier(
 
 
 def test_build_fast_custom_commands_edge_cases(tmp_path: Path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "mod.py").write_text("x = 1\n", encoding="utf-8")
     # Empty test_targets with use_testmon=False escalates cleanly
     cmds, will_pytest, ruff_prefix, reason = watcher_mod._build_fast_custom_commands(
         tmp_path,
@@ -2494,3 +2505,305 @@ def test_custom_verify_two_tier_complexipy_narrowing_and_combined_order(
         use_testmon=True,
     )
     assert [cmd for _, cmd in cmds_empty] == [["pytest", "-q", "--testmon"]]
+
+
+def test_removed_or_moved_py_excluded_from_fast_linters_and_autofix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pytest_bin, ruff_bin = _make_py_project(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_mod.py").write_text("def test_m(): pass\n", encoding="utf-8")
+    snap = _write_snapshot_manifest(
+        tmp_path, "snap_del_filter", ["src/mod.py"], removed_paths=["src/deleted.py"]
+    )
+
+    fast_cmds, will_pytest, _ = watcher_mod._build_fast_verify_commands(
+        tmp_path,
+        ["src/deleted.py", "src/mod.py"],
+        pytest_exe=str(pytest_bin),
+        ruff_exe=str(ruff_bin),
+        use_testmon=False,
+    )
+    assert will_pytest is True
+    assert fast_cmds == [
+        (
+            "pytest -q --tb=short tests/test_mod.py",
+            [str(pytest_bin), "-q", "--tb=short", "tests/test_mod.py"],
+        ),
+        ("ruff check src/mod.py", [str(ruff_bin), "check", "src/mod.py"]),
+    ]
+
+    only_del_cmds, only_del_pytest, _ = watcher_mod._build_fast_verify_commands(
+        tmp_path,
+        ["src/deleted.py"],
+        pytest_exe=str(pytest_bin),
+        ruff_exe=str(ruff_bin),
+        use_testmon=False,
+    )
+    assert only_del_pytest is False
+    assert only_del_cmds == [("ruff check .", [str(ruff_bin), "check", "."])]
+
+    assert watcher_mod._narrow_custom_ruff_check_cmd(
+        "ruff check .", ["src/deleted.py", "src/mod.py"], repo_root=tmp_path
+    ) == (["ruff"], ["ruff", "check", "src/mod.py"], False)
+    assert watcher_mod._narrow_custom_ruff_check_cmd(
+        "ruff check .", ["src/deleted.py"], repo_root=tmp_path
+    ) == (["ruff"], ["ruff", "check", "."], False)
+    assert watcher_mod._narrow_custom_mypy_cmd(
+        tmp_path, "mypy src", ["src/deleted.py", "src/mod.py"]
+    ) == ["mypy", "--follow-imports=silent", "src/mod.py"]
+    assert watcher_mod._narrow_custom_mypy_cmd(tmp_path, "mypy src", ["src/deleted.py"]) is None
+    assert watcher_mod._narrow_custom_complexipy_cmd(
+        tmp_path, "complexipy src", ["src/deleted.py", "src/mod.py"]
+    ) == ["complexipy", "--max-complexity-allowed", "15", "--failed", "src/mod.py"]
+    assert (
+        watcher_mod._narrow_custom_complexipy_cmd(
+            tmp_path, "complexipy src", ["src/deleted.py"]
+        )
+        is None
+    )
+
+    custom_cmds, _, _, reason = watcher_mod._build_fast_custom_commands(
+        tmp_path,
+        ["pytest -q", "ruff check .", "mypy src", "complexipy src"],
+        ["src/deleted.py", "src/mod.py"],
+        use_testmon=False,
+        test_targets=["tests/test_mod.py"],
+    )
+    assert reason == ""
+    assert [cmd for _, cmd in custom_cmds] == [
+        ["pytest", "-q", "tests/test_mod.py"],
+        ["ruff", "check", "src/mod.py"],
+        ["mypy", "--follow-imports=silent", "src/mod.py"],
+        ["complexipy", "--max-complexity-allowed", "15", "--failed", "src/mod.py"],
+    ]
+
+    ran: list[list[str]] = []
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: (
+            ran.append(cmd) or subprocess.CompletedProcess(cmd, returncode=0, stdout="")
+        ),
+    )
+    watcher_mod._maybe_run_ruff_autofix(
+        tmp_path,
+        str(ruff_bin),
+        allow_autofix=True,
+        undo_snapshot=snap,
+        changed_py=["src/deleted.py", "src/mod.py"],
+    )
+    assert ran == [[str(ruff_bin), "check", "--fix", "src/mod.py"]]
+
+    ran.clear()
+    watcher_mod._maybe_run_ruff_autofix(
+        tmp_path,
+        str(ruff_bin),
+        allow_autofix=True,
+        undo_snapshot=snap,
+        changed_py=["src/deleted.py"],
+    )
+    assert ran == []
+
+
+def test_move_and_delete_escalate_to_full_and_never_skip_verify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pytest_bin, ruff_bin = _make_py_project(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "src" / "new_mod.py").write_text("y = 2\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_mod.py").write_text("def test_m(): pass\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_new_mod.py").write_text("def test_n(): pass\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text("# Doc\n", encoding="utf-8")
+    _write_plan(tmp_path, "# Task\n- [ ] Шаг 1\n- [ ] Шаг 2\n")
+
+    ran: list[list[str]] = []
+    recorded: list[dict[str, object]] = []
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        ran.append(cmd)
+        if cmd[-1] == "--help":
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="  --testmon")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        watcher_mod, "record_verify_event", lambda _root, **kw: recorded.append(kw)
+    )
+
+    # 1. Pure DELETE of .py file must NOT skip verify and must escalate to full
+    snap_del_only = _write_snapshot_manifest(
+        tmp_path, "snap_del_only", [], removed_paths=["src/old.py"]
+    )
+    assert not watcher_mod.should_skip_verify_for_snapshot(tmp_path, snap_del_only)
+    rc, is_full, _fb = watcher_mod.run_verify_headless(
+        tmp_path, None, undo_snapshot=snap_del_only
+    )
+    assert (rc, is_full) == (0, True)
+    assert ran == [
+        [str(pytest_bin), "-q", "--tb=short"],
+        [str(ruff_bin), "check", "."],
+    ]
+    assert recorded[-1]["status"] == "ok"
+    assert recorded[-1]["extra"] == {
+        "tier": "tier2",
+        "escalated": True,
+        "escalate_reason": "удалён или перемещён .py-файл",
+    }
+
+    # 2. MOVE of .py escalates to full even with --testmon and paired test (auto & custom)
+    snap_move = _write_snapshot_manifest(
+        tmp_path, "snap_move", ["src/new_mod.py"], removed_paths=["src/old.py"]
+    )
+    assert watcher_mod._should_escalate_full_verify(
+        tmp_path, undo_snapshot=snap_move, use_testmon=True
+    ) == (True, "удалён или перемещён .py-файл")
+    assert watcher_mod._infer_full_verify_gate(
+        tmp_path,
+        ["pytest -q", "ruff check .", "mypy src"],
+        undo_snapshot=snap_move,
+        full_verify=False,
+        verify_two_tier=True,
+    )
+    ran.clear()
+    recorded.clear()
+    rc_m, full_m, _ = watcher_mod.run_verify_headless(
+        tmp_path,
+        ["pytest -q", "ruff check .", "mypy src"],
+        undo_snapshot=snap_move,
+        verify_two_tier=True,
+    )
+    assert (rc_m, full_m) == (0, True)
+    assert recorded[-1]["extra"] == {
+        "tier": "tier2",
+        "escalated": True,
+        "escalate_reason": "удалён или перемещён .py-файл",
+    }
+
+    # 3. Mixed patch (FILE mod.py + DELETE old.py) escalates to full even with testmon=True
+    snap_mixed = _write_snapshot_manifest(
+        tmp_path, "snap_mixed", ["src/mod.py"], removed_paths=["src/old.py"]
+    )
+    ran.clear()
+    recorded.clear()
+    rc_mix, full_mix, _ = watcher_mod.run_verify_headless(
+        tmp_path, None, undo_snapshot=snap_mixed
+    )
+    assert (rc_mix, full_mix) == (0, True)
+    assert ran == [
+        [str(ruff_bin), "check", "--fix", "src/mod.py"],
+        [str(pytest_bin), "-q", "--tb=short"],
+        [str(ruff_bin), "check", "."],
+    ]
+    assert recorded[-1]["extra"] == {
+        "tier": "tier2",
+        "escalated": True,
+        "escalate_reason": "удалён или перемещён .py-файл",
+    }
+
+    # 4. Deleting non-allowlisted non-Python file escalates to full
+    snap_sh = _write_snapshot_manifest(
+        tmp_path, "snap_sh", ["src/mod.py"], removed_paths=["src/script.sh"]
+    )
+    rc_sh, full_sh, _ = watcher_mod.run_verify_headless(tmp_path, None, undo_snapshot=snap_sh)
+    assert (rc_sh, full_sh) == (0, True)
+    assert isinstance(recorded[-1]["extra"], dict)
+    assert recorded[-1]["extra"]["tier"] == "tier2"
+    assert recorded[-1]["extra"]["escalated"] is True
+
+    # 5. Deleting allowlisted file + valid .py stays in fast tier1
+    snap_doc = _write_snapshot_manifest(
+        tmp_path, "snap_doc_del", ["src/mod.py"], removed_paths=["README.md"]
+    )
+    rc_doc, full_doc, _ = watcher_mod.run_verify_headless(
+        tmp_path, None, undo_snapshot=snap_doc
+    )
+    assert (rc_doc, full_doc) == (0, False)
+    assert recorded[-1]["extra"] == {"tier": "tier1", "escalated": False}
+
+
+def test_patch_touches_task_file_and_compute_telemetry_for_move_and_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    del_task = "DELETE: .ai/current-task.md\n"
+    del_map = "DELETE: .ai/current-map.md\n"
+    move_to_task = "MOVE: notes.md -> .ai/current-task.md\n"
+    move_from_map = "MOVE: .ai/current-map.md -> docs/old-map.md\n"
+    move_mixed_case = "MOVE: notes.md -> .AI/Current-Task.MD\n"
+    normal_ops = "MOVE: src/a.py -> src/b.py\nDELETE: src/c.py\n"
+
+    assert watcher_mod._patch_touches_task_file(del_task, tmp_path)
+    assert watcher_mod._patch_touches_task_file(del_map, tmp_path)
+    assert watcher_mod._patch_touches_task_file(move_to_task, tmp_path)
+    assert watcher_mod._patch_touches_task_file(move_from_map, tmp_path)
+    assert not watcher_mod._patch_touches_task_file(normal_ops, tmp_path)
+
+    monkeypatch.setattr(watcher_mod, "os", SimpleNamespace(name="posix"))
+    assert not watcher_mod._patch_touches_task_file(move_mixed_case, tmp_path)
+
+    monkeypatch.setattr(watcher_mod, "os", SimpleNamespace(name="nt"))
+    assert watcher_mod._patch_touches_task_file(move_mixed_case, tmp_path)
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        watcher_mod, "load_task_plan", lambda _root: calls.append("load") or None
+    )
+    watcher_mod._maybe_handle_step_done(tmp_path, del_task, watch=True)
+    watcher_mod._maybe_handle_step_done(tmp_path, move_to_task, watch=True)
+    assert calls == []
+
+    # Telemetry for DELETE (with and without snapshot)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+    (tmp_path / "src" / "d.py").write_text("d = 1\n", encoding="utf-8")
+    snap_del = _write_snapshot_manifest(tmp_path, "snap_tel_del", [], removed_paths=["src/a.py"])
+    assert watcher_mod._compute_patch_telemetry(
+        tmp_path, "DELETE: src/a.py\n", rc=0, snap_out=[snap_del], reject_errors=[]
+    ) == (1, 0, 1, {}, False)
+    assert watcher_mod._compute_patch_telemetry(
+        tmp_path, "DELETE: src/a.py\n", rc=0, snap_out=[], reject_errors=[]
+    ) == (1, 0, 1, {}, False)
+
+    # Telemetry for MOVE (with and without snapshot: counts both src and dst)
+    snap_move = _write_snapshot_manifest(
+        tmp_path, "snap_tel_move", ["src/b.py"], removed_paths=["src/a.py"]
+    )
+    assert watcher_mod._compute_patch_telemetry(
+        tmp_path, "MOVE: src/a.py -> src/b.py\n", rc=0, snap_out=[snap_move], reject_errors=[]
+    ) == (1, 0, 2, {}, False)
+    assert watcher_mod._compute_patch_telemetry(
+        tmp_path, "MOVE: src/a.py -> src/b.py\n", rc=0, snap_out=[], reject_errors=[]
+    ) == (1, 0, 2, {}, False)
+
+    # Telemetry for combined MOVE + DELETE + WRITE
+    snap_comb = _write_snapshot_manifest(
+        tmp_path,
+        "snap_tel_comb",
+        ["src/b.py", "src/d.py"],
+        removed_paths=["src/a.py", "src/c.py"],
+    )
+    comb_patch = (
+        "MOVE: src/a.py -> src/b.py\n"
+        "DELETE: src/c.py\n"
+        + _write_block("src/d.py", "d = 1")
+    )
+    assert watcher_mod._compute_patch_telemetry(
+        tmp_path, comb_patch, rc=0, snap_out=[snap_comb], reject_errors=[]
+    ) == (3, 0, 4, {}, False)
+
+    # Telemetry on partial failure and full reject
+    err = [watcher_mod.PatchFailure(idx=2, rel_path="src/x.py", reason="missing", is_security=False)]
+    assert watcher_mod._compute_patch_telemetry(
+        tmp_path,
+        "DELETE: src/a.py\nDELETE: src/x.py\n",
+        rc=1,
+        snap_out=[snap_del],
+        reject_errors=err,
+    ) == (1, 1, 1, {"other": 1}, False)
+    assert watcher_mod._compute_patch_telemetry(
+        tmp_path, "DELETE: src/x.py\n", rc=1, snap_out=[], reject_errors=err
+    ) == (0, 1, 0, {"other": 1}, False)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import secrets
 import shutil
@@ -129,14 +130,15 @@ def _write_snapshot_entries(
             blob_path = snap_dir / UNDO_BLOBS_DIR / f"{idx:04d}.bin"
             blob_path.parent.mkdir(parents=True, exist_ok=True)
             blob_path.write_bytes(st.orig_bytes)
-        entries.append(
-            {
-                "rel_path": rel_posix,
-                "existed": st.existed,
-                "blob": blob_rel,
-                "after_sha8": _sha256_8(out_bytes),
-            }
-        )
+        entry: dict[str, object] = {
+            "rel_path": rel_posix,
+            "existed": st.existed,
+            "blob": blob_rel,
+            "after_sha8": None if st.deleted else _sha256_8(out_bytes),
+        }
+        if st.deleted:
+            entry["deleted"] = True
+        entries.append(entry)
     return entries
 
 
@@ -299,9 +301,95 @@ def _read_snapshot_blob(
         return False, None
 
 
-def _check_target_drift(
-    repo_root_resolved: Path, idx: int, target: Path, posix_rel: PurePosixPath, after_sha8: str
+_EntryHeader = tuple[dict[str, object], Path, PurePosixPath, bool, str | None, bool]
+
+
+def _matches_created_target(
+    target: Path,
+    rel_str: str,
+    rel_lower: str,
+    c_target: Path,
+    c_posix: PurePosixPath,
 ) -> bool:
+    c_str = c_posix.as_posix()
+    c_lower = c_str.lower()
+    if c_str.startswith(rel_str + "/"):
+        return True
+    if os.name == "nt" and (
+        rel_lower == c_lower or c_lower.startswith(rel_lower + "/")
+    ):
+        return True
+    with suppress(OSError):
+        if os.path.samefile(target, c_target):
+            return True
+    with suppress(OSError):
+        for parent in c_target.parents:
+            if len(parent.parts) < len(target.parts):
+                break
+            if os.path.samefile(target, parent):
+                return True
+    return False
+
+
+def _collides_with_created_entry(
+    target: Path,
+    posix_rel: PurePosixPath,
+    created_targets: list[tuple[Path, PurePosixPath]],
+) -> bool:
+    rel_str = posix_rel.as_posix()
+    rel_lower = rel_str.lower()
+    return any(
+        _matches_created_target(target, rel_str, rel_lower, c_target, c_posix)
+        for c_target, c_posix in created_targets
+    )
+
+
+def _has_created_descendant(
+    target: Path,
+    posix_rel: PurePosixPath,
+    created_targets: list[tuple[Path, PurePosixPath]],
+) -> bool:
+    rel_str = posix_rel.as_posix()
+    rel_prefix = rel_str + "/"
+    rel_lower_prefix = rel_str.lower() + "/"
+    for c_target, c_posix in created_targets:
+        c_str = c_posix.as_posix()
+        if c_str.startswith(rel_prefix):
+            return True
+        if os.name == "nt" and c_str.lower().startswith(rel_lower_prefix):
+            return True
+        with suppress(OSError):
+            for parent in c_target.parents:
+                if len(parent.parts) < len(target.parts):
+                    break
+                if os.path.samefile(target, parent):
+                    return True
+    return False
+
+
+def _check_target_drift(
+    repo_root_resolved: Path,
+    idx: int,
+    target: Path,
+    posix_rel: PurePosixPath,
+    after_sha8: str | None,
+    *,
+    deleted: bool = False,
+    created_targets: list[tuple[Path, PurePosixPath]] | None = None,
+) -> bool:
+    if deleted:
+        if target.exists():
+            if created_targets and _collides_with_created_entry(
+                target, posix_rel, created_targets
+            ):
+                return True
+            print(
+                f"❌ [{idx}] Откат отклонён: удалённый файл {posix_rel} снова существует на диске "
+                "(обход: --ignore-sha или --force-write).",
+                file=sys.stderr,
+            )
+            return False
+        return True
     if not target.exists():
         print(
             f"❌ [{idx}] Откат отклонён: файл {posix_rel} отсутствует после патча "
@@ -331,7 +419,7 @@ def _validate_entry_header(
     idx: int,
     entry: object,
     seen_paths: set[PurePosixPath],
-) -> tuple[dict[str, object], Path, PurePosixPath, bool, str] | None:
+) -> tuple[dict[str, object], Path, PurePosixPath, bool, str | None, bool] | None:
     if not isinstance(entry, dict):
         print(f"❌ [{idx}] Некорректная запись в manifest.json ({snap_name}).", file=sys.stderr)
         return None
@@ -352,11 +440,33 @@ def _validate_entry_header(
     if not isinstance(existed, bool):
         print(f"❌ [{idx}] Некорректное поле existed в {snap_name}: {posix_rel}", file=sys.stderr)
         return None
-    raw_sha = entry.get("after_sha8")
-    if not isinstance(raw_sha, str) or not SHA8_RE.fullmatch(raw_sha):
-        print(f"❌ [{idx}] Некорректное поле after_sha8 в {snap_name}: {posix_rel}", file=sys.stderr)
+    deleted = entry.get("deleted", False)
+    if not isinstance(deleted, bool):
+        print(f"❌ [{idx}] Некорректное поле deleted в {snap_name}: {posix_rel}", file=sys.stderr)
         return None
-    return entry, target, posix_rel, existed, raw_sha.lower()
+    raw_sha = entry.get("after_sha8")
+    if deleted:
+        if not existed:
+            print(
+                f"❌ [{idx}] Некорректное сочетание existed=False и deleted=True в "
+                f"{snap_name}: {posix_rel}",
+                file=sys.stderr,
+            )
+            return None
+        if raw_sha is not None:
+            print(
+                f"❌ [{idx}] Для удалённого файла ожидалось after_sha8=null в "
+                f"{snap_name}: {posix_rel}",
+                file=sys.stderr,
+            )
+            return None
+        after_sha8: str | None = None
+    else:
+        if not isinstance(raw_sha, str) or not SHA8_RE.fullmatch(raw_sha):
+            print(f"❌ [{idx}] Некорректное поле after_sha8 в {snap_name}: {posix_rel}", file=sys.stderr)
+            return None
+        after_sha8 = raw_sha.lower()
+    return entry, target, posix_rel, existed, after_sha8, deleted
 
 
 def _parse_manifest_entry(
@@ -364,15 +474,12 @@ def _parse_manifest_entry(
     snap_dir_resolved: Path,
     snap_name: str,
     idx: int,
-    entry: object,
-    seen_paths: set[PurePosixPath],
+    header: _EntryHeader,
     *,
+    created_targets: list[tuple[Path, PurePosixPath]],
     skip_sha: bool,
 ) -> UndoPlanItem | None:
-    header = _validate_entry_header(repo_root_resolved, snap_name, idx, entry, seen_paths)
-    if header is None:
-        return None
-    entry_dict, target, posix_rel, existed, after_sha8 = header
+    entry_dict, target, posix_rel, existed, after_sha8, deleted = header
     blob_raw = entry_dict.get("blob")
     orig_bytes: bytes | None = None
     if existed:
@@ -383,9 +490,21 @@ def _parse_manifest_entry(
         print(f"❌ [{idx}] Некорректный blob для созданного файла в {snap_name}: {posix_rel}", file=sys.stderr)
         return None
     if target.exists() and target.is_dir():
-        print(f"❌ [{idx}] Целевой путь является директорией: {posix_rel}", file=sys.stderr)
-        return None
-    if not skip_sha and not _check_target_drift(repo_root_resolved, idx, target, posix_rel, after_sha8):
+        has_descendant = existed and _has_created_descendant(
+            target, posix_rel, created_targets
+        )
+        if not has_descendant:
+            print(f"❌ [{idx}] Целевой путь является директорией: {posix_rel}", file=sys.stderr)
+            return None
+    if not skip_sha and not _check_target_drift(
+        repo_root_resolved,
+        idx,
+        target,
+        posix_rel,
+        after_sha8,
+        deleted=deleted,
+        created_targets=created_targets,
+    ):
         return None
     return target, posix_rel, existed, orig_bytes
 
@@ -399,10 +518,27 @@ def _build_undo_plan(
     skip_sha: bool,
 ) -> list[UndoPlanItem] | None:
     seen_paths: set[PurePosixPath] = set()
-    plan: list[UndoPlanItem] = []
+    headers: list[tuple[int, _EntryHeader]] = []
     for idx, entry in enumerate(entries, 1):
+        header = _validate_entry_header(repo_root_resolved, snap_name, idx, entry, seen_paths)
+        if header is None:
+            return None
+        headers.append((idx, header))
+    created_targets = [
+        (target, posix_rel)
+        for _, (_, target, posix_rel, existed, _, _) in headers
+        if not existed
+    ]
+    plan: list[UndoPlanItem] = []
+    for idx, parsed_header in headers:
         item = _parse_manifest_entry(
-            repo_root_resolved, snap_dir_resolved, snap_name, idx, entry, seen_paths, skip_sha=skip_sha
+            repo_root_resolved,
+            snap_dir_resolved,
+            snap_name,
+            idx,
+            parsed_header,
+            created_targets=created_targets,
+            skip_sha=skip_sha,
         )
         if item is None:
             return None
@@ -411,20 +547,21 @@ def _build_undo_plan(
 
 
 def _apply_undo_plan(plan: list[UndoPlanItem], repo_root_resolved: Path) -> None:
-    for target, posix_rel, existed, orig_bytes in plan:
-        if existed:
-            if orig_bytes is None:
-                raise UndoMissingBytesError(posix_rel.as_posix())
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(orig_bytes)
-            print(f"   🔄 восстановлен {posix_rel}")
+    deletes = [item for item in plan if not item[2]]
+    restores = [item for item in plan if item[2]]
+    for target, posix_rel, _, _ in deletes:
+        if target.exists():
+            target.unlink()
+            print(f"   🗑️  удалён {posix_rel}")
         else:
-            if target.exists():
-                target.unlink()
-                print(f"   🗑️  удалён {posix_rel}")
-            else:
-                print(f"   ℹ️  уже отсутствует {posix_rel}")
-            _remove_empty_parents(target.parent, repo_root_resolved)
+            print(f"   ℹ️  уже отсутствует {posix_rel}")
+        _remove_empty_parents(target.parent, repo_root_resolved)
+    for target, posix_rel, _, orig_bytes in restores:
+        if orig_bytes is None:
+            raise UndoMissingBytesError(posix_rel.as_posix())
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(orig_bytes)
+        print(f"   🔄 восстановлен {posix_rel}")
 
 
 def _print_undo_dry_run(plan: list[UndoPlanItem], snap_name: str) -> int:

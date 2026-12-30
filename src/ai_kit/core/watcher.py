@@ -31,7 +31,7 @@ from ai_kit.core.contracts import (
 )
 from ai_kit.core.ctx_builder import collect_paired_tests
 from ai_kit.core.git_repo import safe_resolve_repo_path
-from ai_kit.core.patcher import PatchFailure, apply_patch_text, parse_patch_ops
+from ai_kit.core.patcher import PatchFailure, PatchOp, apply_patch_text, parse_patch_ops
 from ai_kit.core.request import execute_request_text, parse_request_ops
 from ai_kit.core.task_plan import (
     MAP_FILE_REL,
@@ -53,6 +53,7 @@ from ai_kit.core.verify_output import (
     _is_verify_skip_allowed,
     check_python_syntax,
     collect_snapshot_files,
+    collect_snapshot_removed_files,
     compact_verify_error,
     should_skip_verify_for_snapshot,
     write_last_test_log,
@@ -625,9 +626,21 @@ def _is_final_or_missing_plan(repo_root: Path) -> tuple[bool, str]:
 
 def _has_non_py_code_file(files: list[str]) -> bool:
     return any(
-        PurePosixPath(rel).suffix.casefold() != ".py" and not _is_verify_skip_allowed(rel)
+        PurePosixPath(rel.replace("\\", "/")).suffix.casefold() != ".py"
+        and not _is_verify_skip_allowed(rel)
         for rel in files
     )
+
+
+def _escalate_reason_for_removed_files(removed_files: list[str]) -> str:
+    if any(
+        PurePosixPath(rel.replace("\\", "/")).suffix.casefold() == ".py"
+        for rel in removed_files
+    ):
+        return "удалён или перемещён .py-файл"
+    if _has_non_py_code_file(removed_files):
+        return "удалён не-Python файл"
+    return ""
 
 
 def _escalate_reason_for_files(
@@ -670,6 +683,11 @@ def _should_escalate_full_verify(
     final_or_missing, plan_reason = _is_final_or_missing_plan(repo_root)
     if final_or_missing:
         return True, plan_reason
+    removed_reason = _escalate_reason_for_removed_files(
+        collect_snapshot_removed_files(repo_root, undo_snapshot)
+    )
+    if removed_reason:
+        return True, removed_reason
     files = (
         collect_snapshot_files(repo_root, undo_snapshot)
         if changed_files is None
@@ -710,6 +728,7 @@ def _build_fast_verify_commands(
     use_testmon: bool | None = None,
     test_targets: list[str] | None = None,
 ) -> tuple[list[tuple[str, list[str]]], bool, str | None]:
+    existing_py = _resolve_existing_changed_py(repo_root.resolve(), changed_py)
     resolved_pytest = resolve_venv_bin(repo_root, "pytest") if pytest_exe is None else pytest_exe
     resolved_ruff = resolve_venv_bin(repo_root, "ruff") if ruff_exe is None else ruff_exe
     commands: list[tuple[str, list[str]]] = []
@@ -723,7 +742,7 @@ def _build_fast_verify_commands(
         pytest_entry = _build_fast_pytest_command(
             repo_root,
             resolved_pytest,
-            changed_py,
+            existing_py,
             use_testmon=testmon,
             test_targets=test_targets,
         )
@@ -731,7 +750,7 @@ def _build_fast_verify_commands(
             commands.append(pytest_entry)
             will_run_pytest = True
     if resolved_ruff:
-        ruff_targets = changed_py or ["."]
+        ruff_targets = existing_py or ["."]
         commands.append(
             (f"ruff check {' '.join(ruff_targets)}", [resolved_ruff, "check", *ruff_targets])
         )
@@ -1090,7 +1109,10 @@ def _extract_ruff_check_flags(tool_args: list[str]) -> tuple[list[str] | None, b
 
 
 def _narrow_custom_ruff_check_cmd(
-    cmd_str: str, changed_py: list[str]
+    cmd_str: str,
+    changed_py: Sequence[str],
+    *,
+    repo_root: Path | None = None,
 ) -> tuple[list[str], list[str], bool] | None:
     tokens = _split_simple_cmd_tokens(cmd_str)
     if tokens is None:
@@ -1101,7 +1123,12 @@ def _narrow_custom_ruff_check_cmd(
     safe_flags, has_no_fix = _extract_ruff_check_flags(tool_args)
     if safe_flags is None:
         return None
-    ruff_targets = changed_py or ["."]
+    effective_py = (
+        _resolve_existing_changed_py(repo_root.resolve(), changed_py)
+        if repo_root is not None
+        else list(changed_py)
+    )
+    ruff_targets = effective_py or ["."]
     return prefix, [*prefix, "check", *safe_flags, *ruff_targets], has_no_fix
 
 
@@ -1391,7 +1418,7 @@ def _assemble_fast_custom_commands(
             cmd = [*prefix, *safe_flags, *pytest_extra]
             commands.append((_format_cmd_label(cmd), cmd))
             continue
-        ruff_entry = _narrow_custom_ruff_check_cmd(cmd_str, changed_py)
+        ruff_entry = _narrow_custom_ruff_check_cmd(cmd_str, changed_py, repo_root=repo_root)
         if ruff_entry is not None:
             ruff_prefix, ruff_cmd, has_no_fix = ruff_entry
             commands.append((_format_cmd_label(ruff_cmd), ruff_cmd))
@@ -1765,7 +1792,11 @@ def _maybe_run_ruff_autofix(
     cmd_prefix = list(ruff_prefix) if ruff_prefix else ([ruff_exe] if ruff_exe else [])
     if not cmd_prefix or not allow_autofix:
         return
-    fix_targets = changed_py if undo_snapshot is not None else ["."]
+    fix_targets = (
+        _resolve_existing_changed_py(repo_root.resolve(), changed_py)
+        if undo_snapshot is not None
+        else ["."]
+    )
     if not fix_targets:
         return
     print(f"🔧 Автоисправление: ruff check --fix {' '.join(fix_targets)}")
@@ -2390,6 +2421,17 @@ def _handle_request(
     return 0, ""
 
 
+def _iter_patch_op_paths(op: PatchOp) -> tuple[str, ...]:
+    if op.op_type == "ERROR":
+        return ()
+    paths: list[str] = []
+    if op.rel_path:
+        paths.append(op.rel_path)
+    if op.op_type == "MOVE" and op.dst_path:
+        paths.append(op.dst_path)
+    return tuple(paths)
+
+
 def _patch_touches_task_file(patch_text: str, repo_root: Path) -> bool:
     repo_root_resolved = repo_root.resolve()
     is_nt = os.name == "nt"
@@ -2397,14 +2439,17 @@ def _patch_touches_task_file(patch_text: str, repo_root: Path) -> bool:
         rel.casefold() if is_nt else rel for rel in (TASK_FILE_REL, MAP_FILE_REL)
     )
     for op in parse_patch_ops(patch_text):
-        if op.op_type not in ("PATCH", "WRITE") or not op.rel_path:
+        if op.op_type not in ("PATCH", "WRITE", "MOVE", "DELETE"):
             continue
-        resolved = safe_resolve_repo_path(repo_root_resolved, op.rel_path, reject_symlinks=True)
-        if resolved is None:
-            continue
-        rel_posix = resolved[1].as_posix()
-        if (rel_posix.casefold() if is_nt else rel_posix) in target_rels:
-            return True
+        for raw_path in _iter_patch_op_paths(op):
+            resolved = safe_resolve_repo_path(
+                repo_root_resolved, raw_path, reject_symlinks=True
+            )
+            if resolved is None:
+                continue
+            rel_posix = resolved[1].as_posix()
+            if (rel_posix.casefold() if is_nt else rel_posix) in target_rels:
+                return True
     return False
 
 
@@ -2653,13 +2698,20 @@ def _compute_patch_telemetry(
     failure_kinds, is_security = _summarize_patch_failures(reject_errors)
     ops = parse_patch_ops(patch_text)
     failed = len(reject_errors) if reject_errors else (1 if rc != 0 else 0)
+    touched_snap: set[str] = set()
+    if snap_out:
+        touched_snap = set(collect_snapshot_files(repo_root, snap_out[0])) | set(
+            collect_snapshot_removed_files(repo_root, snap_out[0])
+        )
     if rc == 0:
         applied = len(ops) if ops else 1
-        snap_files = collect_snapshot_files(repo_root, snap_out[0]) if snap_out else []
-        files = len(snap_files) if snap_files else len({op.rel_path for op in ops if op.rel_path})
+        if touched_snap:
+            files = len(touched_snap)
+        else:
+            files = len({path for op in ops for path in _iter_patch_op_paths(op)})
     elif snap_out:
         applied = max(0, len(ops) - failed)
-        files = len(collect_snapshot_files(repo_root, snap_out[0]))
+        files = len(touched_snap)
     else:
         applied = 0
         files = 0

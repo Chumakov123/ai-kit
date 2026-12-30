@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 
 from ai_kit.commands.ctx import MAP_WRITE_EXAMPLE, builtin_prompt
-from ai_kit.core.contracts import (
+from ai_kit.core.foundation.contracts import (
     PATCH_BLOCK_INSTRUCTIONS,
     PROMPT_OUTPUT_MARKER,
     PROTOCOL_REQUEST_INSTRUCTIONS,
