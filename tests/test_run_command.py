@@ -10,7 +10,6 @@ import pytest
 
 from ai_kit.commands import apply as apply_mod
 from ai_kit.commands import run as run_mod
-from ai_kit.core import secrets as secrets_mod
 from ai_kit.core.config import AiKitConfig, RunConfig
 from ai_kit.core.contracts import (
     BLOCK_SEP_MARKER,
@@ -22,6 +21,7 @@ from ai_kit.core.contracts import (
     SEARCH_END_MARKER,
     SEARCH_START_MARKER,
 )
+from ai_kit.core.foundation import secrets as secrets_mod
 from ai_kit.core.llm_client import ChatMessage, LlmClientError, LlmTurnResult, LlmUsage
 from ai_kit.core.task_plan import TASK_FILE_REL, load_task_plan
 from ai_kit.core.telemetry import (
@@ -1593,7 +1593,7 @@ def test_run_abort_diagnostics_git_status_cap_last_test_log_and_missing_git(
     def missing_git(*_a: object, **_k: object) -> subprocess.CompletedProcess[str]:
         raise FileNotFoundError("git not found")
 
-    monkeypatch.setattr(sys.modules["ai_kit.core.git_repo"].subprocess, "run", missing_git)
+    monkeypatch.setattr(sys.modules["ai_kit.core.foundation.git_repo"].subprocess, "run", missing_git)
 
     def boom_llm(*_a: object, **_k: object) -> LlmTurnResult:
         raise LlmClientError("network down")

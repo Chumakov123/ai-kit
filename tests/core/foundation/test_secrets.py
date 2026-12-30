@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from ai_kit.core import secrets
+from ai_kit.core.foundation import secrets
 
 
 def _aws_key(suffix: str = "0123456789ABCDEF") -> str:

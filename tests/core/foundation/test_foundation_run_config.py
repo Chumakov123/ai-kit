@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from ai_kit.core import config
+from ai_kit.core.foundation import config
 
 
 def _write_toml(path: Path, text: str) -> Path:

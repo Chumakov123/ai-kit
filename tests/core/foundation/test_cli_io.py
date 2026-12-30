@@ -6,7 +6,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from ai_kit.core import cli_io
+from ai_kit.core.foundation import cli_io
 
 
 def test_estimate_tokens() -> None:

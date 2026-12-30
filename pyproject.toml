@@ -55,6 +55,16 @@ strict_equality = true
 root_package = "ai_kit"
 
 [[tool.importlinter.contracts]]
+name = "Core foundation must not import commands or other core modules"
+type = "forbidden"
+source_modules = ["ai_kit.core.foundation"]
+forbidden_modules = [
+    "ai_kit.commands",
+    "ai_kit.core.*",
+]
+as_packages = true
+
+[[tool.importlinter.contracts]]
 name = "Core must not import commands"
 type = "forbidden"
 source_modules = ["ai_kit.core"]

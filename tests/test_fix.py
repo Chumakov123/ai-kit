@@ -110,7 +110,7 @@ def test_fix_main_python_stdout_and_secret_blocking(tmp_path: Path, monkeypatch,
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("ai_kit.commands.fix.shutil.which", lambda _name: None)
     monkeypatch.setattr("ai_kit.core.packer.shutil.which", lambda _name: None)
-    monkeypatch.setattr("ai_kit.core.secrets.shutil.which", lambda _name: None)
+    monkeypatch.setattr("ai_kit.core.foundation.secrets.shutil.which", lambda _name: None)
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
 
     assert main(["--stdout", str(crash_log)]) == 0
@@ -167,7 +167,7 @@ def test_fix_logcat_stdin_clipboard_fallback_and_not_found(tmp_path: Path, monke
     )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("ai_kit.core.packer.shutil.which", lambda _name: None)
-    monkeypatch.setattr("ai_kit.core.secrets.shutil.which", lambda _name: None)
+    monkeypatch.setattr("ai_kit.core.foundation.secrets.shutil.which", lambda _name: None)
 
     # --logcat failure
     monkeypatch.setattr("ai_kit.commands.fix.read_adb_logcat", lambda _serial="": None)
@@ -213,7 +213,7 @@ def test_fix_warns_on_obfuscated_and_missing_project_files(tmp_path: Path, monke
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("ai_kit.core.secrets.shutil.which", lambda _name: None)
+    monkeypatch.setattr("ai_kit.core.foundation.secrets.shutil.which", lambda _name: None)
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
 
     assert main(["--stdout", str(crash_log)]) == 0

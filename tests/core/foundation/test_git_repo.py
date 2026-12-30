@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from ai_kit.core import git_repo
+from ai_kit.core.foundation import git_repo
 
 
 def test_run_git_returns_stripped_stdout_on_success(monkeypatch, tmp_path: Path) -> None:

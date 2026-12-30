@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from ai_kit.core import clipboard
+from ai_kit.core.foundation import clipboard
 
 
 def _which_only(*available: str) -> Callable[[str], str | None]:

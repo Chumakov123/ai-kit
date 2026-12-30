@@ -63,7 +63,7 @@ def test_python_target_resolution_ast_deps_and_stdout(tmp_path: Path, monkeypatc
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("ai_kit.core.packer.shutil.which", lambda _name: None)
-    monkeypatch.setattr("ai_kit.core.secrets.shutil.which", lambda _name: None)
+    monkeypatch.setattr("ai_kit.core.foundation.secrets.shutil.which", lambda _name: None)
     assert main(["--stdout", "service"]) == 0
     out = capsys.readouterr().out
     assert "senior Python developer" in out
@@ -132,7 +132,7 @@ def test_test_main_blocks_secrets(tmp_path: Path, monkeypatch):
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("ai_kit.core.packer.shutil.which", lambda _name: None)
-    monkeypatch.setattr("ai_kit.core.secrets.shutil.which", lambda _name: None)
+    monkeypatch.setattr("ai_kit.core.foundation.secrets.shutil.which", lambda _name: None)
 
     assert main(["--stdout", "mod.py"]) == 2
     assert main(["--stdout", "--allow-secrets", "mod.py"]) == 0
@@ -170,7 +170,7 @@ def test_dry_list_existing_and_new_and_kotlin_prompt(tmp_path: Path, monkeypatch
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("ai_kit.core.packer.shutil.which", lambda _name: None)
-    monkeypatch.setattr("ai_kit.core.secrets.shutil.which", lambda _name: None)
+    monkeypatch.setattr("ai_kit.core.foundation.secrets.shutil.which", lambda _name: None)
 
     assert main(["--dry-list", "src/pkg/svc.py"]) == 0
     out_new = capsys.readouterr().out
@@ -205,7 +205,7 @@ def test_task_focus_diff_no_prompt_and_clipboard_hint(tmp_path: Path, monkeypatc
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("ai_kit.core.packer.shutil.which", lambda _name: None)
-    monkeypatch.setattr("ai_kit.core.secrets.shutil.which", lambda _name: None)
+    monkeypatch.setattr("ai_kit.core.foundation.secrets.shutil.which", lambda _name: None)
 
     assert main(["--stdout", "-f", "edge cases", "mod.py"]) == 0
     out = capsys.readouterr().out
@@ -240,7 +240,7 @@ def test_pick_changed_target_and_missing_target(tmp_path: Path, monkeypatch, cap
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("ai_kit.core.packer.shutil.which", lambda _name: None)
-    monkeypatch.setattr("ai_kit.core.secrets.shutil.which", lambda _name: None)
+    monkeypatch.setattr("ai_kit.core.foundation.secrets.shutil.which", lambda _name: None)
     monkeypatch.setattr("sys.stdin.isatty", lambda: False)
 
     # No changed files, non-tty -> exit 1

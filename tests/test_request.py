@@ -155,6 +155,7 @@ def test_execute_request_read_sig_glob_grep(tmp_path: Path, monkeypatch) -> None
     (repo / "tests" / "test_demo.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
     _commit_all(repo)
 
+    monkeypatch.setattr("ai_kit.core.foundation.secrets.shutil.which", lambda _name: None)
     monkeypatch.setattr("ai_kit.core.request.check_secrets", lambda _t, allow_secrets=False: True)
 
     req = textwrap.dedent("""\
@@ -310,7 +311,7 @@ def test_execute_request_char_limit_out_of_range_grep_and_allow_secrets(
     assert "1: unique_untracked_marker = 42" in resp
     assert "Rejected: unsafe path." in resp
 
-    monkeypatch.setattr("ai_kit.core.secrets.shutil.which", lambda _name: None)
+    monkeypatch.setattr("ai_kit.core.foundation.secrets.shutil.which", lambda _name: None)
     secret_req = "<<<<<<< REQUEST\nREAD: secret.py\n>>>>>>> END\n"
     rc_blocked, _ = execute_request_text(secret_req, repo, allow_secrets=False)
     assert rc_blocked == 2
@@ -431,7 +432,7 @@ def test_execute_request_grep_context_filters_ignore_secrets_and_symlinks(
     (repo / ".env").write_text("needle_token=hidden\n", encoding="utf-8")
     _commit_all(repo)
 
-    monkeypatch.setattr("ai_kit.core.secrets.shutil.which", lambda _name: None)
+    monkeypatch.setattr("ai_kit.core.foundation.secrets.shutil.which", lambda _name: None)
     req = "<<<<<<< REQUEST\nGREP: needle_token\n>>>>>>> END\n"
     rc_blocked, resp_blocked = execute_request_text(req, repo, allow_secrets=False)
     assert rc_blocked == 2

@@ -742,3 +742,26 @@ def extract_step_paths(
     existing_names = {PurePosixPath(p).name for p in ctx.existing}
     missing = tuple(p for p in ctx.missing if "/" in p or p not in existing_names)
     return StepPaths(existing=tuple(ctx.existing), missing=missing)
+
+
+def read_current_task(
+    repo_root: Path,
+    *,
+    max_lines: int | None = None,
+    errors: str = "ignore",
+    include_completed: bool = False,
+) -> str:
+    task_file = repo_root / ".ai" / "current-task.md"
+    if not task_file.is_file():
+        return ""
+    try:
+        text = task_file.read_text(encoding="utf-8", errors=errors)
+    except OSError:
+        return ""
+    if not text.lstrip(_UTF8_BOM).strip():
+        return ""
+    if not include_completed and parse_task_plan(text).is_completed:
+        return ""
+    if max_lines is not None:
+        text = "\n".join(text.splitlines()[:max_lines])
+    return text.strip()
