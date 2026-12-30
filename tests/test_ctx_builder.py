@@ -142,6 +142,69 @@ def test_find_and_collect_paired_tests(tmp_path: Path) -> None:
     ]
 
 
+def test_find_paired_tests_strict_python_mirror_priority_and_safety(tmp_path: Path) -> None:
+    src_mod = tmp_path / "src" / "ai_kit" / "core" / "watcher.py"
+    src_mod.parent.mkdir(parents=True)
+    src_mod.write_text("x = 1\n", encoding="utf-8")
+    alpha = tmp_path / "src" / "alpha.py"
+    alpha.write_text("a = 1\n", encoding="utf-8")
+    flat_alpha = tmp_path / "tests" / "test_alpha.py"
+    flat_alpha.parent.mkdir(parents=True)
+    flat_alpha.write_text("def test_a(): pass\n", encoding="utf-8")
+
+    # Unrelated subpackage test must never match.
+    other_test = tmp_path / "tests" / "other" / "test_watcher.py"
+    other_test.parent.mkdir(parents=True)
+    other_test.write_text("def test_other(): pass\n", encoding="utf-8")
+    rel_src = "src/ai_kit/core/watcher.py"
+    assert find_paired_tests(tmp_path, rel_src) == []
+
+    # Priority order: full mirror -> shortened mirror -> flat.
+    flat_rel = "tests/test_watcher.py"
+    mid_rel = "tests/core/test_watcher.py"
+    deep_rel = "tests/ai_kit/core/test_watcher.py"
+    for rel in (flat_rel, mid_rel, deep_rel):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("def test_w(): pass\n", encoding="utf-8")
+        assert find_paired_tests(tmp_path, rel_src) == [rel]
+
+    # Ignored deeper candidates fall back to valid shallower/flat tests.
+    assert find_paired_tests(tmp_path, rel_src, ignore_pattern="tests/ai_kit/**") == [mid_rel]
+    assert find_paired_tests(
+        tmp_path, rel_src, ignore_pattern="tests/ai_kit/**,tests/core/**"
+    ) == [flat_rel]
+
+    # Windows slashes work for both lookup and deduplication in collect_paired_tests.
+    assert find_paired_tests(tmp_path, r"src\ai_kit\core\watcher.py") == [deep_rel]
+    assert collect_paired_tests(tmp_path, [r"src\alpha.py"]) == ["tests/test_alpha.py"]
+    assert collect_paired_tests(tmp_path, [r"src\alpha.py", r"tests\test_alpha.py"]) == []
+
+    # Absolute paths and traversal segments are rejected.
+    for bad_rel in (
+        "",
+        "/src/alpha.py",
+        "../src/alpha.py",
+        "src/../src/alpha.py",
+        r"C:\repo\src\alpha.py",
+        "C:/repo/src/alpha.py",
+        r"\\server\share\src\alpha.py",
+        str(alpha),
+    ):
+        assert find_paired_tests(tmp_path, bad_rel) == []
+
+    # Symlink in deeper mirror falls back to next valid candidate.
+    deep_path = tmp_path / deep_rel
+    target_dummy = tmp_path / "dummy_test.py"
+    target_dummy.write_text("def test_dummy(): pass\n", encoding="utf-8")
+    deep_path.unlink()
+    try:
+        os.symlink(target_dummy, deep_path)
+    except OSError:
+        return
+    assert find_paired_tests(tmp_path, rel_src) == [mid_rel]
+
+
 def test_infer_lazy_paths_and_last_commit(tmp_path: Path) -> None:
     _init_git(tmp_path)
     (tmp_path / ".ai").mkdir()

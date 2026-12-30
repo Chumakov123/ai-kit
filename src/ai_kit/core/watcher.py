@@ -82,6 +82,8 @@ _SHARED_OR_CONFIG_NAMES = frozenset(
         ".ruff.toml",
         "mypy.ini",
         ".mypy.ini",
+        "complexipy.toml",
+        ".complexipy.toml",
         ".flake8",
         ".coveragerc",
         "package.json",
@@ -207,6 +209,89 @@ _RUFF_AUTOFIX_BOOL_FLAGS = frozenset(
     }
 )
 _RUFF_AUTOFIX_DISABLE_FLAGS = frozenset({"--no-fix", "--diff"})
+_MYPY_VALUE_FLAGS = frozenset(
+    {
+        "--config-file",
+        "--python-version",
+        "--python-executable",
+        "--platform",
+        "--mypy-path",
+        "--cache-dir",
+        "--follow-imports",
+        "--exclude",
+        "--untyped-calls-exclude",
+        "--deprecated-calls-exclude",
+        "--enable-error-code",
+        "--disable-error-code",
+        "--custom-typeshed-dir",
+        "--custom-partial-package-dir",
+        "--custom-typing-module",
+        "--num-workers",
+        "--soft-error-limit",
+        "--always-true",
+        "--always-false",
+        "--enable-incomplete-feature",
+        "--junit-xml",
+        "--html-report",
+        "--txt-report",
+        "--xml-report",
+        "--cobertura-xml-report",
+        "--any-exprs-report",
+        "--linecount-report",
+        "--linecoverage-report",
+        "--lineprecision-report",
+        "--output",
+    }
+)
+_MYPY_SKIP_FLAGS = frozenset(
+    {
+        "-m",
+        "--module",
+        "-p",
+        "--package",
+        "-c",
+        "--command",
+        "--shadow-file",
+        "--exclude",
+        "-h",
+        "--help",
+        "-V",
+        "--version",
+        "--install-types",
+    }
+)
+_COMPLEXIPY_VALUE_FLAGS = frozenset(
+    {
+        "--max-complexity-allowed",
+        "--exclude",
+        "--select",
+        "--ignore",
+        "--color",
+        "--sort",
+        "--top",
+        "--output-format",
+        "--output",
+        "--cache-dir",
+        "--diff",
+        "--diff-only",
+        "--config",
+        "--explain",
+    }
+)
+_COMPLEXIPY_SKIP_FLAGS = frozenset(
+    {
+        "lsp",
+        "--version",
+        "--help",
+        "--explain",
+        "--fix",
+        "--dry-run",
+        "--snapshot-create",
+        "--diff",
+        "--diff-only",
+        "--staged",
+    }
+)
 _KNOWN_VERIFY_TOOLS = frozenset(
     {
         "pytest",
@@ -1036,7 +1121,261 @@ def _resolve_custom_pytest_targets(
     return list(dict.fromkeys([*base_targets, *completed_targets])), ""
 
 
+def _consume_mypy_flag(
+    tool_args: list[str], idx: int
+) -> tuple[list[str] | None, int, bool]:
+    tok = tool_args[idx]
+    flag_name = tok.split("=", 1)[0]
+    if flag_name in _MYPY_SKIP_FLAGS or (
+        not tok.startswith("--") and tok.startswith(("-m", "-p", "-c"))
+    ):
+        return None, idx, False
+    if flag_name == "--follow-imports":
+        if "=" in tok:
+            return ["--follow-imports=silent"], idx + 1, True
+        if idx + 1 >= len(tool_args):
+            return None, idx, False
+        return ["--follow-imports=silent"], idx + 2, True
+    if tok in _MYPY_VALUE_FLAGS:
+        if idx + 1 >= len(tool_args):
+            return None, idx, False
+        return [tok, tool_args[idx + 1]], idx + 2, False
+    return [tok], idx + 1, False
+
+
+def _finalize_mypy_flags(safe_flags: list[str]) -> list[str]:
+    result: list[str] = []
+    seen_follow_imports = False
+    idx = 0
+    while idx < len(safe_flags):
+        tok = safe_flags[idx]
+        step = 2 if tok in _MYPY_VALUE_FLAGS else 1
+        if tok == "--follow-imports=silent":
+            if seen_follow_imports:
+                idx += step
+                continue
+            seen_follow_imports = True
+        result.extend(safe_flags[idx : idx + step])
+        idx += step
+    if not seen_follow_imports:
+        result.append("--follow-imports=silent")
+    return result
+
+
+def _parse_mypy_args(tool_args: list[str]) -> tuple[list[str], list[str]] | None:
+    safe_flags: list[str] = []
+    targets: list[str] = []
+    after_double_dash = False
+    idx = 0
+    while idx < len(tool_args):
+        tok = tool_args[idx]
+        if after_double_dash:
+            targets.append(tok)
+            idx += 1
+            continue
+        if tok == "--":
+            after_double_dash = True
+            idx += 1
+            continue
+        if tok.startswith("-") and tok != "-":
+            consumed, idx, _is_follow = _consume_mypy_flag(tool_args, idx)
+            if consumed is None:
+                return None
+            safe_flags.extend(consumed)
+            continue
+        targets.append(tok)
+        idx += 1
+    return _finalize_mypy_flags(safe_flags), targets
+
+
+def _resolve_existing_changed_py(
+    repo_root_resolved: Path, changed_py: Sequence[str]
+) -> list[str]:
+    existing: list[str] = []
+    seen: set[str] = set()
+    for raw_rel in changed_py:
+        resolved = safe_resolve_repo_path(
+            repo_root_resolved, raw_rel.replace("\\", "/"), reject_symlinks=True
+        )
+        if resolved is None:
+            continue
+        abs_path, rel_posix = resolved
+        if not abs_path.is_file():
+            continue
+        rel_str = rel_posix.as_posix()
+        if rel_str not in seen:
+            seen.add(rel_str)
+            existing.append(rel_str)
+    return existing
+
+
+def _collect_target_prefixes(
+    repo_root_resolved: Path,
+    targets: Sequence[str],
+    *,
+    is_nt: bool,
+) -> list[str] | None:
+    prefixes: list[str] = []
+    for raw_target in targets:
+        norm_target = raw_target.replace("\\", "/").strip()
+        if not norm_target:
+            continue
+        if PurePosixPath(norm_target).as_posix() == ".":
+            return None
+        resolved_target = safe_resolve_repo_path(
+            repo_root_resolved, norm_target, reject_symlinks=True
+        )
+        if resolved_target is None:
+            continue
+        t_str = resolved_target[1].as_posix()
+        if t_str == ".":
+            return None
+        prefixes.append(t_str.casefold() if is_nt else t_str)
+    return prefixes
+
+
+def _filter_changed_py_for_targets(
+    repo_root: Path,
+    changed_py: Sequence[str],
+    targets: Sequence[str],
+) -> list[str]:
+    if not changed_py:
+        return []
+    repo_root_resolved = repo_root.resolve()
+    existing_py = _resolve_existing_changed_py(repo_root_resolved, changed_py)
+    if not existing_py or not targets:
+        return existing_py
+    is_nt = os.name == "nt"
+    prefixes = _collect_target_prefixes(repo_root_resolved, targets, is_nt=is_nt)
+    if prefixes is None:
+        return existing_py
+    if not prefixes:
+        return []
+    matched: list[str] = []
+    for rel in existing_py:
+        rel_cmp = rel.casefold() if is_nt else rel
+        if any(rel_cmp == prefix or rel_cmp.startswith(f"{prefix}/") for prefix in prefixes):
+            matched.append(rel)
+    return matched
+
+
+def _narrow_custom_mypy_cmd(
+    repo_root: Path, cmd_str: str, changed_py: Sequence[str]
+) -> list[str] | None:
+    if not changed_py:
+        return None
+    tokens = _split_simple_cmd_tokens(cmd_str)
+    if tokens is None:
+        return None
+    prefix, tool, tool_args = _split_tool_prefix_and_args(tokens)
+    if tool != "mypy":
+        return None
+    parsed = _parse_mypy_args(tool_args)
+    if parsed is None:
+        return None
+    safe_flags, targets = parsed
+    filtered = _filter_changed_py_for_targets(repo_root, changed_py, targets)
+    if not filtered:
+        return None
+    return [*prefix, *safe_flags, *filtered]
+
+
+def _consume_complexipy_flag(
+    tool_args: list[str], idx: int
+) -> tuple[list[str] | None, int]:
+    tok = tool_args[idx]
+    flag_name = tok.split("=", 1)[0]
+    if flag_name in _COMPLEXIPY_SKIP_FLAGS:
+        return None, idx
+    if tok in _COMPLEXIPY_VALUE_FLAGS:
+        if idx + 1 >= len(tool_args):
+            return None, idx
+        return [tok, tool_args[idx + 1]], idx + 2
+    return [tok], idx + 1
+
+
+def _finalize_complexipy_flags(safe_flags: list[str]) -> list[str] | None:
+    has_max_complexity = False
+    has_failed = False
+    has_exclude = False
+    has_force_exclude = False
+    idx = 0
+    while idx < len(safe_flags):
+        tok = safe_flags[idx]
+        flag_name = tok.split("=", 1)[0]
+        if flag_name == "--max-complexity-allowed":
+            has_max_complexity = True
+        elif flag_name == "--failed":
+            has_failed = True
+        elif flag_name == "--exclude":
+            has_exclude = True
+        elif flag_name == "--force-exclude":
+            has_force_exclude = "=" not in tok or tok.split("=", 1)[1].casefold() == "true"
+        idx += 2 if tok in _COMPLEXIPY_VALUE_FLAGS else 1
+    if has_exclude and not has_force_exclude:
+        return None
+    result = list(safe_flags)
+    if not has_max_complexity:
+        result.extend(("--max-complexity-allowed", "15"))
+    if not has_failed:
+        result.append("--failed")
+    return result
+
+
+def _parse_complexipy_args(tool_args: list[str]) -> tuple[list[str], list[str]] | None:
+    safe_flags: list[str] = []
+    targets: list[str] = []
+    after_double_dash = False
+    idx = 0
+    while idx < len(tool_args):
+        tok = tool_args[idx]
+        if after_double_dash:
+            targets.append(tok)
+            idx += 1
+            continue
+        if tok == "--":
+            after_double_dash = True
+            idx += 1
+            continue
+        if tok in _COMPLEXIPY_SKIP_FLAGS:
+            return None
+        if tok.startswith("-") and tok != "-":
+            consumed, idx = _consume_complexipy_flag(tool_args, idx)
+            if consumed is None:
+                return None
+            safe_flags.extend(consumed)
+            continue
+        targets.append(tok)
+        idx += 1
+    finalized = _finalize_complexipy_flags(safe_flags)
+    if finalized is None:
+        return None
+    return finalized, targets
+
+
+def _narrow_custom_complexipy_cmd(
+    repo_root: Path, cmd_str: str, changed_py: Sequence[str]
+) -> list[str] | None:
+    if not changed_py:
+        return None
+    tokens = _split_simple_cmd_tokens(cmd_str)
+    if tokens is None:
+        return None
+    prefix, tool, tool_args = _split_tool_prefix_and_args(tokens)
+    if tool != "complexipy":
+        return None
+    parsed = _parse_complexipy_args(tool_args)
+    if parsed is None:
+        return None
+    safe_flags, targets = parsed
+    filtered = _filter_changed_py_for_targets(repo_root, changed_py, targets)
+    if not filtered:
+        return None
+    return [*prefix, *safe_flags, *filtered]
+
+
 def _assemble_fast_custom_commands(
+    repo_root: Path,
     explicit_cmds: Sequence[str],
     pytest_specs: list[tuple[list[str], list[str]]],
     changed_py: list[str],
@@ -1053,14 +1392,21 @@ def _assemble_fast_custom_commands(
             commands.append((_format_cmd_label(cmd), cmd))
             continue
         ruff_entry = _narrow_custom_ruff_check_cmd(cmd_str, changed_py)
-        if ruff_entry is None:
+        if ruff_entry is not None:
+            ruff_prefix, ruff_cmd, has_no_fix = ruff_entry
+            commands.append((_format_cmd_label(ruff_cmd), ruff_cmd))
+            if has_no_fix:
+                ruff_autofix_disabled = True
+            elif not ruff_fix_prefix:
+                ruff_fix_prefix = tuple(ruff_prefix)
             continue
-        ruff_prefix, ruff_cmd, has_no_fix = ruff_entry
-        commands.append((_format_cmd_label(ruff_cmd), ruff_cmd))
-        if has_no_fix:
-            ruff_autofix_disabled = True
-        elif not ruff_fix_prefix:
-            ruff_fix_prefix = tuple(ruff_prefix)
+        mypy_cmd = _narrow_custom_mypy_cmd(repo_root, cmd_str, changed_py)
+        if mypy_cmd is not None:
+            commands.append((_format_cmd_label(mypy_cmd), mypy_cmd))
+            continue
+        complexipy_cmd = _narrow_custom_complexipy_cmd(repo_root, cmd_str, changed_py)
+        if complexipy_cmd is not None:
+            commands.append((_format_cmd_label(complexipy_cmd), complexipy_cmd))
     return commands, (() if ruff_autofix_disabled else ruff_fix_prefix)
 
 
@@ -1091,7 +1437,7 @@ def _build_fast_custom_commands(
         if target_reason:
             return [], False, (), target_reason
     commands, ruff_fix_prefix = _assemble_fast_custom_commands(
-        explicit_cmds, pytest_specs, changed_py, pytest_extra
+        repo_root, explicit_cmds, pytest_specs, changed_py, pytest_extra
     )
     return commands, True, ruff_fix_prefix, ""
 

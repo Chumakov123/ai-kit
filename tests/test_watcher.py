@@ -1710,6 +1710,7 @@ def test_custom_verify_two_tier_narrows_pytest_and_ruff_with_paired_and_complete
         ["ruff", "check", "--fix", "src/mod.py"],
         ["pytest", "-q", "--tb=short", "tests/test_mod.py", "tests/test_prev.py"],
         ["ruff", "check", "src/mod.py"],
+        ["mypy", "--follow-imports=silent", "src/mod.py"],
     ]
     assert recorded[-1]["extra"] == {"tier": "tier1", "escalated": False}
     assert not watcher_mod._infer_full_verify_gate(
@@ -1727,6 +1728,7 @@ def test_custom_verify_two_tier_narrows_pytest_and_ruff_with_paired_and_complete
     assert rc2 == 0
     assert watcher_mod._LAST_VERIFY_FULL_GATE is False
     assert ["mypy", "src"] not in ran
+    assert ["mypy", "--follow-imports=silent", "src/mod.py"] in ran
     assert [
         "pytest",
         "-q",
@@ -1769,6 +1771,7 @@ def test_custom_verify_two_tier_preserves_runner_testmon_and_ruff_flags(
     assert ran == [
         ["uv", "run", "--group", "dev", "pytest", "--help"],
         ["uv", "run", "--group", "dev", "pytest", "-q", "--testmon"],
+        ["mypy", "--follow-imports=silent", "src/mod.py"],
     ]
     assert not watcher_mod._infer_full_verify_gate(
         tmp_path, cmds_uv, undo_snapshot=snap, full_verify=False, verify_two_tier=True
@@ -1786,6 +1789,7 @@ def test_custom_verify_two_tier_preserves_runner_testmon_and_ruff_flags(
         ["uv", "run", "ruff", "check", "--fix", "src/mod.py"],
         ["uv", "run", "pytest", "-q", "--testmon"],
         ["uv", "run", "ruff", "check", "src/mod.py"],
+        ["mypy", "--follow-imports=silent", "src/mod.py"],
     ]
 
     # python -m ruff check --no-fix preserves flags and disables autofix
@@ -2143,3 +2147,350 @@ def test_custom_verify_two_tier_ruff_autofix_flags_diff_and_short_watch(
         ["pytest", "-q", "tests/test_mod.py"],
         ["ruff", "check", "--diff", "src/mod.py"],
     ]
+
+
+def test_custom_verify_two_tier_mypy_narrowing_and_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    (tmp_path / "src" / "pkg").mkdir(parents=True)
+    (tmp_path / "src_extra").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "pkg" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "src_extra" / "other.py").write_text("y = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_mod.py").write_text("def test_m(): pass\n", encoding="utf-8")
+
+    # 1. Filters changed_py to target dirs (no prefix collision, normalizes backslashes)
+    assert watcher_mod._narrow_custom_mypy_cmd(
+        tmp_path,
+        r"mypy src\pkg",
+        [r"src\pkg\mod.py", "src_extra/other.py", "tests/test_mod.py", "src/pkg/missing.py"],
+    ) == ["mypy", "--follow-imports=silent", "src/pkg/mod.py"]
+
+    # 2. Only tests/ changed -> mypy src skipped
+    assert watcher_mod._narrow_custom_mypy_cmd(tmp_path, "mypy src", ["tests/test_mod.py"]) is None
+
+    # 3. Empty targets or "." -> all existing changed_py inside repo_root
+    for cmd_all in ("mypy", "mypy .", "mypy ./"):
+        assert watcher_mod._narrow_custom_mypy_cmd(
+            tmp_path, cmd_all, ["src/pkg/mod.py", "tests/test_mod.py", "../outside.py"]
+        ) == ["mypy", "--follow-imports=silent", "src/pkg/mod.py", "tests/test_mod.py"]
+
+    # 4. Empty changed_py -> skipped
+    assert watcher_mod._narrow_custom_mypy_cmd(tmp_path, "mypy src", []) is None
+
+    # 5. Replaces --follow-imports=normal / space-separated form without duplication
+    assert watcher_mod._narrow_custom_mypy_cmd(
+        tmp_path,
+        "mypy --follow-imports=normal --follow-imports skip --config-file mypy.ini src",
+        ["src/pkg/mod.py"],
+    ) == ["mypy", "--follow-imports=silent", "--config-file", "mypy.ini", "src/pkg/mod.py"]
+
+    # 6. Preserves uv run / python -m prefixes and *-calls-exclude value flags
+    assert watcher_mod._narrow_custom_mypy_cmd(
+        tmp_path, "uv run --group dev mypy --deprecated-calls-exclude foo src", ["src/pkg/mod.py"]
+    ) == [
+        "uv",
+        "run",
+        "--group",
+        "dev",
+        "mypy",
+        "--deprecated-calls-exclude",
+        "foo",
+        "--follow-imports=silent",
+        "src/pkg/mod.py",
+    ]
+    assert watcher_mod._narrow_custom_mypy_cmd(
+        tmp_path, "mypy --untyped-calls-exclude bar src", ["src/pkg/mod.py"]
+    ) == [
+        "mypy",
+        "--untyped-calls-exclude",
+        "bar",
+        "--follow-imports=silent",
+        "src/pkg/mod.py",
+    ]
+    assert watcher_mod._narrow_custom_mypy_cmd(
+        tmp_path, "mypy --untyped-calls-exclude bar", ["src/pkg/mod.py"]
+    ) == [
+        "mypy",
+        "--untyped-calls-exclude",
+        "bar",
+        "--follow-imports=silent",
+        "src/pkg/mod.py",
+    ]
+    assert watcher_mod._narrow_custom_mypy_cmd(
+        tmp_path, "python -m mypy --python-version 3.11 src", ["src/pkg/mod.py"]
+    ) == [
+        "python",
+        "-m",
+        "mypy",
+        "--python-version",
+        "3.11",
+        "--follow-imports=silent",
+        "src/pkg/mod.py",
+    ]
+
+    # 7. Skips incompatible flags
+    for bad_mypy in (
+        "mypy --exclude build src",
+        "mypy --exclude=build src",
+        "mypy --shadow-file a.py b.py src",
+        "mypy -m pkg",
+        "mypy --module pkg",
+        "mypy -p pkg",
+        "mypy --package pkg",
+        'mypy -c "print(1)"',
+        'mypy --command "print(1)"',
+        "mypy -h",
+        "mypy --help",
+        "mypy -V",
+        "mypy --version",
+        "mypy --install-types src",
+    ):
+        assert watcher_mod._narrow_custom_mypy_cmd(
+            tmp_path, bad_mypy, ["src/pkg/mod.py"]
+        ) is None, bad_mypy
+
+    # 8. Order preserved and ruff_fix_prefix unchanged when mypy precedes ruff
+    cmds, will_pytest, ruff_prefix, reason = watcher_mod._build_fast_custom_commands(
+        tmp_path,
+        ["pytest -q", "mypy src", "uv run ruff check ."],
+        ["src/pkg/mod.py", "tests/test_mod.py"],
+        use_testmon=False,
+        test_targets=["tests/test_mod.py"],
+    )
+    assert reason == ""
+    assert will_pytest is True
+    assert ruff_prefix == ("uv", "run", "ruff")
+    assert [cmd for _, cmd in cmds] == [
+        ["pytest", "-q", "tests/test_mod.py"],
+        ["mypy", "--follow-imports=silent", "src/pkg/mod.py"],
+        ["uv", "run", "ruff", "check", "src/pkg/mod.py", "tests/test_mod.py"],
+    ]
+
+    # 9. Empty changed_py skips mypy in _build_fast_custom_commands
+    cmds_empty, _, _, _ = watcher_mod._build_fast_custom_commands(
+        tmp_path,
+        ["pytest -q", "mypy src"],
+        [],
+        use_testmon=True,
+    )
+    assert [cmd for _, cmd in cmds_empty] == [["pytest", "-q", "--testmon"]]
+
+    # 10. complexipy.toml and .complexipy.toml escalate to tier2
+    _write_plan(tmp_path, "# Task\n- [ ] Шаг 1\n- [ ] Шаг 2\n")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, returncode=0, stdout="usage: pytest"),
+    )
+    for cfg_name in ("complexipy.toml", ".complexipy.toml"):
+        assert watcher_mod._is_shared_or_config_path(cfg_name)
+        (tmp_path / cfg_name).write_text("max_complexity_allowed = 10\n", encoding="utf-8")
+        snap_cfg = _write_snapshot_manifest(tmp_path, f"snap_{cfg_name}", [cfg_name])
+        rc, is_full, _fb = watcher_mod.run_verify_headless(
+            tmp_path, ["pytest -q", "mypy src"], undo_snapshot=snap_cfg, verify_two_tier=True
+        )
+        assert (rc, is_full) == (0, True)
+
+
+def test_custom_verify_two_tier_complexipy_narrowing_and_combined_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    (tmp_path / "src" / "pkg").mkdir(parents=True)
+    (tmp_path / "src_extra").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "src" / "pkg" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "src_extra" / "other.py").write_text("y = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_mod.py").write_text("def test_m(): pass\n", encoding="utf-8")
+
+    # 1. Filters changed_py to target dirs, adds defaults (no -mx, no --force-exclude).
+    assert watcher_mod._narrow_custom_complexipy_cmd(
+        tmp_path,
+        r"complexipy src\pkg",
+        [r"src\pkg\mod.py", "src_extra/other.py", "tests/test_mod.py", "src/pkg/missing.py"],
+    ) == ["complexipy", "--max-complexity-allowed", "15", "--failed", "src/pkg/mod.py"]
+
+    # 2. Only tests/ changed -> complexipy src skipped.
+    assert (
+        watcher_mod._narrow_custom_complexipy_cmd(
+            tmp_path, "complexipy src", ["tests/test_mod.py"]
+        )
+        is None
+    )
+
+    # 3. Empty targets / "." / "./" -> all existing changed_py inside repo_root.
+    for cmd_all in ("complexipy", "complexipy .", "complexipy ./"):
+        assert watcher_mod._narrow_custom_complexipy_cmd(
+            tmp_path, cmd_all, ["src/pkg/mod.py", "tests/test_mod.py", "../outside.py"]
+        ) == [
+            "complexipy",
+            "--max-complexity-allowed",
+            "15",
+            "--failed",
+            "src/pkg/mod.py",
+            "tests/test_mod.py",
+        ]
+
+    # 4. Empty changed_py -> skipped.
+    assert watcher_mod._narrow_custom_complexipy_cmd(tmp_path, "complexipy src", []) is None
+
+    # 5. Preserves custom --max-complexity-allowed and avoids duplicating --failed.
+    assert watcher_mod._narrow_custom_complexipy_cmd(
+        tmp_path,
+        "complexipy --max-complexity-allowed 12 --failed src",
+        ["src/pkg/mod.py"],
+    ) == ["complexipy", "--max-complexity-allowed", "12", "--failed", "src/pkg/mod.py"]
+    assert watcher_mod._narrow_custom_complexipy_cmd(
+        tmp_path,
+        "complexipy --max-complexity-allowed=10 --failed=false src",
+        ["src/pkg/mod.py"],
+    ) == ["complexipy", "--max-complexity-allowed=10", "--failed=false", "src/pkg/mod.py"]
+
+    # 6. Preserves value flags and runner prefixes; missing trailing flag value skips.
+    assert watcher_mod._narrow_custom_complexipy_cmd(
+        tmp_path,
+        "uv run --group dev complexipy --config complexipy.toml --output-format json src",
+        ["src/pkg/mod.py"],
+    ) == [
+        "uv",
+        "run",
+        "--group",
+        "dev",
+        "complexipy",
+        "--config",
+        "complexipy.toml",
+        "--output-format",
+        "json",
+        "--max-complexity-allowed",
+        "15",
+        "--failed",
+        "src/pkg/mod.py",
+    ]
+    assert watcher_mod._narrow_custom_complexipy_cmd(
+        tmp_path,
+        "python -m complexipy --top 5 src",
+        ["src/pkg/mod.py"],
+    ) == [
+        "python",
+        "-m",
+        "complexipy",
+        "--top",
+        "5",
+        "--max-complexity-allowed",
+        "15",
+        "--failed",
+        "src/pkg/mod.py",
+    ]
+    assert (
+        watcher_mod._narrow_custom_complexipy_cmd(
+            tmp_path, "complexipy --max-complexity-allowed", ["src/pkg/mod.py"]
+        )
+        is None
+    )
+
+    # 7. Skips special modes, flags, and --exclude without --force-exclude.
+    for bad_cmd in (
+        "complexipy lsp",
+        "complexipy --version",
+        "complexipy --help",
+        "complexipy --explain src",
+        "complexipy --explain=foo src",
+        "complexipy --fix src",
+        "complexipy --dry-run src",
+        "complexipy --snapshot-create src",
+        "complexipy --diff HEAD src",
+        "complexipy --diff=HEAD src",
+        "complexipy --diff-only src",
+        "complexipy --staged",
+        "complexipy --exclude build src",
+        "complexipy --exclude=build src",
+        "complexipy --exclude build --force-exclude=false src",
+    ):
+        assert (
+            watcher_mod._narrow_custom_complexipy_cmd(tmp_path, bad_cmd, ["src/pkg/mod.py"])
+            is None
+        ), bad_cmd
+
+    # 8. Allows --exclude together with --force-exclude (either order).
+    assert watcher_mod._narrow_custom_complexipy_cmd(
+        tmp_path,
+        "complexipy --exclude build --force-exclude src",
+        ["src/pkg/mod.py"],
+    ) == [
+        "complexipy",
+        "--exclude",
+        "build",
+        "--force-exclude",
+        "--max-complexity-allowed",
+        "15",
+        "--failed",
+        "src/pkg/mod.py",
+    ]
+    assert watcher_mod._narrow_custom_complexipy_cmd(
+        tmp_path,
+        "complexipy --force-exclude=true --exclude=build src",
+        ["src/pkg/mod.py"],
+    ) == [
+        "complexipy",
+        "--force-exclude=true",
+        "--exclude=build",
+        "--max-complexity-allowed",
+        "15",
+        "--failed",
+        "src/pkg/mod.py",
+    ]
+
+    # 9. Combined Tier 1 keeps command order and ruff_fix_prefix.
+    cmds, will_pytest, ruff_prefix, reason = watcher_mod._build_fast_custom_commands(
+        tmp_path,
+        ["pytest -q", "complexipy src", "mypy src", "uv run ruff check ."],
+        ["src/pkg/mod.py", "tests/test_mod.py"],
+        use_testmon=False,
+        test_targets=["tests/test_mod.py"],
+    )
+    assert reason == ""
+    assert will_pytest is True
+    assert ruff_prefix == ("uv", "run", "ruff")
+    assert [cmd for _, cmd in cmds] == [
+        ["pytest", "-q", "tests/test_mod.py"],
+        ["complexipy", "--max-complexity-allowed", "15", "--failed", "src/pkg/mod.py"],
+        ["mypy", "--follow-imports=silent", "src/pkg/mod.py"],
+        ["uv", "run", "ruff", "check", "src/pkg/mod.py", "tests/test_mod.py"],
+    ]
+
+    # 10. End-to-end run_verify_headless in Tier 1 runs autofix and all narrowed commands.
+    _write_plan(tmp_path, "# Task\n- [ ] Шаг 1\n- [ ] Шаг 2\n")
+    snap = _write_snapshot_manifest(tmp_path, "snap_cpx_all", ["src/pkg/mod.py"])
+    ran: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        ran.append(cmd)
+        if cmd[-1] == "--help":
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="usage: pytest [-q]")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    rc, is_full, fb = watcher_mod.run_verify_headless(
+        tmp_path,
+        ["pytest -q", "uv run ruff check .", "mypy src", "complexipy src"],
+        undo_snapshot=snap,
+        verify_two_tier=True,
+    )
+    assert (rc, is_full, fb) == (0, False, "")
+    assert ran == [
+        ["pytest", "--help"],
+        ["uv", "run", "ruff", "check", "--fix", "src/pkg/mod.py"],
+        ["pytest", "-q", "tests/test_mod.py"],
+        ["uv", "run", "ruff", "check", "src/pkg/mod.py"],
+        ["mypy", "--follow-imports=silent", "src/pkg/mod.py"],
+        ["complexipy", "--max-complexity-allowed", "15", "--failed", "src/pkg/mod.py"],
+    ]
+
+    # 11. Empty changed_py skips both mypy and complexipy in _build_fast_custom_commands.
+    cmds_empty, _, _, _ = watcher_mod._build_fast_custom_commands(
+        tmp_path,
+        ["pytest -q", "mypy src", "complexipy src"],
+        [],
+        use_testmon=True,
+    )
+    assert [cmd for _, cmd in cmds_empty] == [["pytest", "-q", "--testmon"]]

@@ -298,7 +298,7 @@ def test_run_verify_cmds_telemetry_tier1_tier2_custom(
     assert watcher_mod.run_verify(
         tmp_path, verify_cmds, undo_snapshot=snap_t1, verify_two_tier=True
     ) == 0
-    assert not any("mypy" in part for cmd in ran for part in cmd)
+    assert ["mypy", "--follow-imports=silent", "src/app.py"] in ran
 
     ran.clear()
     assert watcher_mod.run_verify(

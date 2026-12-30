@@ -4,7 +4,7 @@ import contextlib
 import re
 import tomllib
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from ai_kit.core.android import is_ignored_repo_path
 from ai_kit.core.ctx_deps import read_code_file_safe
@@ -294,7 +294,9 @@ def add_candidate(
     return True
 
 
-def _glob_python_paired_tests(resolved_root: Path, norm: str, p_rel: Path) -> list[Path]:
+def _glob_python_paired_tests(
+    resolved_root: Path, norm: str, p_rel: PurePosixPath
+) -> list[Path]:
     if (
         p_rel.name == "__init__.py"
         or p_rel.name.startswith("test_")
@@ -305,10 +307,16 @@ def _glob_python_paired_tests(resolved_root: Path, norm: str, p_rel: Path) -> li
     tests_dir = resolved_root / "tests"
     if not tests_dir.is_dir() or tests_dir.is_symlink():
         return []
-    return sorted(tests_dir.glob(f"**/test_{p_rel.stem}.py"))
+    dir_parts = list(p_rel.parts[:-1])
+    if dir_parts and dir_parts[0] == "src":
+        dir_parts = dir_parts[1:]
+    test_name = f"test_{p_rel.stem}.py"
+    return [tests_dir.joinpath(*dir_parts[i:], test_name) for i in range(len(dir_parts) + 1)]
 
 
-def _glob_kotlin_paired_tests(resolved_root: Path, norm: str, p_rel: Path) -> list[Path]:
+def _glob_kotlin_paired_tests(
+    resolved_root: Path, norm: str, p_rel: Path | PurePosixPath
+) -> list[Path]:
     if (
         norm.startswith(("src/test/", "src/androidTest/"))
         or "/src/test/" in norm
@@ -330,6 +338,23 @@ def _glob_kotlin_paired_tests(resolved_root: Path, norm: str, p_rel: Path) -> li
     return paired
 
 
+def _resolve_valid_paired_test(
+    resolved_root: Path, cand: Path, ignore_pattern: str
+) -> str | None:
+    try:
+        raw_rel = cand.relative_to(resolved_root).as_posix()
+    except ValueError:
+        return None
+    resolved = safe_resolve_repo_path(resolved_root, raw_rel, reject_symlinks=True)
+    if resolved is None:
+        return None
+    target, posix_rel = resolved
+    cand_rel = posix_rel.as_posix()
+    if not target.is_file() or is_ignored_repo_path(cand_rel, ignore_pattern):
+        return None
+    return cand_rel
+
+
 def find_paired_tests(
     repo_root: Path,
     rel_path: str,
@@ -337,29 +362,31 @@ def find_paired_tests(
 ) -> list[str]:
     resolved_root = repo_root.resolve()
     norm = rel_path.replace("\\", "/")
-    p_rel = Path(norm)
-    if norm.endswith(".py"):
-        paired = _glob_python_paired_tests(resolved_root, norm, p_rel)
+    p_rel = PurePosixPath(norm)
+    if (
+        not norm
+        or p_rel.is_absolute()
+        or bool(PureWindowsPath(rel_path).drive)
+        or ".." in p_rel.parts
+    ):
+        return []
+    norm_posix = p_rel.as_posix()
+    is_python = norm.endswith(".py")
+    if is_python:
+        paired = _glob_python_paired_tests(resolved_root, norm_posix, p_rel)
     elif norm.endswith(".kt"):
-        paired = _glob_kotlin_paired_tests(resolved_root, norm, p_rel)
+        paired = _glob_kotlin_paired_tests(resolved_root, norm_posix, p_rel)
     else:
         return []
 
     result: list[str] = []
     for cand in paired:
-        try:
-            raw_rel = cand.relative_to(resolved_root).as_posix()
-        except ValueError:
+        cand_rel = _resolve_valid_paired_test(resolved_root, cand, ignore_pattern)
+        if cand_rel is None or cand_rel in result:
             continue
-        resolved = safe_resolve_repo_path(resolved_root, raw_rel, reject_symlinks=True)
-        if resolved is None:
-            continue
-        target, posix_rel = resolved
-        cand_rel = posix_rel.as_posix()
-        if not target.is_file() or is_ignored_repo_path(cand_rel, ignore_pattern):
-            continue
-        if cand_rel not in result:
-            result.append(cand_rel)
+        result.append(cand_rel)
+        if is_python:
+            break
     return result
 
 
@@ -369,7 +396,7 @@ def collect_paired_tests(
     ignore_pattern: str = "",
 ) -> list[str]:
     result: list[str] = []
-    seen = set(rel_paths)
+    seen = {PurePosixPath(rel.replace("\\", "/")).as_posix() for rel in rel_paths}
     for rel in rel_paths:
         for test_rel in find_paired_tests(repo_root, rel, ignore_pattern):
             if test_rel not in seen:
