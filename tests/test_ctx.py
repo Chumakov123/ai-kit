@@ -22,6 +22,7 @@ from ai_kit.commands.ctx import (
 )
 from ai_kit.core.cli_io import emit_output as real_emit_output
 from ai_kit.core.contracts import (
+    FILE_OPS_INSTRUCTIONS,
     PATCH_BLOCK_INSTRUCTIONS,
     PROMPT_OUTPUT_MARKER,
     PROTOCOL_REQUEST_INSTRUCTIONS,
@@ -77,6 +78,8 @@ def test_builtin_prompts_dedup_markers_and_header_budget() -> None:
             assert "if it contains" not in prompt
             assert "if the patch contains" not in prompt
             assert "if the code contains" not in prompt
+            assert is_outgoing_prompt(prompt)
+            assert not is_patch_payload(prompt)
             assert prompt.endswith(PROTOCOL_REQUEST_INSTRUCTIONS)
 
         assert '"save"' in builtin_prompt("map", stack)  # type: ignore[arg-type]
@@ -85,24 +88,27 @@ def test_builtin_prompts_dedup_markers_and_header_budget() -> None:
         code_p = builtin_prompt("code", stack)  # type: ignore[arg-type]
         assert PATCH_BLOCK_INSTRUCTIONS in code_p
         assert WRITE_BLOCK_INSTRUCTIONS in code_p
+        assert FILE_OPS_INSTRUCTIONS in code_p
         assert "Key constraints:" not in code_p
 
         test_p = builtin_prompt("test", stack)  # type: ignore[arg-type]
         assert "unit tests" in test_p
         assert "WRITE:" in test_p
         assert "FILE:" in test_p
+        assert FILE_OPS_INSTRUCTIONS in test_p
 
         audit_p = builtin_prompt("audit", stack)  # type: ignore[arg-type]
         assert "#N [CRITICAL|HIGH|MEDIUM]" in audit_p
         assert '"fix ..."' in audit_p
+        assert "FILE:/SEARCH/REPLACE, WRITE:/CONTENT, MOVE:, or DELETE:" in audit_p
 
     assert len(builtin_prompt("map", "python", fast=False)) < 1310
     assert len(builtin_prompt("map", "python", fast=True)) < 1060
     assert len(builtin_prompt("plan", "python", fast=False)) < 1820
     assert len(builtin_prompt("plan", "python", fast=True)) < 1550
-    assert len(builtin_prompt("code", "python")) < 1500
-    assert len(builtin_prompt("test", "python")) < 1300
-    assert len(builtin_prompt("audit", "python")) < 1400
+    assert len(builtin_prompt("code", "python")) < 1660
+    assert len(builtin_prompt("test", "python")) < 1460
+    assert len(builtin_prompt("audit", "python")) < 1440
 
 
 def test_init_prompts_does_not_overwrite_existing(tmp_path: Path, monkeypatch):
@@ -1252,6 +1258,9 @@ def test_measure_prompt_overhead_and_format_report_edge_cases() -> None:
     assert oh_lf.patch_write > 0
     assert oh_lf.request_proto > 0
     assert oh_lf.total > 0
+    assert oh_lf.patch_write > _measure_prompt_overhead(
+        lf_prompt.replace(FILE_OPS_INSTRUCTIONS, "")
+    ).patch_write
 
     audit_oh = _measure_prompt_overhead(builtin_prompt("audit", "python"))
     assert audit_oh.intro > 0
@@ -1260,11 +1269,16 @@ def test_measure_prompt_overhead_and_format_report_edge_cases() -> None:
     assert audit_oh.request_proto > 0
 
     for mode in ("map", "plan", "test"):
-        oh = _measure_prompt_overhead(builtin_prompt(mode, "python"))
+        mode_prompt = builtin_prompt(mode, "python")
+        oh = _measure_prompt_overhead(mode_prompt)
         assert oh.intro > 0
         assert oh.output_rules > 0
         assert oh.patch_write > 0
         assert oh.request_proto > 0
+        if mode == "test":
+            assert oh.patch_write > _measure_prompt_overhead(
+                mode_prompt.replace(FILE_OPS_INSTRUCTIONS, "")
+            ).patch_write
 
     table = _format_overhead_table("python")
     assert "stack: python" in table

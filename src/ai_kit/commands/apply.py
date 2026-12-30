@@ -108,7 +108,10 @@ def _run_next_step_ctx(repo_root: Path) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="ai-apply", description="Apply AI SEARCH/REPLACE, WRITE & REQUEST blocks")
+    p = argparse.ArgumentParser(
+        prog="ai-apply",
+        description="Apply AI SEARCH/REPLACE, WRITE, MOVE/DELETE & REQUEST blocks",
+    )
     p.add_argument("-w", "--watch", action="store_true", help="Watch clipboard and apply patches/REQUEST automatically")
     p.add_argument("-n", "--dry-run", action="store_true", help="Validate and preview without writing files")
     p.add_argument("--undo", action="store_true", help="Rollback the latest applied patch snapshot (LIFO)")

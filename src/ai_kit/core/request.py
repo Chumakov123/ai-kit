@@ -2212,8 +2212,8 @@ def _finalize_request_response(
     )
     if not budget_truncated:
         sections.append(
-            "> For edits, output FILE:/SEARCH/REPLACE (using [sha:] from READ) "
-            "or WRITE:/CONTENT."
+            "> For edits, output FILE:/SEARCH/REPLACE (using [sha:] from READ), "
+            "WRITE:/CONTENT, MOVE:, or DELETE:."
         )
     sections.append(_format_manifest(manifest, truncated=has_incomplete))
     sections.append(EOF_MARKER)

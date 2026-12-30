@@ -413,7 +413,7 @@ def format_patch_reject_feedback(errors: list[PatchFailure]) -> str:
         f"{PATCH_REJECT_MARKER}\n"
         "Патч отклонён при применении.\n"
         f"{sha_section}"
-        "Исправь причину и верни ТОЛЬКО блоки FILE/SEARCH/REPLACE (или WRITE) "
+        "Исправь причину и верни ТОЛЬКО блоки FILE/SEARCH/REPLACE, WRITE, MOVE или DELETE "
         "внутри блока ```text (или ````text, если внутри есть ```):\n"
         f"{fence}text\n{body}\n{fence}\n"
     )
@@ -460,7 +460,7 @@ def format_verify_feedback(
         f"После применения патча проверка `{cmd_label}` упала (exit {returncode}).\n"
         f"{stop_section}"
         f"{sha_section}"
-        "Исправь причину и верни ТОЛЬКО блоки FILE/SEARCH/REPLACE (или WRITE) "
+        "Исправь причину и верни ТОЛЬКО блоки FILE/SEARCH/REPLACE, WRITE, MOVE или DELETE "
         "внутри блока ```text (или ````text, если внутри есть ```):\n"
         f"{fence}text\n{short_err}\n{fence}\n"
     )

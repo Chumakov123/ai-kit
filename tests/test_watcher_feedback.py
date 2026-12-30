@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from ai_kit.core import watcher as watcher_mod
-from ai_kit.core.contracts import PATCH_REJECT_MARKER
+from ai_kit.core.contracts import PATCH_REJECT_MARKER, is_patch_payload
 from ai_kit.core.git_repo import norm_sha8
 from ai_kit.core.patcher import PatchFailure
 
@@ -64,6 +64,8 @@ def test_format_verify_feedback_attempt_1_and_stop_signal(
     assert "Проверка `pytest -q`" in fb_attempt_1 or "`pytest -q` упала (exit 1)" in fb_attempt_1
     assert "СТОП-СИГНАЛ" not in fb_attempt_1
     assert f"`src/mod.py` `[sha:{norm_sha8(content)}]`" in fb_attempt_1
+    assert "FILE/SEARCH/REPLACE, WRITE, MOVE или DELETE" in fb_attempt_1
+    assert not is_patch_payload(fb_attempt_1)
     assert "````text\n" in fb_attempt_1
     assert err_with_fence in fb_attempt_1
 
@@ -120,6 +122,8 @@ def test_format_patch_reject_feedback_public_api() -> None:
         ]
     )
     assert normal.startswith(PATCH_REJECT_MARKER)
+    assert "FILE/SEARCH/REPLACE, WRITE, MOVE или DELETE" in normal
+    assert not is_patch_payload(normal)
     assert "`src/app.py` `[sha:deadbeef]`" in normal
     assert "[1] SHA не совпал" in normal
     assert "Актуальный контекст строки" in normal

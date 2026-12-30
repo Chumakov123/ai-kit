@@ -20,6 +20,7 @@ from ai_kit.core.cli_io import (
 from ai_kit.core.clipboard import write_clipboard
 from ai_kit.core.config import load_config, read_current_task
 from ai_kit.core.contracts import (
+    FILE_OPS_INSTRUCTIONS,
     PATCH_BLOCK_INSTRUCTIONS,
     PROMPT_OUTPUT_MARKER,
     PROTOCOL_REQUEST_INSTRUCTIONS,
@@ -257,6 +258,8 @@ def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = Fals
             PATCH_BLOCK_INSTRUCTIONS,
             "  - For creating new files:",
             WRITE_BLOCK_INSTRUCTIONS,
+            "  - For moving/deleting files (copy [sha:...] only if shown):",
+            FILE_OPS_INSTRUCTIONS,
             "",
             PROTOCOL_REQUEST_INSTRUCTIONS,
         ])
@@ -278,6 +281,8 @@ def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = Fals
             write_test_ex,
             "  - For updating an existing test:",
             patch_test_ex,
+            "  - For moving/deleting test files (copy [sha:...] only if shown):",
+            FILE_OPS_INSTRUCTIONS,
             "",
             PROTOCOL_REQUEST_INSTRUCTIONS,
         ])
@@ -293,7 +298,7 @@ def builtin_prompt(mode: str, stack: StackKind = "android", *, fast: bool = Fals
         "- Focus:",
         *audit_focus,
         "- Format: #N [CRITICAL|HIGH|MEDIUM] path:symbol + failure scenario and brief fix.",
-        '- Do not write patches until asked with "fix ..." (then output only FILE:/SEARCH/REPLACE in one ```text block).',
+        '- Do not write patches until asked with "fix ..." (then output only FILE:/SEARCH/REPLACE, WRITE:/CONTENT, MOVE:, or DELETE: in one ```text block).',
         "",
         PROTOCOL_REQUEST_INSTRUCTIONS,
     ])
@@ -1605,7 +1610,8 @@ class _PromptOverhead:
 
 
 _PATCH_WRITE_BLOCK_RE = re.compile(
-    r"(?ms)(?:^FILE:[^\n]*\n.*?\n>>>>>>> REPLACE[ \t]*$|^WRITE:[^\n]*\n.*?\n>>>>>>> END[ \t]*$)"
+    r"(?ms)(?:^FILE:[^\n]*\n.*?\n>>>>>>> REPLACE[ \t]*$|^WRITE:[^\n]*\n.*?\n>>>>>>> END[ \t]*$"
+    r"|^MOVE:[^\n]*$|^DELETE:[^\n]*$)"
 )
 _REQUEST_BLOCK_RE = re.compile(
     rf"(?ms)^{re.escape(REQUEST_START_MARKER)}\n.*?\n{re.escape(REQUEST_END_MARKER)}[ \t]*$"

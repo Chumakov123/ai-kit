@@ -991,7 +991,7 @@ def _process_assistant_reply(
 
     if has_req and has_patch:
         msg = (
-            "Смешанный ответ: одновременно найдены REQUEST и FILE:/WRITE: — "
+            "Смешанный ответ: одновременно найдены REQUEST и FILE:/WRITE:/MOVE:/DELETE: — "
             "правки отклонены, чтобы не менять код на неполном контексте."
         )
         print(f"⚠️  {msg}", file=sys.stderr)
@@ -1027,8 +1027,10 @@ def _process_assistant_reply(
         )
 
     feedback = (
-        "В ответе не найдены блоки REQUEST, FILE/SEARCH/REPLACE или WRITE/CONTENT.\n"
-        "Верни либо блок <<<<<<< REQUEST ... >>>>>>> END, либо правки FILE:/WRITE:."
+        "В ответе не найдены блоки REQUEST, FILE/SEARCH/REPLACE, WRITE/CONTENT, "
+        "MOVE или DELETE.\n"
+        "Верни либо блок <<<<<<< REQUEST ... >>>>>>> END, "
+        "либо правки FILE:/WRITE:/MOVE:/DELETE:."
     )
     return _TurnOutcome(
         0,

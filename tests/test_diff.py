@@ -11,6 +11,11 @@ from ai_kit.commands.diff import (
     safe_truncate_md,
 )
 from ai_kit.core.config import read_current_task
+from ai_kit.core.contracts import (
+    FILE_OPS_INSTRUCTIONS,
+    is_outgoing_prompt,
+    is_patch_payload,
+)
 from ai_kit.core.stack import detect_stack
 
 
@@ -349,6 +354,10 @@ def test_diff_modes_flags_and_prompt_variants(tmp_path: Path, monkeypatch, capsy
     assert "ai-gradle" in _build_prompt("agent", "android", False)
     assert "modified symbols" in _build_prompt("agent", "generic", False)
     assert "pytest / ruff" in _build_prompt("agent", "python", False)
+    review_prompt = _build_prompt("review", "python", False)
+    assert FILE_OPS_INSTRUCTIONS in review_prompt
+    assert is_outgoing_prompt(review_prompt)
+    assert not is_patch_payload(review_prompt)
     assert "senior Android developer" in _build_prompt("review", "android", True)
     assert "senior software engineer" in _build_prompt("review", "generic", False)
     assert "Write a concise commit message" in _build_prompt("commit", "python", False)

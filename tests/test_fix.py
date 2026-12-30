@@ -279,6 +279,13 @@ def test_read_adb_logcat_branches(monkeypatch) -> None:
 
 
 def test_build_prompt_variants() -> None:
-    assert "senior Python developer" in _build_prompt("python", "python")
+    prompt_py = _build_prompt("python", "python")
+    assert "senior Python developer" in prompt_py
     assert "senior software engineer" in _build_prompt("generic", "build")
     assert "senior Android developer" in _build_prompt("android", "jvm")
+
+    from ai_kit.core.contracts import FILE_OPS_INSTRUCTIONS, is_outgoing_prompt, is_patch_payload
+
+    assert FILE_OPS_INSTRUCTIONS in prompt_py
+    assert is_outgoing_prompt(prompt_py) is True
+    assert is_patch_payload(prompt_py) is False

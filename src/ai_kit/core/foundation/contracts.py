@@ -33,6 +33,11 @@ WRITE_BLOCK_INSTRUCTIONS = (
     ">>>>>>> END"
 )
 
+FILE_OPS_INSTRUCTIONS = (
+    "MOVE: old/path -> new/path [sha:xxxxxxxx]\n"
+    "DELETE: path/from/repo/root [sha:xxxxxxxx]"
+)
+
 
 PROTOCOL_REQUEST_INSTRUCTIONS = (
     "If context is missing, do not guess:\n"

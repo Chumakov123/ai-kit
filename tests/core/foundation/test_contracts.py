@@ -3,7 +3,11 @@ from __future__ import annotations
 import re
 
 from ai_kit.commands.ctx import MAP_WRITE_EXAMPLE, builtin_prompt
+from ai_kit.core import contracts
 from ai_kit.core.foundation.contracts import (
+    DELETE_DIRECTIVE_RE,
+    FILE_OPS_INSTRUCTIONS,
+    MOVE_DIRECTIVE_RE,
     PATCH_BLOCK_INSTRUCTIONS,
     PROMPT_OUTPUT_MARKER,
     PROTOCOL_REQUEST_INSTRUCTIONS,
@@ -217,3 +221,25 @@ def test_map_prompt_and_write_payload_contract_classification() -> None:
     assert not is_outgoing_prompt(MAP_WRITE_EXAMPLE)
     assert is_patch_payload(MAP_WRITE_EXAMPLE)
     assert not is_request_payload(MAP_WRITE_EXAMPLE)
+
+
+def test_file_ops_instructions_contract_and_reexport() -> None:
+    assert contracts.FILE_OPS_INSTRUCTIONS is FILE_OPS_INSTRUCTIONS
+    assert "FILE_OPS_INSTRUCTIONS" in contracts.__all__
+    assert not re.search(r"[а-яА-ЯёЁ]", FILE_OPS_INSTRUCTIONS)
+
+    lines = FILE_OPS_INSTRUCTIONS.splitlines()
+    assert lines == [
+        "MOVE: old/path -> new/path [sha:xxxxxxxx]",
+        "DELETE: path/from/repo/root [sha:xxxxxxxx]",
+    ]
+    assert MOVE_DIRECTIVE_RE.match(lines[0])
+    assert DELETE_DIRECTIVE_RE.match(lines[1])
+
+    assert not is_outgoing_prompt(FILE_OPS_INSTRUCTIONS)
+    assert is_patch_payload(FILE_OPS_INSTRUCTIONS)
+
+    prompt_with_file_ops = f"{PROMPT_OUTPUT_MARKER}\n\n{FILE_OPS_INSTRUCTIONS}"
+    assert is_outgoing_prompt(prompt_with_file_ops)
+    assert not is_patch_payload(prompt_with_file_ops)
+    assert not is_request_payload(prompt_with_file_ops)

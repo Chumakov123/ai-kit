@@ -663,6 +663,7 @@ def test_run_edge_cases_empty_plan_mixed_empty_llm_crlf_and_diff(
     assert len(seen_feedbacks) == 1
     assert PATCH_REJECT_MARKER in seen_feedbacks[0]
     assert "Смешанный ответ" in seen_feedbacks[0]
+    assert "FILE:/WRITE:/MOVE:/DELETE:" in seen_feedbacks[0]
     assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 2\n"
     assert diff_cmds == [["/usr/bin/ai-diff", "-N"]]
 
@@ -2128,3 +2129,46 @@ def test_run_context_rebuild_blocked_by_secrets_returns_2(
     assert events[-1]["rc"] == 2
     assert events[-1]["stop_reason"] == "secrets_blocked"
     assert events[-1]["ctx_rebuilds"] == 0
+
+
+def test_run_feedback_texts_and_apply_description(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert (
+        apply_mod.build_parser().description
+        == "Apply AI SEARCH/REPLACE, WRITE, MOVE/DELETE & REQUEST blocks"
+    )
+
+    _write_task(tmp_path, "# Plan\n- [ ] Step 1: edit `a.py`\n")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key-12345678901234567890")
+    monkeypatch.setattr(run_mod, "find_repo_root", lambda require_git=True: tmp_path)
+    monkeypatch.setattr(run_mod, "load_config", lambda _root: _make_cfg(verify=False))
+    monkeypatch.setattr(
+        run_mod,
+        "_run_ctx_command",
+        lambda _root, *, allow_secrets: (0, "safe prompt"),
+    )
+
+    replies = [
+        "just prose without payload",
+        _request_block("SIG: a.py") + "\nMOVE: a.py -> b.py",
+        _patch_block("a.py", "x = 1", "x = 2"),
+    ]
+    seen_feedbacks: list[str] = []
+
+    def fake_send(_cfg: RunConfig, msgs: list[ChatMessage], **_kw: object) -> LlmTurnResult:
+        if len(msgs) > 1:
+            seen_feedbacks.append(msgs[-1].content)
+        return _turn_result(replies.pop(0))
+
+    monkeypatch.setattr(run_mod, "send_chat_turn_result", fake_send)
+
+    assert run_mod.main([]) == 0
+    assert len(seen_feedbacks) == 2
+    assert "REQUEST, FILE/SEARCH/REPLACE, WRITE/CONTENT, MOVE или DELETE" in seen_feedbacks[0]
+    assert "FILE:/WRITE:/MOVE:/DELETE:" in seen_feedbacks[0]
+    assert "Смешанный ответ" in seen_feedbacks[1]
+    assert "FILE:/WRITE:/MOVE:/DELETE:" in seen_feedbacks[1]

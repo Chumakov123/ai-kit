@@ -12,6 +12,7 @@ from ai_kit.core.cli_io import emit_output
 from ai_kit.core.clipboard import read_clipboard
 from ai_kit.core.config import AiKitConfig, load_config
 from ai_kit.core.contracts import (
+    FILE_OPS_INSTRUCTIONS,
     PATCH_BLOCK_INSTRUCTIONS,
     PROMPT_OUTPUT_MARKER,
     PROTOCOL_REQUEST_INSTRUCTIONS,
@@ -109,6 +110,8 @@ def _build_prompt(stack: StackKind, trace_kind: str) -> str:
         f"{PATCH_BLOCK_INSTRUCTIONS}\n"
         "To create a new file, use:\n"
         f"{WRITE_BLOCK_INSTRUCTIONS}\n"
+        "For moving or deleting files, use:\n"
+        f"{FILE_OPS_INSTRUCTIONS}\n"
         "(Copy `[sha:...]` from metadata.)\n"
         f"{PROTOCOL_REQUEST_INSTRUCTIONS}"
     )

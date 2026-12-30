@@ -172,6 +172,11 @@ def test_execute_request_read_sig_glob_grep(tmp_path: Path, monkeypatch) -> None
     rc, resp = execute_request_text(req, repo, allow_test=False)
     assert rc == 0
     assert resp.startswith(REQUEST_RESPONSE_MARKER)
+    assert not is_patch_payload(resp)
+    assert (
+        "> For edits, output FILE:/SEARCH/REPLACE (using [sha:] from READ), "
+        "WRITE:/CONTENT, MOVE:, or DELETE:." in resp
+    )
     assert f"[sha:{norm_sha8(src_body)}]" in resp
     assert "1| def alpha(x: int) -> int:" in resp
     assert "def beta() -> str: ..." in resp
